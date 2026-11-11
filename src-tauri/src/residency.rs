@@ -85,18 +85,20 @@ impl ResidencyEffects for TauriEffects {
     }
     fn show_main(&self)->Result<(),String>{let w=self.handle.get_webview_window("main").ok_or("主窗口不可用。")?;w.show().and_then(|_|w.set_focus()).map_err(|_|"主窗口显示失败，请保留现有入口并重试退出。".into())}
     fn hide_main(&self)->Result<(),String>{if let Some(m)=self.handle.try_state::<crate::measurement::Measurement>(){m.invalidate_window("main","hidden");}self.handle.get_webview_window("main").ok_or("主窗口不可用。")?.hide().map_err(|_|"主窗口隐藏失败，窗口将保留。".into())}
-    fn seal(&self,deadline:Instant){if let Some(m)=self.handle.try_state::<crate::measurement::Measurement>(){m.invalidate_window("main","stopping");m.invalidate_window("quick-panel","stopping");}self.panel.sessions.seal();self.runtime.begin_shutdown(deadline);}
+    fn seal(&self,deadline:Instant){if let Some(m)=self.handle.try_state::<crate::measurement::Measurement>(){m.invalidate_window("main","stopping");m.invalidate_window("quick-panel","stopping");}self.panel.auto_paste.seal();self.panel.sessions.seal();self.runtime.begin_shutdown(deadline);}
     fn cleanup(&self,deadline:Instant)->Result<(),CleanupError>{
-        cleanup_owners(deadline,|until|self.panel.stop_until(until),|until|self.runtime.shutdown_until(until))
+        cleanup_owners(deadline,|until|self.panel.stop_until(until),|until|self.runtime.shutdown_until(until),|until|crate::platform::auto_paste::cleanup(until))
     }
     fn publish(&self,state:&ResidencySnapshot){let _=self.handle.emit("residency_changed",state);let handle=self.handle.clone();let _=self.handle.run_on_main_thread(move||{if let Some(owner)=handle.try_state::<Arc<DesktopResidency>>(){owner.refresh_tray();}});}
     fn exit(&self){self.handle.exit(0);}
 }
-pub(crate) fn cleanup_owners(deadline:Instant,panel:impl FnOnce(Instant)->ContractResult<()>,runtime:impl FnOnce(Instant)->ContractResult<()>)->Result<(),CleanupError>{
+pub(crate) fn cleanup_owners(deadline:Instant,panel:impl FnOnce(Instant)->ContractResult<()>,runtime:impl FnOnce(Instant)->ContractResult<()>,after_runtime:impl FnOnce(Instant)->ContractResult<()>)->Result<(),CleanupError>{
     let panel=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||panel(deadline)));let panel_panic=panel.is_err();let panel=panel.unwrap_or_else(|_|Err(ContractError::new(ErrorCode::CleanupFailed,"panel cleanup panicked")));
     let runtime=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||runtime(deadline))).unwrap_or_else(|_|Err(ContractError::new(ErrorCode::CleanupFailed,"runtime cleanup panicked")));
-    let terminal=panel_panic||runtime.as_ref().is_err_and(|e|e.code==ErrorCode::CleanupFailed);
-    let errors=[panel.err().map(|e|format!("面板：{}",e.message)),runtime.err().map(|e|format!("宿主：{}",e.message))].into_iter().flatten().collect::<Vec<_>>();
+    // A timed-out writer may release its last watch lease while storage stops.
+    let resources=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||after_runtime(deadline))).unwrap_or_else(|_|Err(ContractError::new(ErrorCode::CleanupFailed,"auto paste cleanup panicked")));
+    let terminal=panel_panic||runtime.as_ref().is_err_and(|e|e.code==ErrorCode::CleanupFailed)||resources.as_ref().is_err_and(|e|e.code==ErrorCode::CleanupFailed);
+    let errors=[panel.err().map(|e|format!("面板：{}",e.message)),runtime.err().map(|e|format!("宿主：{}",e.message)),resources.err().map(|e|format!("回贴资源：{}",e.message))].into_iter().flatten().collect::<Vec<_>>();
     if errors.is_empty(){Ok(())}else{Err(CleanupError{message:errors.join("；"),terminal})}
 }
 pub struct DesktopResidency {
@@ -135,7 +137,7 @@ impl DesktopResidency {
     }
     fn menu(self:&Arc<Self>,id:&str){match id{
         "residency-main"=>self.coordinator.show(self.effects.as_ref()),
-        "residency-panel" if self.coordinator.running()=>{if self.effects.panel.sessions.open(&self.effects.panel.window).is_err(){self.coordinator.show(self.effects.as_ref());}},
+        "residency-panel" if self.coordinator.running()=>{if self.effects.panel.open_manual().is_err(){self.coordinator.show(self.effects.as_ref());}},
         "residency-start"|"residency-pause" if self.coordinator.running()=>{let enabled=id=="residency-start";let owner=self.clone();tauri::async_runtime::spawn_blocking(move||{if owner.effects.runtime.set_enabled(enabled).is_err(){owner.coordinator.show(owner.effects.as_ref());}owner.effects.publish(&owner.coordinator.snapshot());});},
         "residency-exit"=>{let _=self.coordinator.request_exit(self.effects.clone());},_=>{}
     }}
@@ -229,8 +231,17 @@ mod tests {
     }
     #[test]
     fn m2_cleanup_aggregates_panel_and_terminal_runtime_failures(){
-        let error=cleanup_owners(Instant::now(),|_|Err(ContractError::new(ErrorCode::CleanupFailed,"hide failed")),|_|Err(ContractError::new(ErrorCode::CleanupFailed,"worker panic; listener cleanup failed; storage failed"))).unwrap_err();
+        let error=cleanup_owners(Instant::now(),|_|Err(ContractError::new(ErrorCode::CleanupFailed,"hide failed")),|_|Err(ContractError::new(ErrorCode::CleanupFailed,"worker panic; listener cleanup failed; storage failed")),|_|Ok(())).unwrap_err();
         assert!(error.terminal);for cause in ["hide failed","worker panic","listener cleanup failed","storage failed"]{assert!(error.message.contains(cause));}
+    }
+    #[test]
+    fn auto_paste_cleanup_checks_resources_released_by_late_writer_after_runtime(){
+        for runtime_fails in [false,true]{
+            let stage=std::sync::atomic::AtomicUsize::new(0);
+            let result=cleanup_owners(Instant::now(),|_|{assert_eq!(stage.fetch_add(1,Ordering::SeqCst),0);Ok(())},|_|{assert_eq!(stage.fetch_add(1,Ordering::SeqCst),1);if runtime_fails{Err(ContractError::new(ErrorCode::Timeout,"storage failure"))}else{Ok(())}},|_|{assert_eq!(stage.fetch_add(1,Ordering::SeqCst),2);Err(ContractError::new(ErrorCode::CleanupFailed,"late watch failure"))});
+            let error=result.unwrap_err();assert_eq!(stage.load(Ordering::SeqCst),3);assert!(error.terminal);
+            assert_eq!(error.message.contains("storage failure"),runtime_fails);assert!(error.message.contains("late watch failure"));
+        }
     }
     #[test]
     fn m2_failed_exit_preserves_primary_when_showing_main_also_fails(){

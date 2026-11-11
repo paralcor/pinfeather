@@ -6,7 +6,8 @@ use std::{collections::BTreeMap,sync::atomic::{AtomicUsize,AtomicU32}};
 
 #[derive(Default)]
 struct Written { calls:usize,created:usize,next:usize,owned:BTreeMap<usize,Vec<u8>>,transferred:Vec<(String,Vec<u8>)>,freed:usize,closed:usize,dropped:usize }
-struct Control { fail:AtomicUsize,block:AtomicUsize,sequence:AtomicU32,entered:mpsc::SyncSender<()>,release:Mutex<mpsc::Receiver<()>>,written:Mutex<Written>,owner_alive:Arc<AtomicBool>,owner_violation:AtomicBool }
+struct Control { fail:AtomicUsize,block:AtomicUsize,sequence:AtomicU32,entered:mpsc::SyncSender<()>,release:Mutex<mpsc::Receiver<()>>,written:Mutex<Written>,owner_alive:Arc<AtomicBool>,owner_violation:AtomicBool,target_valid:AtomicBool,stamp_fail:AtomicBool,write_close_advance:AtomicBool,external_on_close:AtomicUsize,clipboard_owner:AtomicUsize,confirm_close_advance:AtomicBool,receipt_open_barrier:AtomicBool,attest_fail:AtomicBool }
+impl crate::auto_paste::TargetValidity for Control {fn valid(&self)->bool{self.target_valid.load(Ordering::Acquire)}}
 struct MockWriter {control:Arc<Control>,step:usize}
 impl MockWriter {
     fn check(&mut self)->ContractResult<()> {
@@ -23,6 +24,9 @@ impl MockWriter {
 impl WriteApi for MockWriter {
     fn open(&mut self,owner:usize)->ContractResult<()>{
         assert_eq!(owner,99);
+        if self.step==0&&self.control.written.lock().unwrap().created>1&&self.control.receipt_open_barrier.swap(false,Ordering::AcqRel){
+            self.control.entered.send(()).unwrap();self.control.release.lock().unwrap().recv_timeout(Duration::from_secs(8)).unwrap();
+        }
         if self.control.block.load(Ordering::Acquire)==13{self.control.entered.send(()).unwrap();self.control.release.lock().unwrap().recv_timeout(Duration::from_secs(8)).unwrap();}
         self.check()
     }
@@ -30,8 +34,41 @@ impl WriteApi for MockWriter {
     fn allocate(&mut self,bytes:&[u8])->ContractResult<usize>{self.check()?;let mut w=self.control.written.lock().unwrap();w.next+=1;let id=w.next;w.owned.insert(id,bytes.to_vec());Ok(id)}
     fn set(&mut self,name:&str,handle:usize)->ContractResult<()>{self.check()?;let mut w=self.control.written.lock().unwrap();let bytes=w.owned.remove(&handle).expect("transfer an owned handle once");w.transferred.push((name.into(),bytes));Ok(())}
     fn free(&mut self,handle:usize){let mut w=self.control.written.lock().unwrap();assert!(w.owned.remove(&handle).is_some());w.freed+=1;}
-    fn close(&mut self)->ContractResult<()>{self.control.written.lock().unwrap().closed+=1;self.check()}
+    fn close(&mut self)->ContractResult<()>{
+        let close={let mut w=self.control.written.lock().unwrap();w.closed+=1;w.closed};self.check()?;
+        if close==1{
+            if self.control.write_close_advance.swap(false,Ordering::AcqRel){self.control.sequence.fetch_add(3,Ordering::AcqRel);}
+            match self.control.external_on_close.load(Ordering::Acquire){
+                1=>{self.control.clipboard_owner.store(98,Ordering::Release);self.control.sequence.fetch_add(1,Ordering::AcqRel);},
+                2=>{self.control.written.lock().unwrap().transferred.iter_mut().rev().find(|(n,_)|n==INTERNAL).unwrap().1[0]^=1;self.control.sequence.fetch_add(1,Ordering::AcqRel);},
+                3|4|5=>{let mut w=self.control.written.lock().unwrap();let data=&mut w.transferred.iter_mut().rev().find(|(n,_)|n=="CF_UNICODETEXT").unwrap().1;let offset=if self.control.external_on_close.load(Ordering::Acquire)==5{data.len()-1}else{0};data[offset]^=1;if self.control.external_on_close.load(Ordering::Acquire)==3{self.control.sequence.fetch_add(1,Ordering::AcqRel);}},
+                _=>{}
+            }
+        }
+        if close==2&&self.control.confirm_close_advance.load(Ordering::Acquire){self.control.sequence.fetch_add(1,Ordering::AcqRel);}
+        Ok(())
+    }
     fn sequence(&mut self)->u32{self.control.sequence.load(Ordering::Acquire)}
+    fn current_owner(&mut self)->usize{self.control.clipboard_owner.load(Ordering::Acquire)}
+    fn attest_write(&mut self,pending:&crate::clipboard::origin::PendingWrite,sequence:u32,text:&[u8])->ContractResult<crate::auto_paste::Receipt>{
+        if self.control.attest_fail.load(Ordering::Acquire){return Err(crate::clipboard::windows::receipt_unavailable());}
+        let expected=crate::auto_paste::Receipt{operation:pending.operation,owner:pending.owner,sequence,marker:pending.marker};
+        let c=self.control.clone();
+        crate::clipboard::windows::confirm_open_write(&expected,
+            ||(c.clipboard_owner.load(Ordering::Acquire),c.sequence.load(Ordering::Acquire)),
+            ||{let w=c.written.lock().unwrap();let bytes=&w.transferred.iter().rev().find(|(name,_)|name==INTERNAL).unwrap().1;Ok(bytes.as_slice().try_into().unwrap())},
+            ||{let w=c.written.lock().unwrap();let actual=&w.transferred.iter().rev().find(|(name,_)|name=="CF_UNICODETEXT").unwrap().1;crate::clipboard::windows::compare_written_bytes(text,actual.len(),|offset,out|{out.copy_from_slice(&actual[offset..offset+out.len()]);true})})
+    }
+    fn check_receipt(&mut self,expected:&crate::auto_paste::Receipt)->crate::auto_paste::ReceiptCheck{
+        use crate::auto_paste::ReceiptCheck;
+        match self.stamp(){Ok(actual) if actual==*expected=>ReceiptCheck::Match,Ok(_)=>ReceiptCheck::Changed,Err(_)=>ReceiptCheck::Unknown}
+    }
+    fn stamp(&mut self)->ContractResult<crate::auto_paste::Receipt>{
+        if self.control.stamp_fail.load(Ordering::Acquire){return Err(crate::clipboard::windows::receipt_unavailable());}
+        let w=self.control.written.lock().unwrap();
+        let marker=w.transferred.iter().rev().find(|(name,_)|name==INTERNAL).map(|(_,data)|data.as_slice()).ok_or_else(||ContractError::new(ErrorCode::ClipboardChanged,"synthetic marker absent"))?;
+        let marker:[u8;28]=marker.try_into().unwrap();Ok(crate::auto_paste::Receipt{operation:u64::from_le_bytes(marker[20..28].try_into().unwrap()),owner:self.control.clipboard_owner.load(Ordering::Acquire),sequence:self.control.sequence.load(Ordering::Acquire),marker})
+    }
 }
 impl Drop for MockWriter {
     fn drop(&mut self){
@@ -46,7 +83,7 @@ fn fixture(formats:Vec<WireFormat>)->Fixture {
     let(tx,rx)=mpsc::sync_channel(8);
     let runtime=Arc::new(HostRuntime::for_test_memory(Arc::new(move|name,_|{if name=="history_changed"{let _=tx.try_send(());}})).unwrap());
     let(entered_tx,entered)=mpsc::sync_channel(1);let(release,release_rx)=mpsc::sync_channel(1);
-    let control=Arc::new(Control{fail:AtomicUsize::new(0),block:AtomicUsize::new(0),sequence:AtomicU32::new(50),entered:entered_tx,release:Mutex::new(release_rx),written:Mutex::new(Written::default()),owner_alive:Arc::new(AtomicBool::new(true)),owner_violation:AtomicBool::new(false)});
+    let control=Arc::new(Control{fail:AtomicUsize::new(0),block:AtomicUsize::new(0),sequence:AtomicU32::new(50),entered:entered_tx,release:Mutex::new(release_rx),written:Mutex::new(Written::default()),owner_alive:Arc::new(AtomicBool::new(true)),owner_violation:AtomicBool::new(false),target_valid:AtomicBool::new(true),stamp_fail:AtomicBool::new(false),write_close_advance:AtomicBool::new(false),external_on_close:AtomicUsize::new(0),clipboard_owner:AtomicUsize::new(99),confirm_close_advance:AtomicBool::new(false),receipt_open_barrier:AtomicBool::new(false),attest_fail:AtomicBool::new(false)});
     let c=control.clone();*runtime.shared.test_writer.lock().unwrap()=Some(Arc::new(move||{c.written.lock().unwrap().created+=1;Ok(Box::new(MockWriter{control:c.clone(),step:0}))}));
     runtime.shared.state.lock().unwrap().origins.set_owner(99);
     runtime.shared.publish_copy_owner(99);
@@ -58,6 +95,214 @@ fn response(formats:Vec<WireFormat>)->CaptureResponse {
     let mut r=CaptureResponse::empty(&WorkerMessage{version:1,capture_id:"synthetic".into(),policy_epoch:0});
     r.result=CaptureResult::Captured;r.reason=None;r.attempts=1;r.sequence_before=1;r.sequence_locked=1;r.sequence_after=1;r.formats=formats;r
 }
+struct AutoPorts {runtime:Arc<HostRuntime>,control:Arc<Control>,sends:AtomicUsize}
+fn auto_observation()->crate::auto_paste::Observation{use crate::auto_paste::*;Observation{target:Target{window:1,focus:2,pid:3,tid:4,created:5,control:vec![1]},normal:true,same_desktop:true,editable_edge:true,ime:Ime::Idle,watch_valid:true}}
+impl crate::auto_paste::Ports for AutoPorts {
+    fn sequence(&self)->Option<u32>{Some(self.control.sequence.load(Ordering::Acquire))}
+    fn writer(&self)->Option<Box<dyn crate::auto_paste::PasteWrite>>{self.runtime.auto_paste_writer(self.control.clone())}
+    fn observe(&self,_:&crate::auto_paste::Target,_:&crate::auto_paste::Cancellation)->Option<crate::auto_paste::Observation>{Some(auto_observation())}
+    fn hide(&self,_:&str,_:&crate::auto_paste::Cancellation)->bool{true}
+    fn restore(&self,_:&crate::auto_paste::Target,_:&crate::auto_paste::Cancellation)->bool{true}
+    fn released(&self,_:&crate::auto_paste::Cancellation)->bool{true}
+    fn ready_to_send(&self,_:&crate::auto_paste::Target,_:&crate::auto_paste::Cancellation)->bool{true}
+    fn send(&self)->u32{self.sends.fetch_add(1,Ordering::AcqRel);4}
+}
+fn auto_ports(f:&Fixture)->Arc<AutoPorts>{Arc::new(AutoPorts{runtime:f.runtime.clone(),control:f.control.clone(),sends:AtomicUsize::new(0)})}
+fn auto_coordinator()->Arc<crate::auto_paste::Coordinator>{let c=Arc::new(crate::auto_paste::Coordinator::new(true));c.bind("a",Some(auto_observation()));c}
+#[test]
+fn auto_paste_runtime_receipt_is_for_completed_write_close(){
+    use crate::auto_paste::*;
+    let f=fixture(vec![text("synthetic completed receipt")]);f.control.write_close_advance.store(true,Ordering::Release);
+    let p=auto_ports(&f);let result=auto_coordinator().execute("a","r","1",&*p);
+    assert_eq!(result.clipboard,ClipboardFact::Written);assert_eq!(result.input,InputFact::Complete);
+    assert_eq!(f.control.sequence.load(Ordering::Acquire),53);assert_eq!(p.sends.load(Ordering::Acquire),1);
+    let w=f.control.written.lock().unwrap();let marker=w.transferred.iter().find(|(n,_)|n==INTERNAL).unwrap().1.clone();drop(w);
+    assert_eq!(f.runtime.shared.state.lock().unwrap().origins.classify(Some(&marker),Some(99),53),Classification::Internal);
+}
+#[test]
+fn auto_paste_runtime_receipt_rejects_body_tamper_with_preserved_metadata(){
+    use crate::auto_paste::*;
+    let f=fixture(vec![text("synthetic raw body")]);f.control.external_on_close.store(4,Ordering::Release);
+    let p=auto_ports(&f);let result=auto_coordinator().execute("a","r","1",&*p);
+    assert_eq!(result.clipboard,ClipboardFact::Changed);assert_eq!(result.input,InputFact::NotSent);
+    assert_eq!(p.sends.load(Ordering::Acquire),0);
+}
+#[test]
+fn auto_paste_runtime_receipt_rejects_unproved_completion_without_internal_attribution(){
+    use crate::auto_paste::*;
+    for change in [1,2,3,4]{
+        let f=fixture(vec![text("synthetic external completion")]);f.control.write_close_advance.store(true,Ordering::Release);
+        f.control.external_on_close.store(change,Ordering::Release);let p=auto_ports(&f);
+        let result=auto_coordinator().execute("a","r","1",&*p);assert_eq!(result.clipboard,ClipboardFact::Changed);
+        assert_eq!(result.input,InputFact::NotSent);assert_eq!(p.sends.load(Ordering::Acquire),0);
+        let w=f.control.written.lock().unwrap();let marker=w.transferred.iter().rev().find(|(n,_)|n==INTERNAL).unwrap().1.clone();drop(w);
+        let owner=f.control.clipboard_owner.load(Ordering::Acquire);let sequence=f.control.sequence.load(Ordering::Acquire);
+        assert_eq!(f.runtime.shared.state.lock().unwrap().origins.classify(Some(&marker),Some(owner),sequence),Classification::External);
+    }
+}
+#[test]
+fn auto_paste_runtime_receipt_confirmation_close_drift_never_rebases(){
+    use crate::auto_paste::*;
+    let f=fixture(vec![text("synthetic confirmation close")]);f.control.confirm_close_advance.store(true,Ordering::Release);
+    let p=auto_ports(&f);let result=auto_coordinator().execute("a","r","1",&*p);
+    assert_eq!(result.clipboard,ClipboardFact::Changed);assert_eq!(result.input,InputFact::NotSent);assert_eq!(p.sends.load(Ordering::Acquire),0);
+}
+#[test]
+fn auto_paste_runtime_receipt_preserves_original_bytes_after_first_nul(){
+    let data=vec![65,0,0,0,90,0];let f=fixture(vec![WireFormat{name:"CF_UNICODETEXT".into(),data:STANDARD.encode(&data)}]);
+    f.control.write_close_advance.store(true,Ordering::Release);let p=auto_ports(&f);
+    assert_eq!(auto_coordinator().execute("a","r","1",&*p).input,crate::auto_paste::InputFact::Complete);
+    let w=f.control.written.lock().unwrap();assert_eq!(w.transferred.iter().find(|(n,_)|n=="CF_UNICODETEXT").unwrap().1,data);
+}
+#[test]
+fn auto_paste_runtime_receipt_rejects_tamper_after_first_nul(){
+    let data=vec![65,0,0,0,90,0];let f=fixture(vec![WireFormat{name:"CF_UNICODETEXT".into(),data:STANDARD.encode(data)}]);
+    f.control.external_on_close.store(5,Ordering::Release);let p=auto_ports(&f);
+    let result=auto_coordinator().execute("a","r","1",&*p);
+    assert_eq!(result.clipboard,crate::auto_paste::ClipboardFact::Changed);assert_eq!(p.sends.load(Ordering::Acquire),0);
+}
+#[test]
+fn auto_paste_runtime_completion_failures_remain_unknown_without_internal_attribution(){
+    for stage in [12,13,0]{
+        let f=fixture(vec![text("synthetic completion fault")]);f.control.fail.store(stage,Ordering::Release);
+        if stage==0{f.control.attest_fail.store(true,Ordering::Release);}
+        let p=auto_ports(&f);let result=auto_coordinator().execute("a","r","1",&*p);
+        assert_eq!(result.clipboard,crate::auto_paste::ClipboardFact::Unknown);assert_eq!(p.sends.load(Ordering::Acquire),0);
+        let w=f.control.written.lock().unwrap();let marker=w.transferred.iter().find(|(n,_)|n==INTERNAL).unwrap().1.clone();drop(w);
+        assert_eq!(f.runtime.shared.state.lock().unwrap().origins.classify(Some(&marker),Some(99),50),Classification::External);
+        assert!(!f.runtime.shared.copy_busy.load(Ordering::Acquire));
+    }
+}
+#[test]
+fn auto_paste_runtime_cancel_after_write_finishes_attribution_without_sending(){
+    let f=fixture(vec![text("synthetic cancelled completed write")]);f.control.block.store(11,Ordering::Release);
+    let p=auto_ports(&f);let c=auto_coordinator();let cc=c.clone();let pp=p.clone();
+    let task=std::thread::spawn(move||cc.execute("a","r","1",&*pp));f.entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    c.cancel();f.release.send(()).unwrap();let result=task.join().unwrap();
+    assert_eq!(result.input,crate::auto_paste::InputFact::NotSent);assert_eq!(p.sends.load(Ordering::Acquire),0);assert!(!c.snapshot().eligible);
+    let w=f.control.written.lock().unwrap();let marker=w.transferred.iter().find(|(n,_)|n==INTERNAL).unwrap().1.clone();drop(w);
+    assert_eq!(f.runtime.shared.state.lock().unwrap().origins.classify(Some(&marker),Some(99),50),Classification::Internal);
+}
+#[test]
+fn auto_paste_runtime_reads_full_stored_text_and_keeps_origin_receipt(){
+    use crate::auto_paste::*;
+    let full="完整合成正文😀".repeat(4000);let f=fixture(vec![text(&full)]);let p=auto_ports(&f);let c=auto_coordinator();
+    let result=c.execute("a","paste-1","1",&*p);assert_eq!(result.clipboard,ClipboardFact::Written);assert_eq!(result.input,InputFact::Complete);
+    let w=f.control.written.lock().unwrap();let output=w.transferred.iter().find(|(n,_)|n=="CF_UNICODETEXT").unwrap().1.clone();let marker=w.transferred.iter().find(|(n,_)|n==INTERNAL).unwrap().1.clone();drop(w);
+    assert_eq!(output,full.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    assert_eq!(f.runtime.shared.state.lock().unwrap().origins.classify(Some(&marker),Some(99),50),Classification::Internal);
+    c.execute("a","paste-duplicate","1",&*p);assert_eq!(p.sends.load(Ordering::Acquire),1);assert_eq!(f.control.written.lock().unwrap().transferred.iter().filter(|(n,_)|n=="CF_UNICODETEXT").count(),1);
+}
+#[test]
+fn auto_paste_runtime_external_change_under_open_lock_is_not_overwritten(){
+    use crate::auto_paste::*;
+    let f=fixture(vec![text("synthetic external change")]);f.control.block.store(13,Ordering::Release);let p=auto_ports(&f);let c=auto_coordinator();
+    let cc=c.clone();let pp=p.clone();let task=std::thread::spawn(move||cc.execute("a","r","1",&*pp));f.entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    f.control.sequence.store(51,Ordering::Release);f.release.send(()).unwrap();let result=task.join().unwrap();
+    assert_eq!(result.clipboard,ClipboardFact::Changed);assert_eq!(result.input,InputFact::NotSent);assert_eq!(f.control.sequence.load(Ordering::Acquire),51);assert!(f.control.written.lock().unwrap().transferred.is_empty());assert_eq!(f.control.written.lock().unwrap().calls,2);assert_eq!(f.control.written.lock().unwrap().closed,1);
+}
+#[test]
+fn auto_paste_runtime_external_change_after_completed_receipt_never_sends(){
+    use crate::auto_paste::*;
+    let f=fixture(vec![text("synthetic post-write change")]);f.control.receipt_open_barrier.store(true,Ordering::Release);let p=auto_ports(&f);let c=auto_coordinator();let cc=c.clone();let pp=p.clone();
+    let task=std::thread::spawn(move||cc.execute("a","r","1",&*pp));f.entered.recv_timeout(Duration::from_secs(2)).unwrap();f.control.sequence.store(51,Ordering::Release);f.release.send(()).unwrap();let result=task.join().unwrap();
+    assert_eq!(result.clipboard,ClipboardFact::Changed);assert_eq!(result.input,InputFact::NotSent);assert_eq!(p.sends.load(Ordering::Acquire),0);assert_eq!(f.control.sequence.load(Ordering::Acquire),51);
+}
+#[test]
+fn auto_paste_runtime_timeout_keeps_copy_lease_until_writer_reaps(){
+    use crate::auto_paste::*;
+    let f=fixture(vec![text("synthetic writer timeout")]);f.control.block.store(9,Ordering::Release);
+    let mut writer=f.runtime.auto_paste_writer(f.control.clone()).unwrap();let cancel=Arc::new(Cancellation::new(Instant::now()+Duration::from_millis(100)));
+    let task=std::thread::spawn(move||{let result=writer.write("1",50,cancel);(result,writer)});
+    f.entered.recv_timeout(Duration::from_secs(2)).unwrap();let(result,writer)=task.join().unwrap();assert_eq!(result.unwrap_err(),ClipboardFact::Unknown);drop(writer);
+    assert!(f.runtime.shared.copy_busy.load(Ordering::Acquire));assert!(f.runtime.auto_paste_writer(f.control.clone()).is_none());
+    f.release.send(()).unwrap();f.runtime.list(list()).unwrap();assert!(!f.runtime.shared.copy_busy.load(Ordering::Acquire));
+    let w=f.control.written.lock().unwrap();let marker=w.transferred.iter().find(|(n,_)|n==INTERNAL).unwrap().1.clone();drop(w);
+    assert_eq!(f.runtime.shared.state.lock().unwrap().origins.classify(Some(&marker),Some(99),50),Classification::Internal);
+}
+#[test]
+fn auto_paste_runtime_cancellation_inside_open_prevents_empty(){
+    let f=fixture(vec![text("synthetic cancellation")]);f.control.block.store(13,Ordering::Release);let p=auto_ports(&f);let c=auto_coordinator();let cc=c.clone();let pp=p.clone();
+    let task=std::thread::spawn(move||cc.execute("a","r","1",&*pp));f.entered.recv_timeout(Duration::from_secs(2)).unwrap();c.cancel();f.release.send(()).unwrap();task.join().unwrap();
+    assert!(f.control.written.lock().unwrap().transferred.is_empty());assert_eq!(p.sends.load(Ordering::Acquire),0);assert!(!f.runtime.shared.copy_busy.load(Ordering::Acquire));
+}
+#[test]
+fn auto_paste_runtime_recorded_target_invalidation_before_queued_write_prevents_empty(){
+    let f=fixture(vec![text("synthetic queued target")]);let paused=pause_commit(&f);
+    let(tx,queued)=mpsc::sync_channel(1);*f.runtime.shared.auto_copy_queued.lock().unwrap()=Some(tx);
+    let p=auto_ports(&f);let c=auto_coordinator();let cc=c.clone();let pp=p.clone();
+    let task=std::thread::spawn(move||cc.execute("a","r","1",&*pp));queued.recv_timeout(Duration::from_secs(2)).unwrap();
+    f.control.target_valid.store(false,Ordering::Release);drop(paused);
+    let result=task.join().unwrap();assert_eq!(result.clipboard,crate::auto_paste::ClipboardFact::NotWritten);
+    assert_eq!(result.input,crate::auto_paste::InputFact::NotSent);assert_eq!(p.sends.load(Ordering::Acquire),0);
+    assert_eq!(f.control.written.lock().unwrap().calls,0);assert!(!f.runtime.shared.copy_busy.load(Ordering::Acquire));
+}
+#[test]
+fn auto_paste_runtime_recorded_target_invalidation_inside_open_prevents_empty(){
+    let f=fixture(vec![text("synthetic open target")]);f.control.block.store(13,Ordering::Release);
+    let p=auto_ports(&f);let c=auto_coordinator();let cc=c.clone();let pp=p.clone();
+    let task=std::thread::spawn(move||cc.execute("a","r","1",&*pp));f.entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    f.control.target_valid.store(false,Ordering::Release);f.control.block.store(0,Ordering::Release);f.release.send(()).unwrap();
+    let result=task.join().unwrap();assert_eq!(result.clipboard,crate::auto_paste::ClipboardFact::NotWritten);
+    assert_eq!(p.sends.load(Ordering::Acquire),0);let written=f.control.written.lock().unwrap();
+    assert_eq!(written.calls,2);assert!(written.transferred.is_empty());assert_eq!(written.closed,1);
+}
+#[test]
+fn auto_paste_runtime_receipt_open_failure_is_unknown_not_changed(){
+    let f=fixture(vec![text("synthetic receipt read failure")]);f.control.block.store(11,Ordering::Release);
+    let p=auto_ports(&f);let c=auto_coordinator();let cc=c.clone();let pp=p.clone();
+    let task=std::thread::spawn(move||cc.execute("a","r","1",&*pp));f.entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    f.control.fail.store(1,Ordering::Release);f.release.send(()).unwrap();let result=task.join().unwrap();
+    assert_eq!(result.clipboard,crate::auto_paste::ClipboardFact::Unknown);assert_eq!(p.sends.load(Ordering::Acquire),0);
+}
+#[test]
+fn auto_paste_runtime_initial_receipt_read_failure_is_unknown_not_changed(){
+    let f=fixture(vec![text("synthetic initial receipt failure")]);f.control.stamp_fail.store(true,Ordering::Release);
+    let p=auto_ports(&f);let result=auto_coordinator().execute("a","r","1",&*p);
+    assert_eq!(result.clipboard,crate::auto_paste::ClipboardFact::Unknown);assert_eq!(result.input,crate::auto_paste::InputFact::NotSent);
+    assert_eq!(p.sends.load(Ordering::Acquire),0);assert!(f.control.written.lock().unwrap().transferred.iter().any(|(name,_)|name=="CF_UNICODETEXT"));
+}
+#[test]
+fn auto_paste_runtime_receipt_close_failure_is_unknown_not_changed(){
+    let f=fixture(vec![text("synthetic receipt close failure")]);f.control.block.store(11,Ordering::Release);
+    let p=auto_ports(&f);let c=auto_coordinator();let cc=c.clone();let pp=p.clone();
+    let task=std::thread::spawn(move||cc.execute("a","r","1",&*pp));f.entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    f.control.fail.store(2,Ordering::Release);f.release.send(()).unwrap();let result=task.join().unwrap();
+    assert_eq!(result.clipboard,crate::auto_paste::ClipboardFact::Unknown);assert_eq!(p.sends.load(Ordering::Acquire),0);
+}
+#[test]
+fn auto_paste_runtime_terminal_state_releases_its_target_guard(){
+    let f=fixture(vec![text("synthetic guard lease")]);let p=auto_ports(&f);let c=auto_coordinator();
+    let before=Arc::strong_count(&f.control);assert_eq!(c.execute("a","r","1",&*p).input,crate::auto_paste::InputFact::Complete);
+    assert_eq!(Arc::strong_count(&f.control),before);
+}
+#[test]
+fn auto_paste_runtime_copy_lease_excludes_explicit_copy_until_late_writer_registration(){
+    let f=fixture(vec![text("synthetic late writer")]);f.control.block.store(9,Ordering::Release);let p=auto_ports(&f);let c=auto_coordinator();let cc=c.clone();let pp=p.clone();
+    let task=std::thread::spawn(move||cc.execute("a","r","1",&*pp));f.entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    c.cancel();assert_outcome(copied(&f),CopyOutcome::NotWritten,Some(ErrorCode::Busy));assert!(f.runtime.auto_paste_writer(f.control.clone()).is_none());
+    f.release.send(()).unwrap();task.join().unwrap();assert_eq!(p.sends.load(Ordering::Acquire),0);
+    let w=f.control.written.lock().unwrap();let marker=w.transferred.iter().find(|(n,_)|n==INTERNAL).unwrap().1.clone();drop(w);
+    assert_eq!(f.runtime.shared.state.lock().unwrap().origins.classify(Some(&marker),Some(99),50),Classification::Internal);assert!(!f.runtime.shared.copy_busy.load(Ordering::Acquire));
+}
+#[test]
+fn auto_paste_runtime_shutdown_cancels_queued_writer_and_preserves_capture_policy(){
+    let f=fixture(vec![text("synthetic shutdown")]);f.control.block.store(13,Ordering::Release);let p=auto_ports(&f);let c=auto_coordinator();let cc=c.clone();let pp=p.clone();
+    let task=std::thread::spawn(move||cc.execute("a","r","1",&*pp));f.entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    c.seal();f.runtime.begin_shutdown(Instant::now()+Duration::from_secs(2));f.release.send(()).unwrap();task.join().unwrap();f.runtime.shutdown(Duration::from_secs(2)).unwrap();
+    assert!(f.control.written.lock().unwrap().transferred.is_empty());assert_eq!(p.sends.load(Ordering::Acquire),0);assert!(f.runtime.auto_paste_writer(f.control.clone()).is_none());
+}
+#[test]
+fn auto_paste_runtime_cancel_does_not_pause_capture_or_discard_pending_save(){
+    let f=fixture(vec![text("synthetic retained history")]);let paused=pause_commit(&f);let p=auto_ports(&f);let c=auto_coordinator();
+    let operation=c.admit("a","r","1",Some(50)).unwrap();c.cancel();assert_eq!(c.run(operation,&*p).input,crate::auto_paste::InputFact::NotSent);
+    assert!(f.runtime.status().capture.user_enabled);drop(paused);f.committed.recv_timeout(Duration::from_secs(2)).unwrap();assert_eq!(f.runtime.list(list()).unwrap().summaries.len(),2);assert!(f.runtime.status().capture.user_enabled);
+}
+#[test]
+fn auto_paste_runtime_missing_and_nontext_payloads_never_send(){for (id,formats) in [("999",vec![text("synthetic")]),("1",vec![WireFormat{name:"HTML Format".into(),data:STANDARD.encode(b"<b>synthetic</b>\0")}])]{
+    let f=fixture(formats);let p=auto_ports(&f);let c=auto_coordinator();let result=c.execute("a","r",id,&*p);assert_eq!(result.input,crate::auto_paste::InputFact::NotSent);assert!(f.control.written.lock().unwrap().transferred.is_empty());
+}}
+
 fn request()->CopyClipTextRequest{CopyClipTextRequest{request_id:"copy-1".into(),clip_id:"1".into()}}
 #[test]
 fn m2_pipeline_timeout_retains_borrowed_listener_and_same_capture_owner_on_retry(){

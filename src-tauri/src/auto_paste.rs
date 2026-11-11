@@ -1,0 +1,387 @@
+//! One operation authority; platform and history IO run outside the state lock.
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub window: usize, pub focus: usize, pub pid: u32, pub tid: u32,
+    pub created: u64, pub control: Vec<i32>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum Ime { Idle, Composing, Unknown }
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observation {
+    pub target: Target, pub normal: bool, pub same_desktop: bool,
+    pub editable_edge: bool, pub ime: Ime, pub watch_valid: bool,
+}
+impl Observation {
+    pub fn eligible(&self) -> bool {
+        self.normal && self.same_desktop && self.editable_edge && self.ime == Ime::Idle
+            && self.watch_valid && self.target.window != 0 && self.target.focus != 0
+            && self.target.pid != 0 && self.target.tid != 0 && self.target.created != 0
+            && !self.target.control.is_empty()
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt { pub operation: u64, pub owner: usize, pub sequence: u32, pub marker: [u8;28] }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ReceiptCheck { Match, Changed, Unknown }
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all="snake_case")]
+pub enum ClipboardFact { NotWritten, Written, Changed, Unknown }
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all="snake_case")]
+pub enum InputFact { NotSent, Zero, Complete, Partial, Unknown }
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Snapshot {
+    pub revision: String, pub enabled: bool, pub eligible: bool,
+    pub session_id: Option<String>, pub request_id: Option<String>, pub clip_id: Option<String>,
+    pub operation_id: Option<String>, pub phase: String,
+    pub clipboard: ClipboardFact, pub input: InputFact, pub reason: Option<String>,
+}
+#[derive(serde::Serialize)]
+struct AttemptDiagnostic {
+    schema:u8,kind:&'static str,stage:&'static str,
+    clipboard:ClipboardFact,input:InputFact,reason:Option<&'static str>,
+}
+impl AttemptDiagnostic {
+    fn line(&self)->Option<Vec<u8>>{
+        let mut bytes=serde_json::to_vec(self).ok()?;
+        if bytes.len()>=512{return None;}
+        bytes.push(b'\n');Some(bytes)
+    }
+    fn write_stderr(&self){
+        use std::io::Write;
+        if let Some(bytes)=self.line(){let _=std::io::stderr().lock().write_all(&bytes);}
+    }
+}
+pub trait Clock:Send+Sync {fn now(&self)->Instant;}
+struct RealClock;impl Clock for RealClock{fn now(&self)->Instant{Instant::now()}}
+/// Only cached sticky state: this may run under state or clipboard locks.
+pub trait TargetValidity:Send+Sync {fn valid(&self)->bool;}
+pub struct Cancellation { cancelled: AtomicBool, deadline: Instant, clock:Arc<dyn Clock>, target:std::sync::OnceLock<Arc<dyn TargetValidity>> }
+impl Cancellation {
+    pub fn new(deadline: Instant) -> Self { Self {cancelled:AtomicBool::new(false),deadline,clock:Arc::new(RealClock),target:std::sync::OnceLock::new()} }
+    #[cfg(test)]
+    pub(crate) fn with_test_clock(deadline:Instant,clock:Arc<dyn Clock>)->Self{Self{cancelled:AtomicBool::new(false),deadline,clock,target:std::sync::OnceLock::new()}}
+    pub fn valid(&self) -> bool { !self.cancelled.load(Ordering::Acquire) && self.clock.now() < self.deadline && self.target.get().is_none_or(|target|target.valid()) }
+    pub fn bind_target(&self,target:Arc<dyn TargetValidity>)->bool{self.target.set(target).is_ok()}
+    pub fn cancel(&self) { self.cancelled.store(true,Ordering::Release); }
+    pub fn deadline(&self) -> Instant { self.deadline }
+    pub(crate) fn diagnostic_state(&self)->(bool,bool){(self.cancelled.load(Ordering::Acquire),self.clock.now()>=self.deadline)}
+}
+/// An implementation must keep the internal-copy lease until this value drops.
+pub trait PasteWrite: Send {
+    fn write(&mut self, clip: &str, baseline: u32, cancel: Arc<Cancellation>) -> Result<Receipt, ClipboardFact>;
+    fn matches(&mut self, receipt: &Receipt) -> ReceiptCheck;
+}
+pub trait Ports: Send + Sync {
+    fn sequence(&self) -> Option<u32>;
+    fn writer(&self) -> Option<Box<dyn PasteWrite>>;
+    fn observe(&self, target: &Target, cancel: &Cancellation) -> Option<Observation>;
+    fn hide(&self, session: &str, cancel: &Cancellation) -> bool;
+    /// At most one activation request; verify actual focus within 300ms.
+    fn restore(&self, target: &Target, cancel: &Cancellation) -> bool;
+    /// All modifiers and trigger keys, bounded by 500ms and the common deadline.
+    fn released(&self, cancel: &Cancellation) -> bool;
+    fn ready_to_send(&self, target: &Target, cancel: &Cancellation) -> bool;
+    fn send(&self) -> u32;
+}
+struct State { snapshot: Snapshot, target: Option<Target>, cancel: Option<Arc<Cancellation>>, stopping: bool, disabled: bool, revision: u64 }
+pub struct Coordinator { state: Mutex<State>, send_gate: Mutex<()>, clock:Arc<dyn Clock> }
+pub struct Operation {target:Target,cancel:Arc<Cancellation>,operation:Option<String>,session:String,clip:String,baseline:Option<u32>}
+impl Coordinator {
+    pub fn new(enabled: bool) -> Self {
+        Self::with_clock(enabled,Arc::new(RealClock))
+    }
+    pub fn with_clock(enabled:bool,clock:Arc<dyn Clock>)->Self {
+        Self {state:Mutex::new(State {snapshot: Snapshot {revision:"0".into(),enabled,eligible:false,session_id:None,request_id:None,clip_id:None,operation_id:None,phase:"idle".into(),clipboard:ClipboardFact::NotWritten,input:InputFact::NotSent,reason:None},target:None,cancel:None,stopping:false,disabled:false,revision:0}),send_gate:Mutex::new(()),clock}
+    }
+    pub fn snapshot(&self) -> Snapshot {self.state.lock().unwrap_or_else(|e|e.into_inner()).snapshot.clone()}
+    pub fn running_valid(&self,session:&str)->bool{let s=self.state.lock().unwrap_or_else(|e|e.into_inner());!s.stopping&&s.snapshot.session_id.as_deref()==Some(session)&&s.snapshot.phase=="running"&&s.cancel.as_ref().is_some_and(|c|c.valid())}
+    pub fn bind(&self, session: &str, observation: Option<Observation>) {
+        let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());
+        let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        let retired=s.cancel.take();if let Some(c)=&retired{c.cancel();}
+        let eligible=s.snapshot.enabled && !s.stopping && !s.disabled && observation.as_ref().is_some_and(Observation::eligible);
+        s.target=observation.filter(|_|eligible).map(|o|o.target);
+        s.snapshot.session_id=Some(session.into());s.snapshot.eligible=eligible;
+        s.snapshot.request_id=None;s.snapshot.clip_id=None;s.snapshot.operation_id=None;
+        s.snapshot.phase="bound".into();s.snapshot.clipboard=ClipboardFact::NotWritten;s.snapshot.input=InputFact::NotSent;
+        s.snapshot.reason=if s.disabled{Some("input_state_unknown".into())}else{(!eligible).then(||"permission_unknown".into())};s.bump();
+        drop(s);drop(_send);drop(retired);
+    }
+    pub fn cancel(&self) {
+        let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());
+        let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        let retired=s.cancel.take();if let Some(c)=&retired{c.cancel();}s.snapshot.eligible=false;s.target=None;s.bump();
+        drop(s);drop(_send);drop(retired);
+    }
+    pub fn cancel_session(&self,session:&str)->bool{
+        let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if s.snapshot.session_id.as_deref()!=Some(session){return false;}
+        let retired=s.cancel.take();if let Some(c)=&retired{c.cancel();}s.snapshot.eligible=false;s.target=None;s.bump();
+        drop(s);drop(_send);drop(retired);true
+    }
+    pub fn seal(&self) {let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());let retired=s.cancel.take();if let Some(c)=&retired{c.cancel();}s.stopping=true;s.snapshot.eligible=false;s.target=None;s.bump();drop(s);drop(_send);drop(retired);}
+    pub fn execute(&self, session: &str, request: &str, clip: &str, ports: &dyn Ports) -> Snapshot {
+        let Some(operation)=self.admit(session,request,clip,ports.sequence()) else{return self.snapshot();};
+        self.run(operation,ports)
+    }
+    pub fn admit(&self,session:&str,request:&str,clip:&str,baseline:Option<u32>)->Option<Operation> {
+            let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+            if s.snapshot.session_id.as_deref()!=Some(session) || !s.snapshot.eligible || s.stopping || s.disabled || s.snapshot.operation_id.is_some(){return None;}
+            let target=s.target.clone().expect("eligible target");
+            let cancel=Arc::new(Cancellation{cancelled:AtomicBool::new(false),deadline:self.clock.now()+Duration::from_secs(3),clock:self.clock.clone(),target:std::sync::OnceLock::new()});
+            s.cancel=Some(cancel.clone());s.snapshot.eligible=false;s.snapshot.phase="running".into();
+            s.snapshot.request_id=Some(request.into());s.snapshot.clip_id=Some(clip.into());
+            s.snapshot.operation_id=Some(uuid::Uuid::new_v4().simple().to_string());s.snapshot.reason=None;s.bump();
+            Some(Operation{target,cancel,operation:s.snapshot.operation_id.clone(),session:session.into(),clip:clip.into(),baseline})
+    }
+    pub fn run(&self,operation:Operation,ports:&dyn Ports)->Snapshot {
+        self.run_with_diagnostic(operation,ports,AttemptDiagnostic::write_stderr)
+    }
+    fn run_with_diagnostic(&self,operation:Operation,ports:&dyn Ports,emit:impl FnOnce(&AttemptDiagnostic))->Snapshot {
+        let Operation{target,cancel,operation,session,clip,baseline}=operation;
+        let mut clipboard=ClipboardFact::NotWritten;let mut input=InputFact::NotSent;
+        let mut stage="entry";
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), &'static str> {
+            if !cancel.valid(){return Err("cancelled");}
+            stage="clipboard_baseline";
+            let baseline=baseline.filter(|s|*s!=0).ok_or("clipboard_changed")?;
+            stage="writer_acquire";
+            let mut writer=ports.writer().ok_or("busy")?;
+            stage="initial_observation";
+            let before=ports.observe(&target,&cancel).ok_or("permission_unknown")?;
+            if !before.eligible() || before.target!=target{return Err("target_changed");}
+            if !cancel.valid(){return Err("cancelled");}
+            stage="write";
+            let receipt=writer.write(&clip,baseline,cancel.clone()).map_err(|fact|{clipboard=fact.clone();if !cancel.valid(){"cancelled"}else{match fact{ClipboardFact::Changed=>"clipboard_changed",ClipboardFact::Unknown=>"write_result_unknown",_=>"write_not_executed"}}})?;
+            clipboard=ClipboardFact::Written;
+            stage="after_write";
+            if !cancel.valid(){return Err("cancelled");}
+            stage="initial_receipt";
+            match writer.matches(&receipt){ReceiptCheck::Match=>{},ReceiptCheck::Changed=>{clipboard=ClipboardFact::Changed;return Err("clipboard_changed");},ReceiptCheck::Unknown=>{clipboard=ClipboardFact::Unknown;return Err("clipboard_check_unknown");}}
+            stage="hide";
+            if !ports.hide(&session,&cancel){return Err("cancelled");}
+            stage="restore";
+            if !cancel.valid() || !ports.restore(&target,&cancel){return Err("target_changed");}
+            stage="key_release";
+            if !cancel.valid() || !ports.released(&cancel){return Err("timeout");}
+            stage="final_observation";
+            let final_observation=ports.observe(&target,&cancel).ok_or("permission_unknown")?;
+            if !final_observation.eligible() || final_observation.target!=target{return Err("target_changed");}
+            stage="final_receipt";
+            match writer.matches(&receipt){ReceiptCheck::Match=>{},ReceiptCheck::Changed=>{clipboard=ClipboardFact::Changed;return Err("clipboard_changed");},ReceiptCheck::Unknown=>{clipboard=ClipboardFact::Unknown;return Err("clipboard_check_unknown");}}
+            stage="ready_to_send";
+            if !ports.ready_to_send(&target,&cancel){return Err("target_changed");}
+            // Seal and send share a short gate. No observation or clipboard IO while held.
+            stage="send_gate";
+            let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());
+            if !cancel.valid(){return Err("cancelled");}
+            stage="input_dispatch";
+            input=match ports.send(){0=>InputFact::Zero,4=>InputFact::Complete,_=>InputFact::Partial};
+            Ok(())
+        }));
+        let result=match result{Ok(result)=>result,Err(_)=>{input=InputFact::Unknown;Err("input_result_unknown")}};
+        // Local attempt facts only; diagnostics never grant authority or revive a session.
+        let diagnostic=AttemptDiagnostic{schema:1,kind:"auto_paste_attempt_result",stage,clipboard:clipboard.clone(),input:input.clone(),reason:result.as_ref().err().copied()};
+        let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if matches!(input,InputFact::Partial|InputFact::Unknown){s.disabled=true;s.snapshot.eligible=false;s.snapshot.reason=Some("input_state_unknown".into());}
+        if s.snapshot.operation_id==operation {
+            s.cancel.take();
+            s.snapshot.clipboard=clipboard;s.snapshot.input=input;s.snapshot.phase="terminal".into();
+            s.snapshot.reason=result.err().map(str::to_owned);s.bump();
+        }
+        let snapshot=s.snapshot.clone();drop(s);
+        emit(&diagnostic);snapshot
+    }
+}
+impl State {fn bump(&mut self){self.revision+=1;self.snapshot.revision=self.revision.to_string();}}
+/// Shared by the real same-EXE observer and synthetic process tests.
+pub trait ObservationProcess<T=Observation>:Send {
+    fn wait(&mut self,deadline:Instant)->bool;
+    fn terminate(&mut self);
+    fn reap(&mut self,deadline:Instant)->bool;
+    fn response(&mut self)->Option<T>;
+}
+pub struct ObserverSupervisor<T=Observation> {process:Option<Box<dyn ObservationProcess<T>>>,disabled:bool,last_outcome:&'static str}
+impl<T> ObserverSupervisor<T> {
+    pub const fn new()->Self{Self{process:None,disabled:false,last_outcome:"idle"}}
+    pub fn disabled(&self)->bool{self.disabled}
+    pub(crate) fn last_outcome(&self)->&'static str{self.last_outcome}
+    pub fn observe(&mut self,factory:impl FnOnce()->Option<Box<dyn ObservationProcess<T>>>,deadline:Instant)->Option<T>{
+        if self.disabled{self.last_outcome="disabled";return None;}
+        if self.process.is_some(){self.last_outcome="busy";return None;}
+        if Instant::now()>=deadline{self.last_outcome="deadline";return None;}
+        self.last_outcome="spawn_failed";
+        self.process=factory();let process=self.process.as_mut()?;
+        let exited=process.wait(deadline.min(Instant::now()+Duration::from_millis(600)));
+        if !exited{process.terminate();}
+        if !process.reap(deadline){self.disabled=true;self.last_outcome="unreaped";return None;}
+        let mut process=self.process.take()?;
+        if exited{let result=process.response();self.last_outcome=if result.is_some(){"observed"}else{"response_none"};result}else{self.last_outcome="timed_out";None}
+    }
+    pub fn cleanup(&mut self,deadline:Instant)->bool{
+        if let Some(process)=&mut self.process{process.terminate();if !process.reap(deadline){self.disabled=true;return false;}self.process=None;}true
+    }
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {pub session_id:String,pub request_id:String,pub clip_id:String}
+pub fn parse_request(value:&serde_json::Value)->crate::contracts::ContractResult<Request>{
+    let request:Request=serde_json::from_value(value.clone()).map_err(|_|crate::contracts::ContractError::invalid_input("invalid auto paste request"))?;
+    crate::contracts::parse_panel_session(&serde_json::json!({"session_id":request.session_id}))?;
+    crate::contracts::parse_copy_clip_text_request(&serde_json::json!({"request_id":request.request_id,"clip_id":request.clip_id}))?;
+    Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32,AtomicUsize};
+    #[test]fn auto_paste_v1_shared_request_contract_and_default_snapshot(){let fixture:serde_json::Value=serde_json::from_str(include_str!("../../tests/fixtures/contracts/auto_paste_v1.json")).unwrap();for c in fixture["requests"].as_array().unwrap(){assert_eq!(parse_request(&c["value"]).is_ok(),c["valid"].as_bool().unwrap());}assert_eq!(serde_json::to_value(Coordinator::new(false).snapshot()).unwrap(),fixture["default"]);}
+    fn observation() -> Observation { Observation {target:Target{window:1,focus:2,pid:3,tid:4,created:5,control:vec![1]},normal:true,same_desktop:true,editable_edge:true,ime:Ime::Idle,watch_valid:true} }
+    #[test] fn unknown_and_composing_never_qualify() {for ime in [Ime::Unknown,Ime::Composing]{let mut o=observation();o.ime=ime;assert!(!o.eligible());}}
+    #[test] fn permission_and_observer_failure_never_qualify() {let mut o=observation();o.normal=false;assert!(!o.eligible());o.normal=true;o.watch_valid=false;assert!(!o.eligible());}
+    #[test] fn cancelled_session_cannot_regain_old_target() {let c=Coordinator::new(true);c.bind("a",Some(observation()));assert!(c.snapshot().eligible);c.cancel();assert!(!c.snapshot().eligible);}
+    struct Time {base:Instant,ms:AtomicUsize}
+    impl Clock for Time{fn now(&self)->Instant{self.base+Duration::from_millis(self.ms.load(Ordering::SeqCst) as u64)}}
+    #[test]fn auto_paste_cancel_diagnostic_does_not_recheck_target(){
+        struct TargetChecks(Arc<AtomicUsize>);impl TargetValidity for TargetChecks{fn valid(&self)->bool{self.0.fetch_add(1,Ordering::SeqCst);true}}
+        let clock=Arc::new(Time{base:Instant::now(),ms:AtomicUsize::new(0)});let checks=Arc::new(AtomicUsize::new(0));
+        let token=Cancellation{cancelled:AtomicBool::new(false),deadline:clock.base+Duration::from_secs(3),clock:clock.clone(),target:std::sync::OnceLock::new()};
+        assert!(token.bind_target(Arc::new(TargetChecks(checks.clone()))));assert_eq!(token.diagnostic_state(),(false,false));token.cancel();assert_eq!(token.diagnostic_state(),(true,false));
+        clock.ms.store(3000,Ordering::SeqCst);assert_eq!(token.diagnostic_state(),(true,true));assert_eq!(checks.load(Ordering::SeqCst),0);
+    }
+    struct Effects {sequence:AtomicU32,writes:AtomicUsize,sends:AtomicUsize,observes:AtomicUsize,checks:AtomicUsize,unknown_check:AtomicUsize,change_before:AtomicBool,count:u32,hook:Box<dyn Fn(&str)+Send+Sync>}
+    impl Effects{fn at(&self,stage:&str){(self.hook)(stage);}}
+    struct Fake {e:Arc<Effects>,observation:Observation,final_observation:Option<Observation>}
+    struct Writer(Arc<Effects>);
+    impl PasteWrite for Writer {
+        fn write(&mut self,clip:&str,baseline:u32,cancel:Arc<Cancellation>)->Result<Receipt,ClipboardFact>{
+            assert_eq!(clip,"1");self.0.at("before_empty");if self.0.change_before.swap(false,Ordering::SeqCst){self.0.sequence.store(11,Ordering::SeqCst);}
+            if !cancel.valid(){return Err(ClipboardFact::NotWritten);}
+            if self.0.sequence.load(Ordering::SeqCst)!=baseline{return Err(ClipboardFact::Changed);}
+            self.0.writes.fetch_add(1,Ordering::SeqCst);self.0.sequence.store(20,Ordering::SeqCst);self.0.at("after_write");
+            Ok(Receipt{operation:1,owner:9,sequence:20,marker:[1;28]})
+        }
+        fn matches(&mut self,_:&Receipt)->ReceiptCheck{let check=self.0.checks.fetch_add(1,Ordering::SeqCst)+1;if self.0.unknown_check.load(Ordering::SeqCst)==check{return ReceiptCheck::Unknown;}if self.0.sequence.load(Ordering::SeqCst)==20{ReceiptCheck::Match}else{ReceiptCheck::Changed}}
+    }
+    impl Ports for Fake {
+        fn sequence(&self)->Option<u32>{Some(self.e.sequence.load(Ordering::SeqCst))}
+        fn writer(&self)->Option<Box<dyn PasteWrite>>{Some(Box::new(Writer(self.e.clone())))}
+        fn observe(&self,_:&Target,_:&Cancellation)->Option<Observation>{let index=self.e.observes.fetch_add(1,Ordering::SeqCst);self.e.at(if index==0{"before_observation"}else{"final_observation"});Some(if index==0{&self.observation}else{self.final_observation.as_ref().unwrap_or(&self.observation)}.clone())}
+        fn hide(&self,_:&str,cancel:&Cancellation)->bool{self.e.at("hide");cancel.valid()}
+        fn restore(&self,_:&Target,cancel:&Cancellation)->bool{self.e.at("restore");cancel.valid()}
+        fn released(&self,cancel:&Cancellation)->bool{self.e.at("released");cancel.valid()}
+        fn ready_to_send(&self,_:&Target,cancel:&Cancellation)->bool{self.e.at("ready");cancel.valid()}
+        fn send(&self)->u32{self.e.at("send");self.e.sends.fetch_add(1,Ordering::SeqCst);self.e.count}
+    }
+    fn fake(count:u32,hook:impl Fn(&str)+Send+Sync+'static)->Fake{Fake{e:Arc::new(Effects{sequence:AtomicU32::new(10),writes:AtomicUsize::new(0),sends:AtomicUsize::new(0),observes:AtomicUsize::new(0),checks:AtomicUsize::new(0),unknown_check:AtomicUsize::new(0),change_before:AtomicBool::new(false),count,hook:Box::new(hook)}),observation:observation(),final_observation:None}}
+    fn bound()->Coordinator{let c=Coordinator::new(true);c.bind("a",Some(observation()));c}
+    fn diagnosed(c:&Coordinator,f:&Fake)->(Snapshot,serde_json::Value){
+        let operation=c.admit("a","r","1",f.sequence()).unwrap();let mut line=None;
+        let result=c.run_with_diagnostic(operation,f,|record|{
+            assert!(c.state.try_lock().is_ok(),"diagnostic under state lock");
+            assert!(!matches!(c.send_gate.try_lock(),Err(std::sync::TryLockError::WouldBlock)),"diagnostic under send gate");
+            assert_eq!(c.snapshot().phase,"terminal","state must finish before diagnostic IO");
+            line=Some(record.line().unwrap());
+        });
+        let line=line.expect("every admitted attempt reports its local outcome");assert!(line.len()<=512);assert_eq!(line.last(),Some(&b'\n'));
+        let record:serde_json::Value=serde_json::from_slice(&line).unwrap();
+        assert_eq!(record.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),vec!["clipboard","input","kind","reason","schema","stage"]);
+        assert_eq!(record["schema"],1);assert_eq!(record["kind"],"auto_paste_attempt_result");
+        assert_eq!(record["clipboard"],serde_json::to_value(&result.clipboard).unwrap());
+        assert_eq!(record["input"],serde_json::to_value(&result.input).unwrap());
+        assert_eq!(record["reason"],serde_json::to_value(&result.reason).unwrap());(result,record)
+    }
+    #[test]fn auto_paste_diagnostic_distinguishes_post_write_stops_without_sending(){
+        for (hook,stage,reason) in [("hide","hide","cancelled"),("restore","restore","target_changed"),("released","key_release","timeout"),("ready","ready_to_send","target_changed")]{
+            let c=Arc::new(bound());let owner=c.clone();let f=fake(4,move|at|if at==hook{owner.cancel()});
+            let(result,record)=diagnosed(&c,&f);assert_eq!(record["stage"],stage);assert_eq!(record["reason"],reason);
+            assert_eq!(result.clipboard,ClipboardFact::Written);assert_eq!(result.input,InputFact::NotSent);assert_eq!(f.e.sends.load(Ordering::SeqCst),0);
+        }
+        let c=bound();let mut f=fake(4,|_|{});let mut final_observation=observation();final_observation.ime=Ime::Unknown;f.final_observation=Some(final_observation);
+        let(_,record)=diagnosed(&c,&f);assert_eq!(record["stage"],"final_observation");assert_eq!(f.e.sends.load(Ordering::SeqCst),0);
+        let c=bound();let f=fake(4,|_|{});f.e.unknown_check.store(2,Ordering::SeqCst);
+        let(_,record)=diagnosed(&c,&f);assert_eq!(record["stage"],"final_receipt");assert_eq!(record["clipboard"],"unknown");assert_eq!(f.e.sends.load(Ordering::SeqCst),0);
+    }
+    #[test]fn auto_paste_diagnostic_preserves_zero_complete_partial_and_unknown_dispatch(){
+        for (count,input) in [(0,InputFact::Zero),(4,InputFact::Complete),(1,InputFact::Partial)]{
+            let c=bound();let f=fake(count,|_|{});let(result,record)=diagnosed(&c,&f);
+            assert_eq!(record["stage"],"input_dispatch");assert_eq!(result.input,input);assert_eq!(f.e.sends.load(Ordering::SeqCst),1);
+        }
+        let c=bound();let f=fake(4,|at|if at=="send"{panic!("synthetic dispatch panic")});let(result,record)=diagnosed(&c,&f);
+        assert_eq!(record["stage"],"input_dispatch");assert_eq!(record["reason"],"input_result_unknown");assert_eq!(result.input,InputFact::Unknown);
+    }
+    #[test]fn auto_paste_diagnostic_suppresses_oversized_records(){
+        const TOO_LONG:[u8;512]=[b'x';512];
+        let record=AttemptDiagnostic{schema:1,kind:"auto_paste_attempt_result",stage:std::str::from_utf8(&TOO_LONG).unwrap(),clipboard:ClipboardFact::Written,input:InputFact::NotSent,reason:None};
+        assert!(record.line().is_none());
+    }
+    #[test]fn auto_paste_unknown_receipt_at_either_check_never_sends_or_claims_changed(){
+        for check in [1,2]{let c=bound();let f=fake(4,|_|{});f.e.unknown_check.store(check,Ordering::SeqCst);
+            let result=c.execute("a","r","1",&f);assert_eq!(result.clipboard,ClipboardFact::Unknown);
+            assert_eq!(result.reason.as_deref(),Some("clipboard_check_unknown"));assert_eq!(result.input,InputFact::NotSent);
+            assert_eq!(f.e.checks.load(Ordering::SeqCst),check);assert_eq!(f.e.sends.load(Ordering::SeqCst),0);
+        }
+    }
+    #[test]fn auto_paste_target_guard_is_sticky_and_cannot_be_replaced(){
+        struct Valid(AtomicBool);impl TargetValidity for Valid{fn valid(&self)->bool{self.0.load(Ordering::Acquire)}}
+        let target=Arc::new(Valid(AtomicBool::new(true)));let token=Cancellation::new(Instant::now()+Duration::from_secs(3));
+        assert!(token.bind_target(target.clone()));assert!(token.valid());target.0.store(false,Ordering::Release);assert!(!token.valid());
+        assert!(!token.bind_target(Arc::new(Valid(AtomicBool::new(true)))));assert!(!token.valid());
+    }
+    #[test]fn auto_paste_default_off_manual_and_old_sessions_have_no_side_effects(){
+        let f=fake(4,|_|{});let off=Coordinator::new(false);off.bind("a",Some(observation()));off.execute("a","r","1",&f);
+        let manual=Coordinator::new(true);manual.bind("a",None);manual.execute("a","r","1",&f);
+        bound().execute("old","r","1",&f);assert_eq!(f.e.writes.load(Ordering::SeqCst),0);assert_eq!(f.e.sends.load(Ordering::SeqCst),0);
+    }
+    #[test]fn auto_paste_old_hide_cannot_cancel_current_session(){let c=bound();assert!(!c.cancel_session("old"));assert!(c.snapshot().eligible);let f=fake(4,|_|{});assert_eq!(c.execute("a","r","1",&f).input,InputFact::Complete);}
+    #[test]fn auto_paste_duplicate_requests_write_and_send_at_most_once(){let c=bound();let f=fake(4,|_|{});let first=c.execute("a","r","1",&f);let second=c.execute("a","different","1",&f);assert_eq!(first.input,InputFact::Complete);assert_eq!(first.operation_id,second.operation_id);assert_eq!(f.e.writes.load(Ordering::SeqCst),1);assert_eq!(f.e.sends.load(Ordering::SeqCst),1);}
+    #[test]fn auto_paste_changed_control_and_lost_watch_are_rejected_before_write(){for change in 0..3{let c=bound();let mut f=fake(4,|_|{});match change{0=>f.observation.target.focus=7,1=>f.observation.watch_valid=false,_=>f.observation.target.control=vec![7]};let result=c.execute("a","r","1",&f);assert_eq!(result.input,InputFact::NotSent);assert_eq!(f.e.writes.load(Ordering::SeqCst),0);}}
+    #[test]fn auto_paste_final_target_permission_and_ime_are_rechecked_after_write(){for change in 0..8{let c=bound();let mut f=fake(4,|_|{});let mut final_observation=observation();match change{0=>final_observation.target.focus=7,1=>final_observation.target.window=7,2=>final_observation.target.created=7,3=>final_observation.target.control=vec![7],4=>final_observation.normal=false,5=>final_observation.ime=Ime::Unknown,6=>final_observation.ime=Ime::Composing,_=>final_observation.watch_valid=false};f.final_observation=Some(final_observation);let result=c.execute("a","r","1",&f);assert_eq!(result.clipboard,ClipboardFact::Written);assert_eq!(result.input,InputFact::NotSent);assert_eq!(f.e.writes.load(Ordering::SeqCst),1);assert_eq!(f.e.sends.load(Ordering::SeqCst),0);}}
+    #[test]fn auto_paste_external_copy_before_empty_is_never_overwritten(){let c=bound();let f=fake(4,|_|{});f.e.change_before.store(true,Ordering::SeqCst);let result=c.execute("a","r","1",&f);assert_eq!(result.clipboard,ClipboardFact::Changed);assert_eq!(f.e.writes.load(Ordering::SeqCst),0);assert_eq!(f.e.sequence.load(Ordering::SeqCst),11);}
+    #[test]fn auto_paste_external_copy_after_write_prevents_return_and_send(){
+        let c=bound();let f=fake(4,|_|{});let operation=c.admit("a","r","1",Some(10)).unwrap();
+        struct Changed<'a>(&'a Fake);impl Ports for Changed<'_>{
+            fn sequence(&self)->Option<u32>{self.0.sequence()}fn writer(&self)->Option<Box<dyn PasteWrite>>{struct W(Box<dyn PasteWrite>,Arc<Effects>);impl PasteWrite for W{fn write(&mut self,c:&str,b:u32,t:Arc<Cancellation>)->Result<Receipt,ClipboardFact>{let r=self.0.write(c,b,t);self.1.sequence.store(30,Ordering::SeqCst);r}fn matches(&mut self,r:&Receipt)->ReceiptCheck{self.0.matches(r)}}Some(Box::new(W(self.0.writer().unwrap(),self.0.e.clone())))}
+            fn observe(&self,t:&Target,c:&Cancellation)->Option<Observation>{self.0.observe(t,c)}fn hide(&self,_:&str,_:&Cancellation)->bool{panic!("must not return after external copy")}fn restore(&self,_:&Target,_:&Cancellation)->bool{panic!()}fn released(&self,_:&Cancellation)->bool{panic!()}fn ready_to_send(&self,_:&Target,_:&Cancellation)->bool{panic!()}fn send(&self)->u32{panic!()}}
+        let result=c.run(operation,&Changed(&f));assert_eq!(result.clipboard,ClipboardFact::Changed);assert_eq!(f.e.sequence.load(Ordering::SeqCst),30);assert_eq!(f.e.sends.load(Ordering::SeqCst),0);
+    }
+    #[test]fn auto_paste_cancellation_and_shutdown_at_each_boundary_never_send(){for stage in ["before_empty","after_write","hide","restore","released","final_observation","ready"]{for shutdown in [false,true]{let c=Arc::new(bound());let owner=c.clone();let f=fake(4,move|at|{if at==stage{if shutdown{owner.seal()}else{owner.cancel()}}});let result=c.execute("a","r","1",&f);assert_eq!(result.input,InputFact::NotSent,"{stage}");assert_eq!(f.e.sends.load(Ordering::SeqCst),0);}}}
+    #[test]fn auto_paste_common_deadline_uses_injected_clock_without_sleep(){for stage in ["before_empty","after_write","restore","final_observation","ready"]{let clock=Arc::new(Time{base:Instant::now(),ms:AtomicUsize::new(0)});let c=Coordinator::with_clock(true,clock.clone());c.bind("a",Some(observation()));let f=fake(4,move|at|if at==stage{clock.ms.store(3000,Ordering::SeqCst)});assert_eq!(c.execute("a","r","1",&f).input,InputFact::NotSent);assert_eq!(f.e.sends.load(Ordering::SeqCst),0);}}
+    #[test]fn auto_paste_partial_input_disables_future_sessions_and_zero_does_not_retry(){for count in [0,2,4]{let c=bound();let f=fake(count,|_|{});let r=c.execute("a","r","1",&f);assert_eq!(r.input,match count{0=>InputFact::Zero,4=>InputFact::Complete,_=>InputFact::Partial});c.execute("a","r","1",&f);assert_eq!(f.e.sends.load(Ordering::SeqCst),1);c.bind("b",Some(observation()));assert_eq!(c.snapshot().eligible,count!=2);}}
+    #[test]fn auto_paste_late_completion_cannot_revive_old_session_barrier(){let c=Arc::new(bound());let(entered,rx)=std::sync::mpsc::channel();let(release,go)=std::sync::mpsc::channel();let go=Mutex::new(go);let f=Arc::new(fake(4,move|stage|if stage=="after_write"{entered.send(()).unwrap();go.lock().unwrap().recv().unwrap();}));let owner=c.clone();let ports=f.clone();let task=std::thread::spawn(move||owner.execute("a","r","1",&*ports));rx.recv_timeout(Duration::from_secs(2)).unwrap();c.bind("b",Some(observation()));release.send(()).unwrap();task.join().unwrap();assert_eq!(c.snapshot().session_id.as_deref(),Some("b"));assert_eq!(f.e.sends.load(Ordering::SeqCst),0);}
+    #[test]fn auto_paste_observer_outcomes_preserve_response_and_retained_ownership(){
+        struct Process{exited:bool,reaped:Arc<AtomicBool>,value:bool,drops:Arc<AtomicUsize>,responses:Arc<AtomicUsize>}
+        impl Drop for Process{fn drop(&mut self){self.drops.fetch_add(1,Ordering::SeqCst);}}
+        impl ObservationProcess for Process{
+            fn wait(&mut self,_:Instant)->bool{self.exited}fn terminate(&mut self){}
+            fn reap(&mut self,_:Instant)->bool{self.reaped.load(Ordering::SeqCst)}
+            fn response(&mut self)->Option<Observation>{self.responses.fetch_add(1,Ordering::SeqCst);self.value.then(observation)}
+        }
+        for (exited,value,outcome) in [(true,true,"observed"),(true,false,"response_none"),(false,true,"timed_out")]{
+            let drops=Arc::new(AtomicUsize::new(0));let responses=Arc::new(AtomicUsize::new(0));let p=Process{exited,reaped:Arc::new(AtomicBool::new(true)),value,drops:drops.clone(),responses:responses.clone()};
+            let mut s=ObserverSupervisor::new();let result=s.observe(||Some(Box::new(p)),Instant::now()+Duration::from_secs(3));
+            assert_eq!(s.last_outcome(),outcome);assert_eq!(result.is_some(),exited&&value);assert_eq!(responses.load(Ordering::SeqCst),usize::from(exited));assert_eq!(drops.load(Ordering::SeqCst),1);
+        }
+        let mut s=ObserverSupervisor::new();assert!(s.observe(||None,Instant::now()+Duration::from_secs(1)).is_none());assert_eq!(s.last_outcome(),"spawn_failed");
+        assert!(s.observe(||panic!("expired deadline must not spawn"),Instant::now()-Duration::from_secs(1)).is_none());assert_eq!(s.last_outcome(),"deadline");
+        let drops=Arc::new(AtomicUsize::new(0));let reaped=Arc::new(AtomicBool::new(false));let responses=Arc::new(AtomicUsize::new(0));
+        let p=Process{exited:false,reaped:reaped.clone(),value:true,drops:drops.clone(),responses};
+        assert!(s.observe(||Some(Box::new(p)),Instant::now()+Duration::from_secs(1)).is_none());assert_eq!(s.last_outcome(),"unreaped");assert!(s.disabled());assert_eq!(drops.load(Ordering::SeqCst),0);
+        assert!(s.observe(||panic!("must not replace retained child"),Instant::now()+Duration::from_secs(1)).is_none());assert_eq!(s.last_outcome(),"disabled");
+        assert!(!s.cleanup(Instant::now()));reaped.store(true,Ordering::SeqCst);assert!(s.cleanup(Instant::now()));assert_eq!(drops.load(Ordering::SeqCst),1);
+    }
+    #[test]fn observer_hang_reap_failure_retains_resource_and_blocks_replacement(){
+        struct Process{reap:Arc<AtomicBool>,terminated:Arc<AtomicUsize>}impl ObservationProcess for Process{fn wait(&mut self,_:Instant)->bool{false}fn terminate(&mut self){self.terminated.fetch_add(1,Ordering::SeqCst);}fn reap(&mut self,_:Instant)->bool{self.reap.load(Ordering::SeqCst)}fn response(&mut self)->Option<Observation>{panic!("timed out observations cannot be consumed")}}
+        let reap=Arc::new(AtomicBool::new(false));let terminated=Arc::new(AtomicUsize::new(0));let mut supervisor=ObserverSupervisor::new();let deadline=Instant::now()+Duration::from_secs(3);
+        assert!(supervisor.observe(||Some(Box::new(Process{reap:reap.clone(),terminated:terminated.clone()})),deadline).is_none());assert_eq!(terminated.load(Ordering::SeqCst),1);assert!(supervisor.disabled());assert!(supervisor.observe(||panic!("must not spawn replacement"),deadline).is_none());assert!(!supervisor.cleanup(deadline));reap.store(true,Ordering::SeqCst);assert!(supervisor.cleanup(deadline));assert!(supervisor.observe(||panic!("reaping cannot clear disable latch"),deadline).is_none());
+    }
+    #[test]fn observer_timeout_with_confirmed_reap_cannot_use_late_response(){struct P;impl ObservationProcess for P{fn wait(&mut self,_:Instant)->bool{false}fn terminate(&mut self){}fn reap(&mut self,_:Instant)->bool{true}fn response(&mut self)->Option<Observation>{panic!()}}let mut s=ObserverSupervisor::new();assert!(s.observe(||Some(Box::new(P)),Instant::now()+Duration::from_secs(1)).is_none());assert!(!s.disabled());assert!(s.cleanup(Instant::now()));}
+}

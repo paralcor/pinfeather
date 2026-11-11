@@ -8,6 +8,12 @@ fn main() {
                 std::process::exit(2);
             }
         }
+        Ok(pinfeather_lib::config::LaunchMode::AutoPasteObserver) => {
+            if pinfeather_lib::platform::auto_paste::observer_entry().is_err(){std::process::exit(2);}
+        }
+        Ok(pinfeather_lib::config::LaunchMode::AutoPasteEventDiagnostic) => {
+            if pinfeather_lib::platform::auto_paste::event_diagnostic_entry().is_err(){std::process::exit(2);}
+        }
         Ok(pinfeather_lib::config::LaunchMode::Host(args)) => {
             pinfeather_lib::run(args);
         }

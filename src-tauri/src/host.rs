@@ -43,6 +43,8 @@ pub struct SharedRuntime {
     pub before_policy:Mutex<Option<Arc<dyn Fn()+Send+Sync>>>,
     #[cfg(feature="test-fixtures")]
     pub before_settings_replace:Mutex<Option<Arc<dyn Fn()+Send+Sync>>>,
+    #[cfg(all(test,feature="test-fixtures"))]
+    auto_copy_queued:Mutex<Option<SyncSender<()>>>,
 }
 enum Target {File(PathBuf),#[cfg(feature="test-fixtures")] Memory,#[cfg(feature="test-fixtures")] Manual{path:PathBuf,product:PathBuf}}
 #[derive(Debug,serde::Deserialize)]
@@ -56,6 +58,7 @@ pub enum HistoryManagement {
 pub struct HistoryManagementResult { pub items:u64, pub deleted:u64, pub backup_path:Option<String> }
 
 enum Query {
+    AutoCopy(i64,u32,Arc<crate::auto_paste::Cancellation>,Arc<WritePermit>,SyncSender<Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>>),
     Manage(HistoryManagement,PathBuf,Instant,SyncSender<ContractResult<HistoryManagementResult>>),
     List(ListClipsRequest,SyncSender<ContractResult<ListClipsResult>>),
     Copy(i64,Instant,WritePermit,SyncSender<WriteReply>),
@@ -188,6 +191,10 @@ impl SharedRuntime {
 }
 
 impl HostRuntime {
+    pub fn auto_paste_writer(self:&Arc<Self>,target:Arc<dyn crate::auto_paste::TargetValidity>)->Option<Box<dyn crate::auto_paste::PasteWrite>> {
+        if self.shared.copy_stopping.load(Ordering::Acquire)||self.shared.copy_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){return None;}
+        Some(Box::new(AutoPasteWriter{runtime:self.clone(),permit:Arc::new(WritePermit(self.shared.copy_busy.clone())),target}))
+    }
     pub fn start(data_dir:PathBuf,events:Events)->ContractResult<Self>{
         let instance=single_instance()?;
         Self::create(Target::File(data_dir.join("history.sqlite3")),data_dir.display().to_string(),events,true,Some(instance))
@@ -209,6 +216,7 @@ impl HostRuntime {
             cleanup_errors:Mutex::new(Vec::new()),
             settings_file:Mutex::new(None),
             #[cfg(all(test,feature="test-fixtures"))]test_cleanup_attempt:Mutex::new(None),
+            #[cfg(all(test,feature="test-fixtures"))]auto_copy_queued:Mutex::new(None),
             #[cfg(feature="test-fixtures")]test_writer:Mutex::new(None),
             #[cfg(feature="test-fixtures")]before_commit:Mutex::new(None),
             #[cfg(feature="test-fixtures")]before_policy:Mutex::new(None),
@@ -436,9 +444,15 @@ fn copy_result(request:&CopyClipTextRequest,result:WriteReply)->CopyClipTextResu
 }
 
 fn execute_copy(shared:&SharedRuntime,store:&Option<Store>,id:i64,deadline:Instant)->WriteReply{
+    execute_copy_checked(shared,store,id,deadline,None).0
+}
+fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,id:i64,deadline:Instant,guard:Option<(u32,Arc<crate::auto_paste::Cancellation>)>)->(WriteReply,Option<crate::auto_paste::Receipt>){
+    let mut receipt=None;
+    let result=(|| -> WriteReply {
     let before_write=||{
         if shared.copy_stopping.load(Ordering::Acquire){return Err(ContractError::new(ErrorCode::Busy,"runtime is stopping"));}
         if Instant::now()>=deadline{return Err(ContractError::new(ErrorCode::Timeout,"clipboard write expired"));}
+        if guard.as_ref().is_some_and(|(_,cancel)|!cancel.valid()){return Err(ContractError::new(ErrorCode::TargetChanged,"auto paste cancelled"));}
         Ok(())
     };
     before_write()?;
@@ -469,13 +483,50 @@ fn execute_copy(shared:&SharedRuntime,store:&Option<Store>,id:i64,deadline:Insta
         if !s.user_enabled&&s.origins.len()>=crate::clipboard::origin::MAX_OPERATIONS{s.origins.retire_finished_noncurrent();}
         s.origins.begin()?
     };
-    let attempt=crate::clipboard::origin::write_registered_text(writer.as_mut(),owner.owner,counter,&marker,&text.data,before_write);
+    let attempt=if let Some((baseline,_))=&guard {
+        crate::clipboard::origin::write_registered_text_checked(writer.as_mut(),owner.owner,counter,&marker,&text.data,|api|{
+            before_write()?;
+            if *baseline==0||api.sequence()!=*baseline{return Err(ContractError::new(ErrorCode::ClipboardChanged,"clipboard changed before write"));}
+            Ok(())
+        },true)
+    }else{crate::clipboard::origin::write_registered_text(writer.as_mut(),owner.owner,counter,&marker,&text.data,before_write)};
     // Native writer Drop may finish a failed close. Keep the listener borrowed
     // through that cleanup and the final origin-registry transition.
     drop(writer);
     shared.state.lock().unwrap_or_else(|e|e.into_inner()).origins.finish(counter,attempt.sequence);
     drop(owner);
-    attempt.result
+    receipt=attempt.receipt;attempt.result
+    })();(result,receipt)
+}
+struct AutoPasteWriter {runtime:Arc<HostRuntime>,permit:Arc<WritePermit>,target:Arc<dyn crate::auto_paste::TargetValidity>}
+impl crate::auto_paste::PasteWrite for AutoPasteWriter {
+    fn write(&mut self,clip:&str,baseline:u32,cancel:Arc<crate::auto_paste::Cancellation>)->Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>{
+        use crate::auto_paste::ClipboardFact;
+        if !cancel.bind_target(self.target.clone())||!cancel.valid(){return Err(ClipboardFact::NotWritten);}
+        let request=parse_copy_clip_text_request(&serde_json::json!({"request_id":"auto-paste","clip_id":clip})).map_err(|_|ClipboardFact::NotWritten)?;
+        let(tx,rx)=mpsc::sync_channel(1);
+        let deadline=cancel.deadline();
+        self.runtime.queries.try_send(Query::AutoCopy(positive_id_as_i64(&request.clip_id),baseline,cancel,self.permit.clone(),tx)).map_err(|_|ClipboardFact::NotWritten)?;
+        #[cfg(all(test,feature="test-fixtures"))]
+        if let Some(queued)=self.runtime.shared.auto_copy_queued.lock().unwrap().as_ref(){let _=queued.try_send(());}
+        self.runtime.shared.wake.notify_all();
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or(Err(ClipboardFact::Unknown))
+    }
+    fn matches(&mut self,receipt:&crate::auto_paste::Receipt)->crate::auto_paste::ReceiptCheck {
+        use crate::clipboard::origin::WriteApi;
+        use crate::auto_paste::ReceiptCheck;
+        #[cfg(feature="test-fixtures")]
+        let factory=self.runtime.shared.test_writer.lock().unwrap_or_else(|e|e.into_inner()).clone();
+        let native=||{if !self.runtime.shared.native_writes{return Err(ContractError::new(ErrorCode::PermissionUnknown,"native writes disabled"));}Ok(Box::new(crate::clipboard::windows::WindowsWriter::new()?) as Box<dyn WriteApi>)};
+        #[cfg(feature="test-fixtures")]
+        let api=if let Some(factory)=factory{factory().map(|w|w as Box<dyn WriteApi>)}else{native()};
+        #[cfg(not(feature="test-fixtures"))]
+        let api=native();
+        let Ok(mut api)=api else{return ReceiptCheck::Unknown;};
+        if api.open(receipt.owner).is_err(){return ReceiptCheck::Unknown;}
+        let checked=api.check_receipt(receipt);let closed=api.close().is_ok();
+        if checked==ReceiptCheck::Match&&!closed{ReceiptCheck::Unknown}else{checked}
+    }
 }
 fn finish_thread(slot:&Mutex<Option<JoinHandle<()>>>,deadline:Instant,cleanup_failed:&std::sync::atomic::AtomicBool)->ContractResult<()> {
     use std::os::windows::io::AsRawHandle;
@@ -518,6 +569,12 @@ fn manage_on_storage(shared:&SharedRuntime,store:&mut Option<Store>,request:Hist
 fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<Query>){
     loop {
         for _ in 0..4 {match queries.try_recv(){
+            Ok(Query::AutoCopy(id,baseline,cancel,permit,reply))=>{
+                use crate::auto_paste::ClipboardFact;
+                let(result,receipt)=execute_copy_checked(shared,store,id,cancel.deadline(),Some((baseline,cancel)));
+                let result=match result{Ok(_)=>receipt.ok_or(ClipboardFact::Unknown),Err(f)=>Err(if f.error.code==ErrorCode::ClipboardChanged{ClipboardFact::Changed}else if f.may_have_written{ClipboardFact::Unknown}else{ClipboardFact::NotWritten})};
+                drop(permit);let _=reply.send(result);shared.wake.notify_all();
+            }
             Ok(Query::Manage(request,directory,deadline,reply))=>{
                 let result=manage_on_storage(shared,store,request,&directory,deadline);
                 let changed=result.as_ref().is_ok_and(|r|r.deleted>0);

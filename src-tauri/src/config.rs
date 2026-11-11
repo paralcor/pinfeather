@@ -97,16 +97,25 @@ pub const WORKER_MODE_FLAG: &str = "--capture-worker-v1";
 pub enum LaunchMode {
     Host(HostArgs),
     Worker,
+    AutoPasteObserver,
+    AutoPasteEventDiagnostic,
 }
 
 pub struct HostArgs {
     pub data_dir: PathBuf,
     pub start_paused: bool,
+    pub enable_auto_paste_p1: bool,
     pub measurement: Option<crate::measurement::MeasureArgs>,
 }
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode, String> {
     let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|arg|arg=="--auto-paste-event-diagnostic-v2"||arg=="--auto-paste-event-diagnostic-v1") {
+        return if args==["--auto-paste-event-diagnostic-v2"] {Ok(LaunchMode::AutoPasteEventDiagnostic)} else {Err("event diagnostic mode accepts no other arguments".into())};
+    }
+    if args.iter().any(|arg|arg=="--auto-paste-observer-v1") {
+        return if args==["--auto-paste-observer-v1"] {Ok(LaunchMode::AutoPasteObserver)} else {Err("observer mode accepts no other arguments".into())};
+    }
     if args.iter().any(|arg| arg == WORKER_MODE_FLAG) {
         if args.iter().any(|arg| arg.starts_with("--measure-")) { return Err("measurement parameters are not allowed in worker mode".into()); }
         return Ok(LaunchMode::Worker);
@@ -114,6 +123,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
 
     let mut data_dir: Option<PathBuf> = None;
     let mut start_paused = false;
+    let mut enable_auto_paste_p1 = false;
     let mut measurement = std::collections::HashMap::<String,String>::new();
     let mut index = 0;
     while index < args.len() {
@@ -133,6 +143,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
                 data_dir = Some(normalize_data_dir(value)?);
                 index += 2;
             }
+            "--enable-auto-paste-p1" => {
+                if enable_auto_paste_p1 {return Err("duplicate auto paste flag".into());}
+                enable_auto_paste_p1=true;index+=1;
+            }
             "--start-paused" => {
                 start_paused = true;
                 index += 1;
@@ -150,6 +164,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
     Ok(LaunchMode::Host(HostArgs {
         data_dir,
         start_paused,
+        enable_auto_paste_p1,
         measurement,
     }))
 }
@@ -201,12 +216,23 @@ pub fn prepare_data_dir(data_dir: &Path) -> Result<PreparedDataDir, String> {
 #[cfg(test)]
 mod tests {
     use super::{parse_args, LaunchMode};
+    #[test]fn auto_paste_event_diagnostic_mode_is_narrow(){
+        assert!(parse_args(["--auto-paste-event-diagnostic-v2".into()]).is_ok());
+        for extra in ["--data-dir","--auto-paste-observer-v1","--capture-worker-v1","--enable-auto-paste-p1","--auto-paste-event-diagnostic-v1"]{assert!(parse_args(["--auto-paste-event-diagnostic-v2".into(),extra.into()]).is_err());}
+        assert!(parse_args(["--auto-paste-event-diagnostic-v1".into()]).is_err());
+        assert!(parse_args(["--capture-worker-v1".into(),"--auto-paste-event-diagnostic-v1".into()]).is_err());
+    }
     use std::path::PathBuf;
+    #[test]fn auto_paste_p1_is_explicit_default_off_and_observer_mode_is_narrow(){
+        for enabled in [false,true]{let mut args=vec!["--data-dir".to_owned(),r"D:\Synthetic\P1".to_owned()];if enabled{args.push("--enable-auto-paste-p1".into());}let LaunchMode::Host(host)=parse_args(args).unwrap() else{panic!()};assert_eq!(host.enable_auto_paste_p1,enabled);}
+        assert!(matches!(parse_args(["--auto-paste-observer-v1".into()]),Ok(LaunchMode::AutoPasteObserver)));
+        for extra in ["--data-dir","--enable-auto-paste-p1","--capture-worker-v1","arbitrary.ps1"]{assert!(parse_args(["--auto-paste-observer-v1".into(),extra.into()]).is_err());}
+    }
 
     fn data_dir(value: &str) -> Result<PathBuf, String> {
         match parse_args(["--data-dir", value].map(String::from))? {
             LaunchMode::Host(args) => Ok(args.data_dir),
-            LaunchMode::Worker => Err(String::from("unexpected worker mode")),
+            LaunchMode::Worker | LaunchMode::AutoPasteObserver | LaunchMode::AutoPasteEventDiagnostic => Err(String::from("unexpected worker mode")),
         }
     }
 

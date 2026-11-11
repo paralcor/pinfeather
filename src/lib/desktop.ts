@@ -7,6 +7,7 @@ import { parseCopyClipTextRequest, parseCopyClipTextResult, type CopyClipTextRes
 import { parseStatusResult, parseListClipsRequest, parseListClipsResult, parseGetClipTextRequest, parseGetClipTextResult, parseRevisionEvent, type StatusResult, type ListClipsResult, type ListCursor, type GetClipTextResult, type ContractResult } from "./ipc";
 import { parseSetExcludedAppsRequest } from "./ipc";
 import { measurementEnabled, nativeMeasurement, type MeasurementTransport } from "./measurement";
+import { parseAutoPasteRequest,parseAutoPasteSnapshot,type AutoPasteControl } from "./auto-paste";
 
 function settingsSnapshot(value: unknown) { const state = parseSettingsSnapshot(value); if (!state) throw new Error("invalid settings state"); return state; }
 export const nativeSettingsControl: SettingsControl = {
@@ -17,6 +18,7 @@ export const nativeSettingsControl: SettingsControl = {
 };
 
 export interface DesktopBridge {
+  autoPaste?:AutoPasteControl;
   available: boolean;
   measurement?: MeasurementTransport;
   status(): Promise<StatusResult>;
@@ -35,6 +37,7 @@ export const nativeResidencyControl: ResidencyControl = {
   async retrySaving() { checked(parseStatusResult(await invoke("retry_exit_saving"))); },
 };
 export interface ManualPanelControl {
+  autoPasteState?():ReturnType<AutoPasteControl["snapshot"]>;
   available: boolean;
   snapshot(): Promise<ManualPanelSnapshot>;
   subscribe(callback: (snapshot: ManualPanelSnapshot) => void): Promise<() => void>;
@@ -47,13 +50,23 @@ function panelSnapshot(value: unknown) { const result = parseManualPanelSnapshot
 // This WebView can replace its model on reopen while the old IPC is still unsettled.
 let manualPanelCopyPending = false;
 export const nativePanelControl: ManualPanelControl = {
+  async autoPasteState(){return autoSnapshot(await invoke("get_auto_paste_state_v1"));},
   available: isTauri(),
   async snapshot() { return panelSnapshot(await invoke("get_manual_panel_state")); },
   async subscribe(callback) { return listen("manual_panel_changed", event => { const result = parseManualPanelSnapshot(event.payload); if (result) callback(result); }); },
   async open() { return panelSnapshot(await invoke("open_manual_panel")); },
   async ready(session) { return panelSnapshot(await invoke("ready_manual_panel", { request: checked(parseManualPanelSessionRequest({ session_id: session })) })); },
   async hide(session) { return panelSnapshot(await invoke("hide_manual_panel", { request: checked(parseManualPanelSessionRequest({ session_id: session })) })); },
-  history(session) { return { ...nativeBridge, async copyText(requestId, clipId) {
+  history(session) { return { ...nativeBridge, autoPaste:{
+    async snapshot(){return autoSnapshot(await invoke("get_auto_paste_state_v1"));},
+    async request(requestId,clipId){
+      const request=parseAutoPasteRequest({session_id:session,request_id:requestId,clip_id:clipId});if(!request)throw new Error("invalid auto paste request");
+      const state=autoSnapshot(await invoke("request_auto_paste_v1",{request}));
+      if(state.session_id!==session||state.request_id!==null&&(state.request_id!==requestId||state.clip_id!==clipId)||state.request_id===null&&(state.phase!=="bound"||state.eligible))throw new Error("uncorrelated auto paste state");
+      return state;
+    },
+    async subscribe(callback){return listen("auto_paste_changed",event=>{const value=parseAutoPasteSnapshot(event.payload);if(value)callback(value);});},
+  }, async copyText(requestId, clipId) {
     const request = checked(parseCopyClipTextRequest({ request_id: requestId, clip_id: clipId }));
     const envelope = checked(parseManualPanelCopyRequest({ session_id: session, request }));
     if (manualPanelCopyPending) return { ...request, outcome: "not_written", reason: "busy" };
@@ -68,6 +81,7 @@ export const nativePanelControl: ManualPanelControl = {
     return { ...request, outcome: "unknown", reason: "protocol_error" };
   } }; },
 };
+function autoSnapshot(value:unknown){const state=parseAutoPasteSnapshot(value);if(!state)throw new Error("invalid auto paste state");return state;}
 function checked<T>(result: ContractResult<T>): T {
   if (!result.ok) throw new Error("无法读取宿主数据，请重试。");
   return result.value;

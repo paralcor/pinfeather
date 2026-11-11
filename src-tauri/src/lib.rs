@@ -9,6 +9,8 @@ pub mod commands;
 pub mod manual_panel;
 pub mod residency;
 pub mod measurement;
+pub mod auto_paste;
+pub mod auto_paste_host;
 
 use config::HostArgs;
 
@@ -60,6 +62,45 @@ mod tests {
         assert!(!allowed("file:///C:/Windows/System32/calc.exe", false));
         assert!(!allowed("javascript:alert(1)", false));
     }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_context_uses_bundled_protocol() {
+        assert!(!tauri::is_dev(),"release candidate requires --features tauri/custom-protocol");
+        assert!(allowed("http://tauri.localhost/index.html",false));
+        assert!(!allowed("http://127.0.0.1:1420/",false));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_context_embeds_matching_frontend_assets() {
+        let context:tauri::Context<tauri::Wry>=tauri::generate_context!();
+        let assets=context.assets();
+        let entry=assets.get(&tauri::utils::assets::AssetKey::from("index.html"))
+            .expect("release candidate must embed index.html; a sibling dist directory is insufficient");
+        let html=std::str::from_utf8(&entry).unwrap();assert!(html.contains("id=\"root\""));
+        let dist=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist");
+        let mut scripts=0;let mut styles=0;
+        for (name,_) in assets.iter(){
+            if name.ends_with(".js")||name.ends_with(".css"){
+                // iter exposes compressed storage; get is the serving/decompression path.
+                let bytes=assets.get(&tauri::utils::assets::AssetKey::from(name.as_ref())).unwrap();
+                assert!(bytes.as_ref()==std::fs::read(dist.join(name.trim_start_matches('/'))).unwrap(),"embedded resource differs: {name}");
+                if name.ends_with(".js"){scripts+=1;}else{styles+=1;}
+            }
+        }
+        assert!(scripts>0&&styles>0,"release entry requires embedded JavaScript and CSS");
+        let mut entry_scripts=0;let mut entry_styles=0;
+        for attribute in ["src=\"","href=\""]{
+            for reference in html.split(attribute).skip(1){
+                let path=reference.split('"').next().unwrap();
+                assert!(path.starts_with("/assets/"),"unexpected release entry reference: {path}");
+                assert!(assets.get(&tauri::utils::assets::AssetKey::from(path)).is_some(),"entry resource missing: {path}");
+                if path.ends_with(".js"){entry_scripts+=1;}if path.ends_with(".css"){entry_styles+=1;}
+            }
+        }
+        assert!(entry_scripts>0&&entry_styles>0,"release entry must reference its JavaScript and CSS");
+    }
 }
 
 pub fn run(args: HostArgs) {
@@ -76,7 +117,7 @@ pub fn run(args: HostArgs) {
     let webview_dir = prepared.webview_dir;
 
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![commands::manage_history,commands::get_status,commands::list_clips,commands::get_clip_text,commands::copy_clip_text,commands::set_capture_enabled,commands::get_manual_panel_state,commands::open_manual_panel,commands::ready_manual_panel,commands::hide_manual_panel,commands::copy_manual_panel_text,commands::get_residency_state,commands::request_exit,commands::retry_exit_saving,commands::get_settings_state,commands::apply_excluded_apps,commands::measure_start_model,commands::measure_invalidate,commands::measure_stop_model,commands::measure_list_clips,commands::measure_ready])
+        .invoke_handler(tauri::generate_handler![commands::request_auto_paste_v1,commands::get_auto_paste_state_v1,commands::manage_history,commands::get_status,commands::list_clips,commands::get_clip_text,commands::copy_clip_text,commands::set_capture_enabled,commands::get_manual_panel_state,commands::open_manual_panel,commands::ready_manual_panel,commands::hide_manual_panel,commands::copy_manual_panel_text,commands::get_residency_state,commands::request_exit,commands::retry_exit_saving,commands::get_settings_state,commands::apply_excluded_apps,commands::measure_start_model,commands::measure_invalidate,commands::measure_stop_model,commands::measure_list_clips,commands::measure_ready])
         .setup(move |app| {
             app.manage(measurement.clone());
             let handle=app.handle().clone();
@@ -102,14 +143,14 @@ pub fn run(args: HostArgs) {
                 .title("片羽 · 快捷面板").inner_size(620.0,560.0).visible(false).focused(false).data_directory(webview_dir)
                 .initialization_script(measurement.script())
                 .on_navigation(|url|navigation_allowed(url,cfg!(debug_assertions))).build();
-            let panel=std::sync::Arc::new(manual_panel::PanelHost::new(app.handle().clone(),quick.is_ok()));
+            let panel=std::sync::Arc::new(manual_panel::PanelHost::new(app.handle().clone(),quick.is_ok(),args.enable_auto_paste_p1));
             app.manage(panel.clone());
             if let Ok(quick)=quick {
                 let p=panel.clone();
                 let m=measurement.clone();
                 quick.on_window_event(move|event|match event{
-                    tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();p.sessions.dismiss(&p.window);},
-                    tauri::WindowEvent::Focused(false)=>{if p.sessions.snapshot().phase=="ready"&&p.window.0.get_webview_window("quick-panel").and_then(|w|w.is_focused().ok())==Some(false){p.sessions.dismiss(&p.window);}},
+                    tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();p.dismiss();},
+                    tauri::WindowEvent::Focused(false)=>{if !p.auto_hiding.load(std::sync::atomic::Ordering::Acquire)&&p.sessions.snapshot().phase=="ready"&&p.window.0.get_webview_window("quick-panel").and_then(|w|w.is_focused().ok())==Some(false){p.dismiss();}},
                     tauri::WindowEvent::Destroyed=>{m.invalidate_window("quick-panel","destroyed");let _=p.stop();},
                     _=>{},
                 });

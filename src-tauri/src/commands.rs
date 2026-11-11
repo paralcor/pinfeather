@@ -83,11 +83,11 @@ pub async fn set_capture_enabled(window:tauri::WebviewWindow,runtime:tauri::Stat
 #[tauri::command]
 pub fn get_manual_panel_state(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>)->ContractResult<crate::manual_panel::PanelSnapshot>{authorize(&window)?;Ok(panel.sessions.snapshot())}
 #[tauri::command]
-pub fn open_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>)->ContractResult<crate::manual_panel::PanelSnapshot>{authorize_main(&window)?;panel.sessions.open(&panel.window)}
+pub fn open_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>)->ContractResult<crate::manual_panel::PanelSnapshot>{authorize_main(&window)?;panel.open_manual()}
 #[tauri::command]
 pub fn ready_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,request:serde_json::Value)->ContractResult<crate::manual_panel::PanelSnapshot>{authorize_panel(&window)?;let session=parse_panel_session(&request)?;panel.sessions.ready(&session,&panel.window)}
 #[tauri::command]
-pub fn hide_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,request:serde_json::Value)->ContractResult<crate::manual_panel::PanelSnapshot>{authorize_panel(&window)?;let session=parse_panel_session(&request)?;panel.sessions.hide(&session,&panel.window)}
+pub fn hide_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,request:serde_json::Value)->ContractResult<crate::manual_panel::PanelSnapshot>{authorize_panel(&window)?;let session=parse_panel_session(&request)?;{panel.auto_paste.cancel_session(&session);panel.sessions.hide(&session,&panel.window)}}
 #[derive(serde::Serialize)]
 pub struct PanelCopyResult {session_id:String,result:CopyClipTextResult}
 #[tauri::command]
@@ -126,4 +126,13 @@ pub async fn manage_history(window:tauri::WebviewWindow,runtime:tauri::State<'_,
     let request:crate::host::HistoryManagement=serde_json::from_value(request).map_err(|_|ContractError::invalid_input("invalid management request"))?;
     let runtime=runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move||runtime.manage_history(request)).await.map_err(|_|join_failed())?
+}
+
+#[tauri::command]
+pub fn get_auto_paste_state_v1(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>)->ContractResult<crate::auto_paste::Snapshot>{authorize(&window)?;Ok(panel.auto_paste.coordinator.snapshot())}
+#[tauri::command]
+pub async fn request_auto_paste_v1(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,runtime:tauri::State<'_,Arc<HostRuntime>>,request:serde_json::Value)->ContractResult<crate::auto_paste::Snapshot>{
+    authorize_panel(&window)?;let request=crate::auto_paste::parse_request(&request)?;
+    let panel=panel.inner().clone();let runtime=runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move||panel.auto_paste.request(&panel,runtime,&request.session_id,&request.request_id,&request.clip_id)).await.map_err(|_|join_failed())?
 }

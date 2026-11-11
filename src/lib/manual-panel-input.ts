@@ -1,6 +1,6 @@
 type KeyIdentity = { key: string; code?: string; keyCode?: number; isComposing?: boolean; repeat?: boolean; ctrlKey?: boolean; altKey?: boolean; metaKey?: boolean };
 type CompositionQuery = { value: string; start: number; end: number };
-export type PanelAction = "copy" | "hide";
+export type PanelAction = "copy" | "paste" | "hide";
 export type PanelIntent = { action: PanelAction; target: EventTarget; context: string };
 type Pointer = { button: number; pointerId: number; isPrimary?: boolean };
 const modifiers = new Set(["Control", "Alt", "Shift", "Meta"]);

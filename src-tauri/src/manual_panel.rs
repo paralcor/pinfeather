@@ -69,6 +69,8 @@ impl PanelWindow for TauriPanelWindow {
     fn publish(&self,snapshot:&PanelSnapshot)->Result<(),String>{use tauri::Emitter;self.0.emit("manual_panel_changed",snapshot).map_err(|_|"快捷面板状态通知失败。".into())}
 }
 pub struct PanelHost {
+    pub auto_paste:crate::auto_paste_host::Host,
+    pub auto_hiding:std::sync::atomic::AtomicBool,
     pub sessions:PanelSessions,
     pub window:TauriPanelWindow,
     pub hotkey:Mutex<Option<crate::platform::hotkey::HotkeyOwner>>,
@@ -81,13 +83,17 @@ fn measured_hotkey_admission(host:&crate::measurement::MeasureHost,ticks:Vec<u64
     (!busy,accepted)
 }
 impl PanelHost {
-    pub fn new(handle:tauri::AppHandle,available:bool)->Self{Self{sessions:PanelSessions::new(available),window:TauriPanelWindow(handle),hotkey:Mutex::new(None),dispatch_pending:std::sync::atomic::AtomicBool::new(false)}}
+    pub fn new(handle:tauri::AppHandle,available:bool,auto_paste:bool)->Self{Self{auto_paste:crate::auto_paste_host::Host::new(auto_paste),auto_hiding:std::sync::atomic::AtomicBool::new(false),sessions:PanelSessions::new(available),window:TauriPanelWindow(handle),hotkey:Mutex::new(None),dispatch_pending:std::sync::atomic::AtomicBool::new(false)}}
+    pub fn open_manual(&self)->ContractResult<PanelSnapshot>{self.auto_paste.cancel();self.auto_hiding.store(false,std::sync::atomic::Ordering::Release);let snapshot=self.sessions.open(&self.window)?;if let Some(id)=&snapshot.session_id{self.auto_paste.coordinator.bind(id,None);}Ok(snapshot)}
+    pub fn dismiss(&self){self.auto_paste.cancel();self.sessions.dismiss(&self.window);}
+    fn capture_target(&self)->Option<crate::auto_paste::Observation>{use tauri::Manager;let hwnd=self.window.0.get_webview_window("quick-panel").and_then(|w|w.hwnd().ok()).map(|h|h.0 as usize)?;self.auto_paste.capture(hwnd)}
+    fn open_hotkey(&self,observation:Option<crate::auto_paste::Observation>)->ContractResult<PanelSnapshot>{if self.auto_paste.coordinator.snapshot().enabled&&(observation.is_none()||!self.auto_paste.binding_valid()){return Err(denied());}self.auto_hiding.store(false,std::sync::atomic::Ordering::Release);let snapshot=self.sessions.open(&self.window)?;if let Some(id)=&snapshot.session_id{self.auto_paste.coordinator.bind(id,observation);use tauri::Emitter;let _=self.window.0.emit("auto_paste_changed",self.auto_paste.coordinator.snapshot());}Ok(snapshot)}
     pub fn start_hotkey(self:&std::sync::Arc<Self>){
         use tauri::Manager;
         if let Some(measurement)=self.window.0.try_state::<crate::measurement::Measurement>(){if measurement.0.is_some(){self.start_measured_hotkey(measurement.inner().clone());return;}}
         use std::sync::{Arc,atomic::Ordering};let weak=Arc::downgrade(self);let report=weak.clone();
         let(owner,result)=crate::platform::hotkey::HotkeyOwner::start(Box::new(crate::platform::hotkey::WindowsHotkey),Arc::new(move||{
-            if let Some(panel)=weak.upgrade(){if panel.dispatch_pending.swap(true,Ordering::AcqRel){return;}let target=panel.clone();if panel.window.0.run_on_main_thread(move||{let _=target.sessions.open(&target.window);target.dispatch_pending.store(false,Ordering::Release);}).is_err(){panel.dispatch_pending.store(false,Ordering::Release);panel.sessions.hotkey("failed",Some("快捷键派发失败，可使用主窗口入口。".into()),&panel.window);}}
+            if let Some(panel)=weak.upgrade(){if panel.dispatch_pending.swap(true,Ordering::AcqRel){return;}let observation=panel.capture_target();let target=panel.clone();if panel.window.0.run_on_main_thread(move||{if target.open_hotkey(observation).is_err(){target.sessions.hotkey("ready",Some("原目标未取得回贴资格，请从主窗口打开面板浏览或复制。".into()),&target.window);}target.dispatch_pending.store(false,Ordering::Release);}).is_err(){panel.dispatch_pending.store(false,Ordering::Release);panel.sessions.hotkey("failed",Some("快捷键派发失败，可使用主窗口入口。".into()),&panel.window);}}
         }),Arc::new(move|error|{if let Some(panel)=report.upgrade(){panel.sessions.hotkey("failed",Some(error),&panel.window);}}));
         *self.hotkey.lock().unwrap_or_else(|e|e.into_inner())=Some(owner);
         self.sessions.hotkey(if result.is_ok(){"ready"}else{"failed"},result.err(),&self.window);
@@ -98,8 +104,8 @@ impl PanelHost {
             if let Some(panel)=weak.upgrade(){
                 let Some(host)=&measurement.0 else{return;};let(dispatch,accepted)=measured_hotkey_admission(host,ticks,&panel.dispatch_pending);
                 if !dispatch{return;}
-                let target=panel.clone();let m=measurement.clone();
-                if panel.window.0.run_on_main_thread(move||{match target.sessions.open(&target.window){Ok(snapshot)=>{if let(Some(host),Some(session),Some((attempt,tick)))=(&m.0,snapshot.session_id,accepted){if host.panel_open(&attempt,tick,session).is_err(){m.invalidate_window("quick-panel","open_failed");}}},Err(_)=>m.invalidate_window("quick-panel","open_failed")};target.dispatch_pending.store(false,Ordering::Release);}).is_err(){panel.dispatch_pending.store(false,Ordering::Release);measurement.invalidate_window("quick-panel","dispatch_failed");panel.sessions.hotkey("failed",Some("快捷键派发失败，可使用主窗口入口。".into()),&panel.window);}
+                let observation=panel.capture_target();let target=panel.clone();let m=measurement.clone();
+                if panel.window.0.run_on_main_thread(move||{match target.open_hotkey(observation){Ok(snapshot)=>{if let(Some(host),Some(session),Some((attempt,tick)))=(&m.0,snapshot.session_id,accepted){if host.panel_open(&attempt,tick,session).is_err(){m.invalidate_window("quick-panel","open_failed");}}},Err(_)=>m.invalidate_window("quick-panel","open_failed")};target.dispatch_pending.store(false,Ordering::Release);}).is_err(){panel.dispatch_pending.store(false,Ordering::Release);measurement.invalidate_window("quick-panel","dispatch_failed");panel.sessions.hotkey("failed",Some("快捷键派发失败，可使用主窗口入口。".into()),&panel.window);}
             }
         }),Arc::new(move|error|{failures.fail();if let Some(panel)=report.upgrade(){panel.sessions.hotkey("failed",Some(error),&panel.window);}}));
         *self.hotkey.lock().unwrap_or_else(|e|e.into_inner())=Some(owner);self.sessions.hotkey(if result.is_ok(){"ready"}else{"failed"},result.err(),&self.window);
@@ -108,9 +114,10 @@ impl PanelHost {
         self.stop_until(std::time::Instant::now()+std::time::Duration::from_secs(3))
     }
     pub fn stop_until(&self,deadline:std::time::Instant)->ContractResult<()> {
+        self.auto_paste.seal();
         let hidden=self.sessions.stop(&self.window);
         if let Some(owner)=self.hotkey.lock().unwrap_or_else(|e|e.into_inner()).as_mut(){if let Err(error)=owner.stop_until(deadline){self.sessions.hotkey("failed",Some(error.clone()),&self.window);return Err(ContractError::new(ErrorCode::CleanupFailed,&format!("{}hotkey: {error}",hidden.err().map(|e|format!("{}; ",e.message)).unwrap_or_default())));}}
-        hidden?;self.sessions.hotkey("stopped",None,&self.window);Ok(())
+        hidden?;self.auto_paste.stop_until(deadline)?;self.sessions.hotkey("stopped",None,&self.window);Ok(())
     }
 }
 impl State {

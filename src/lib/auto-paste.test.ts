@@ -1,0 +1,24 @@
+import {expect,it} from "vitest";
+import fixture from "../../tests/fixtures/contracts/auto_paste_v1.json";
+import {parseAutoPasteRequest,parseAutoPasteSnapshot,autoPasteMessage} from "./auto-paste";
+it("strictly shares V1 requests with the Rust parser",()=>{for(const c of fixture.requests)expect(parseAutoPasteRequest(c.value)!==null).toBe(c.valid);});
+it("strictly parses host states and independent clipboard/input facts",()=>{for(const c of fixture.states)expect(parseAutoPasteSnapshot(c.value)!==null).toBe(c.valid);});
+it("never claims that input delivery proves insertion",()=>{for(const c of fixture.states.filter(c=>c.valid)){const value=parseAutoPasteSnapshot(c.value)!;expect(autoPasteMessage(value)).not.toContain("粘贴成功");}});
+it("keeps an unverified clipboard receipt distinct from confirmed change",()=>{
+  const value=parseAutoPasteSnapshot({...fixture.default,enabled:true,session_id:"a".repeat(32),request_id:"paste-1",clip_id:"1",operation_id:"b".repeat(32),phase:"terminal",clipboard:"unknown",reason:"clipboard_check_unknown"});
+  expect(value).not.toBeNull();expect(autoPasteMessage(value!)).toContain("状态不确定");expect(autoPasteMessage(value!)).not.toContain("已变化");
+});
+it("distinguishes a stopped return from zero accepted input events",()=>{
+  const stopped=parseAutoPasteSnapshot({...fixture.default,enabled:true,session_id:"a".repeat(32),request_id:"paste-1",clip_id:"1",operation_id:"b".repeat(32),phase:"terminal",clipboard:"written",reason:"target_changed"})!;
+  expect(autoPasteMessage(stopped)).toContain("恢复或目标核验未通过");
+  const zero=parseAutoPasteSnapshot({...stopped,input:"zero",reason:null})!;
+  expect(autoPasteMessage(zero)).toContain("系统未接收粘贴输入");
+  expect(autoPasteMessage(zero)).not.toBe(autoPasteMessage(stopped));
+});
+it("reports existing stop reasons without claiming a specific native failure",()=>{
+  for(const [reason,message] of [["cancelled","操作已取消"],["permission_unknown","无法确认目标权限或输入状态"],["timeout","按键释放等待或操作截止检查未通过"]]){
+    const value=parseAutoPasteSnapshot({...fixture.default,enabled:true,session_id:"a".repeat(32),request_id:"paste-1",clip_id:"1",operation_id:"b".repeat(32),phase:"terminal",clipboard:"written",reason})!;
+    expect(autoPasteMessage(value)).toContain(message);
+    expect(autoPasteMessage(value)).not.toContain("粘贴成功");
+  }
+});

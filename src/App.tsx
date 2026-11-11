@@ -11,6 +11,7 @@ import { ManualPanelInput, isImeKey, type PanelAction, type PanelIntent } from "
 import { createHistoryModel } from "./lib/history-store";
 import { normalizeQuery, type ClipSummary } from "./lib/ipc";
 import { interactiveInput } from "./lib/measurement";
+import { autoPasteMessage,type AutoPasteSnapshot } from "./lib/auto-paste";
 
 function HistoryItem({ item, selected, disabled, onSelect }: { item: ClipSummary; selected: boolean; disabled: boolean; onSelect: (id: string) => void }) {
   const date = new Date(item.captured_at_ms);
@@ -46,6 +47,26 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const viewportRef = useRef<HTMLDivElement>(null);
   const browsing = !!panel && mode === "browse";
   const actionsAllowed = !closing;
+  const [autoState,setAutoState]=useState<AutoPasteSnapshot|null>(null);
+  const [autoBusy,setAutoBusy]=useState(false);
+  const [autoError,setAutoError]=useState<string|null>(null);
+  const autoPending=useRef(false);
+  useEffect(()=>{
+    let active=true;let off:(()=>void)|undefined;
+    setAutoState(null);setAutoError(null);
+    const auto=bridge.autoPaste;
+    const accept=(next:AutoPasteSnapshot)=>{if(active)setAutoState(old=>!old||BigInt(next.revision)>=BigInt(old.revision)?next:old);};
+    if(auto)void(async()=>{try{off=await auto.subscribe(accept);if(!active){off();return;}accept(await auto.snapshot());}catch{if(active)setAutoState(null);}})();
+    return()=>{active=false;off?.();};
+  },[bridge]);
+  async function pasteText(){
+    const id=model.store.getState().selectedId;
+    if(!bridge.autoPaste||!id||!autoState?.eligible||autoPending.current)return;
+    autoPending.current=true;setAutoBusy(true);input.invalidate();setAutoError(null);
+    try{setAutoState(await bridge.autoPaste.request(`paste-${crypto.randomUUID()}`,id));}
+    catch{setAutoState(null);setAutoError("回贴结果不确定，请在原应用核对；不会自动重试。");}
+    finally{autoPending.current=false;setAutoBusy(false);}
+  }
   useEffect(() => {
     const syncPageScroll = () => setShowBackToTop(window.scrollY > 200);
     syncPageScroll();
@@ -122,15 +143,16 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   function intent(action: PanelAction | null, target: EventTarget): PanelIntent | null {
     if (!action || closing) return null;
     const state = model.store.getState();
-    if (action === "copy" && (!browsing || state.loading || state.error || state.copyBusy || !state.summaries.some(item => item.id === state.selectedId && item.format_names.includes("CF_UNICODETEXT")) || !state.status || state.status.state === "stopping" || state.status.services.storage !== "ready")) return null;
+    if ((action === "copy" || action === "paste") && (!browsing || state.loading || state.error || state.copyBusy || autoBusy || !state.summaries.some(item => item.id === state.selectedId && item.format_names.includes("CF_UNICODETEXT")) || !state.status || state.status.state === "stopping" || state.status.services.storage !== "ready")) return null;
+    if (action === "paste" && (!autoState?.eligible || !bridge.autoPaste)) return null;
     if (action === "hide" && input.imeSeen && !browsing) return null;
-    return { action, target, context: model.copyIdentity() };
+    return { action, target, context: model.copyIdentity()+(action==="paste"?`:${autoState?.revision}`:"") };
   }
   function control(target: EventTarget) {
     const element = (target as HTMLElement).closest<HTMLElement>("button");
-    return element?.dataset.copyAction === "true" ? { action: "copy" as const, target: element } : element?.dataset.hideAction === "true" ? { action: "hide" as const, target: element } : null;
+    return element?.dataset.pasteAction === "true" ? {action:"paste" as const,target:element} : element?.dataset.copyAction === "true" ? { action: "copy" as const, target: element } : element?.dataset.hideAction === "true" ? { action: "hide" as const, target: element } : null;
   }
-  function perform(action: PanelAction) { if (action === "copy") void model.copyText(); else panel?.hide(); }
+  function perform(action: PanelAction) { if (action === "copy") void model.copyText(); else if(action==="paste")void pasteText();else panel?.hide(); }
   function copyText() { if (actionsAllowed && !panel) void model.copyText(); }
   const status = view.status;
   const normalizedQuery = normalizeQuery(view.query);
@@ -224,11 +246,14 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         <section className="preview-card" aria-labelledby="preview-heading">
           <div className="toolbar">
             <h2 id="preview-heading">正文预览</h2>
-            <button type="button" data-copy-action="true" disabled={!actionsAllowed || (!!panel && !browsing) || !view.copyAvailable || view.copyBusy || view.loading || !copyHasText || !status || status.state === "stopping" || status.services.storage !== "ready"} onClick={copyText}>{view.copyBusy ? "复制中…" : "复制纯文本"}</button>
+            <button type="button" data-copy-action="true" disabled={!actionsAllowed || autoBusy || (!!panel && !browsing) || !view.copyAvailable || view.copyBusy || view.loading || !copyHasText || !status || status.state === "stopping" || status.services.storage !== "ready"} onClick={copyText}>{view.copyBusy ? "复制中…" : "复制纯文本"}</button>
+            {panel && <button type="button" data-paste-action="true" disabled={!actionsAllowed||!browsing||!bridge.autoPaste||!autoState?.eligible||autoBusy||view.copyBusy||view.loading||!!view.error||!copyHasText||!status||status.state==="stopping"||status.services.storage!=="ready"}>回贴原应用</button>}
             {view.selectedId && <button type="button" disabled={!actionsAllowed} onClick={() => { if (!actionsAllowed) return; model.selectClip(null); if (browsing) listRef.current?.focus({ preventScroll: true }); }}>关闭正文预览</button>}
           </div>
           {!view.copyAvailable && <p className="notice">当前宿主不支持复制纯文本。</p>}
           {view.copyMessage && <p role="status" aria-live="polite">{view.copyMessage}</p>}
+          {panel && <p role="status" aria-live="polite">{autoError??(autoState?autoPasteMessage(autoState):"当前宿主未提供自动回贴能力。")}</p>}
+          {!panel && panelControl.autoPasteState && <><button type="button" onClick={()=>void panelControl.autoPasteState?.().then(setAutoState).catch(()=>setAutoError("无法读取回贴状态。"))}>查看最近回贴状态</button>{(autoState||autoError)&&<p role="status" aria-live="polite">{autoError??(autoState?autoPasteMessage(autoState):"")}</p>}</>}
           {!view.selectedId ? <p className="notice">从列表中选择一条历史以预览正文。</p> : <>
             {view.previewLoading && <p role="status">正在读取正文…</p>}
             {view.previewError && <p className="error" role="alert">{view.previewError}</p>}

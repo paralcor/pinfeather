@@ -1,0 +1,345 @@
+{
+  "requests": [
+    {
+      "value": {
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1"
+      },
+      "valid": true
+    },
+    {
+      "value": {
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1",
+        "hwnd": 1
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1",
+        "text": "not allowed"
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1",
+        "keys": [
+          "V"
+        ]
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "session_id": "old",
+        "request_id": "paste-1",
+        "clip_id": "1"
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "0"
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "",
+        "clip_id": "1"
+      },
+      "valid": false
+    },
+    {
+      "value": {},
+      "valid": false
+    },
+    {
+      "value": null,
+      "valid": false
+    }
+  ],
+  "states": [
+    {
+      "value": {
+        "revision": "0",
+        "enabled": false,
+        "eligible": false,
+        "session_id": null,
+        "request_id": null,
+        "clip_id": null,
+        "operation_id": null,
+        "phase": "idle",
+        "clipboard": "not_written",
+        "input": "not_sent",
+        "reason": null
+      },
+      "valid": true
+    },
+    {
+      "value": {
+        "revision": "1",
+        "enabled": true,
+        "eligible": true,
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": null,
+        "clip_id": null,
+        "operation_id": null,
+        "phase": "bound",
+        "clipboard": "not_written",
+        "input": "not_sent",
+        "reason": null
+      },
+      "valid": true
+    },
+    {
+      "value": {
+        "revision": "3",
+        "enabled": true,
+        "eligible": false,
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1",
+        "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "phase": "terminal",
+        "clipboard": "written",
+        "input": "complete",
+        "reason": null
+      },
+      "valid": true
+    },
+    {
+      "value": {
+        "revision": "3",
+        "enabled": true,
+        "eligible": false,
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1",
+        "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "phase": "terminal",
+        "clipboard": "changed",
+        "input": "not_sent",
+        "reason": null
+      },
+      "valid": true
+    },
+    {
+      "value": {
+        "revision": "3",
+        "enabled": true,
+        "eligible": false,
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1",
+        "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "phase": "terminal",
+        "clipboard": "written",
+        "input": "partial",
+        "reason": null
+      },
+      "valid": true
+    },
+    {
+      "value": {
+        "revision": "3",
+        "enabled": true,
+        "eligible": false,
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1",
+        "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "phase": "terminal",
+        "clipboard": "unknown",
+        "input": "not_sent",
+        "reason": null
+      },
+      "valid": true
+    },
+    {
+      "value": {
+        "revision": "0",
+        "enabled": false,
+        "eligible": false,
+        "session_id": null,
+        "request_id": null,
+        "clip_id": null,
+        "operation_id": null,
+        "phase": "idle",
+        "clipboard": "not_written",
+        "input": "not_sent",
+        "reason": null,
+        "extra": 0
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "revision": "0",
+        "enabled": false,
+        "eligible": false,
+        "session_id": null,
+        "request_id": null,
+        "clip_id": null,
+        "operation_id": null,
+        "phase": "idle",
+        "clipboard": "not_written",
+        "input": "pasted",
+        "reason": null
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "revision": "3",
+        "enabled": true,
+        "eligible": true,
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1",
+        "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "phase": "terminal",
+        "clipboard": "written",
+        "input": "complete",
+        "reason": null
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "revision": "3",
+        "enabled": true,
+        "eligible": false,
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1",
+        "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "phase": "terminal",
+        "clipboard": "changed",
+        "input": "complete",
+        "reason": null
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "revision": "1",
+        "enabled": true,
+        "eligible": true,
+        "session_id": null,
+        "request_id": null,
+        "clip_id": null,
+        "operation_id": null,
+        "phase": "bound",
+        "clipboard": "not_written",
+        "input": "not_sent",
+        "reason": null
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "revision": "01",
+        "enabled": false,
+        "eligible": false,
+        "session_id": null,
+        "request_id": null,
+        "clip_id": null,
+        "operation_id": null,
+        "phase": "idle",
+        "clipboard": "not_written",
+        "input": "not_sent",
+        "reason": null
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "revision": "0",
+        "enabled": null,
+        "eligible": false,
+        "session_id": null,
+        "request_id": null,
+        "clip_id": null,
+        "operation_id": null,
+        "phase": "idle",
+        "clipboard": "not_written",
+        "input": "not_sent",
+        "reason": null
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "revision": "0",
+        "enabled": false,
+        "eligible": false,
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": null,
+        "clip_id": null,
+        "operation_id": null,
+        "phase": "idle",
+        "clipboard": "not_written",
+        "input": "not_sent",
+        "reason": null
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "revision": "0",
+        "enabled": false,
+        "eligible": false,
+        "session_id": null,
+        "request_id": null,
+        "clip_id": null,
+        "operation_id": null,
+        "phase": "idle",
+        "clipboard": "not_written",
+        "input": "not_sent",
+        "reason": "unrecognized"
+      },
+      "valid": false
+    },
+    {
+      "value": {
+        "revision": "0",
+        "enabled": true,
+        "eligible": false,
+        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "request_id": "paste-1",
+        "clip_id": "1",
+        "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "phase": "terminal",
+        "clipboard": "unknown",
+        "input": "not_sent",
+        "reason": "clipboard_check_unknown"
+      },
+      "valid": true
+    }
+  ],
+  "default": {
+    "revision": "0",
+    "enabled": false,
+    "eligible": false,
+    "session_id": null,
+    "request_id": null,
+    "clip_id": null,
+    "operation_id": null,
+    "phase": "idle",
+    "clipboard": "not_written",
+    "input": "not_sent",
+    "reason": null
+  }
+}
