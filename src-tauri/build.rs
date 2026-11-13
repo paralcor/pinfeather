@@ -12,6 +12,11 @@ fn main() {
     let command=format!("\"{}\" >nul && cl.exe /nologo /c /EHsc /std:c++17 /MT /O2{test_define} \"{}\" /Fo\"{}\" && lib.exe /nologo /OUT:\"{}\" \"{}\"",vcvars.display(),source.display(),out.join("auto_paste_uia.obj").display(),out.join("auto_paste_uia.lib").display(),out.join("auto_paste_uia.obj").display());
     use std::os::windows::process::CommandExt;
     assert!(std::process::Command::new("cmd.exe").raw_arg(format!("/d /s /c \"{command}\"")).status().expect("UIA shim compiler").success(),"UIA shim build failed");
+    println!("cargo:rerun-if-changed=src/platform/focus_evidence_uia.cpp");
+    let focus=std::env::current_dir().unwrap().join("src/platform/focus_evidence_uia.cpp");
+    let command=format!("\"{}\" >nul && cl.exe /nologo /c /EHsc /std:c++17 /MT /O2{test_define} \"{}\" /Fo\"{}\" && lib.exe /nologo /OUT:\"{}\" \"{}\"",vcvars.display(),focus.display(),out.join("focus_evidence_uia.obj").display(),out.join("focus_evidence_uia.lib").display(),out.join("focus_evidence_uia.obj").display());
+    assert!(std::process::Command::new("cmd.exe").raw_arg(format!("/d /s /c \"{command}\"")).status().expect("focus adapter compiler").success(),"focus adapter build failed");
+    println!("cargo:rustc-link-lib=static=focus_evidence_uia");
     println!("cargo:rustc-link-search=native={}",out.display());
     println!("cargo:rustc-link-lib=static=auto_paste_uia");
     for name in ["ole32","oleaut32","oleacc","uiautomationcore","user32","advapi32"] {println!("cargo:rustc-link-lib={name}");}

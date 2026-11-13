@@ -61,14 +61,48 @@ impl AttemptDiagnostic {
 pub trait Clock:Send+Sync {fn now(&self)->Instant;}
 struct RealClock;impl Clock for RealClock{fn now(&self)->Instant{Instant::now()}}
 /// Only cached sticky state: this may run under state or clipboard locks.
-pub trait TargetValidity:Send+Sync {fn valid(&self)->bool;}
-pub struct Cancellation { cancelled: AtomicBool, deadline: Instant, clock:Arc<dyn Clock>, target:std::sync::OnceLock<Arc<dyn TargetValidity>> }
+pub trait TargetValidity:Send+Sync {
+    fn valid(&self)->bool;
+    /// One cached evaluation; bool-only targets cannot supply an exact watch reason.
+    fn cached_validity(&self)->TargetValidityResult{TargetValidityResult{valid:self.valid(),watch_reason:None}}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum CachedWatchReason {WatchMissing,WatchNotReady,WatchInvalid,WatchStopped,PolicyInvalid,DiagnosticUnavailable}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct TargetValidityResult {pub(crate) valid:bool,pub(crate) watch_reason:Option<CachedWatchReason>}
+/// Optional private source; implementations must use cached state or nonblocking kernel checks.
+pub(crate) trait CancellationRequest:Send+Sync {fn requested(&self)->bool;}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize)]
+#[serde(rename_all="snake_case")]
+pub(crate) enum ValidityFailure {CancelRequested,DeadlineElapsed,TargetInvalid}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct ValidityCheckFailure {pub(crate) check:ValidityFailure,pub(crate) watch_reason:Option<CachedWatchReason>}
+pub struct Cancellation { cancelled: AtomicBool, deadline: Instant, clock:Arc<dyn Clock>, target:std::sync::OnceLock<Arc<dyn TargetValidity>>, request:std::sync::OnceLock<Arc<dyn CancellationRequest>> }
 impl Cancellation {
-    pub fn new(deadline: Instant) -> Self { Self {cancelled:AtomicBool::new(false),deadline,clock:Arc::new(RealClock),target:std::sync::OnceLock::new()} }
+    pub fn new(deadline: Instant) -> Self { Self {cancelled:AtomicBool::new(false),deadline,clock:Arc::new(RealClock),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new()} }
     #[cfg(test)]
-    pub(crate) fn with_test_clock(deadline:Instant,clock:Arc<dyn Clock>)->Self{Self{cancelled:AtomicBool::new(false),deadline,clock,target:std::sync::OnceLock::new()}}
-    pub fn valid(&self) -> bool { !self.cancelled.load(Ordering::Acquire) && self.clock.now() < self.deadline && self.target.get().is_none_or(|target|target.valid()) }
+    pub(crate) fn with_test_clock(deadline:Instant,clock:Arc<dyn Clock>)->Self{Self{cancelled:AtomicBool::new(false),deadline,clock,target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new()}}
+    pub fn valid(&self) -> bool { self.check_validity().is_ok() }
+    pub(crate) fn check_validity(&self)->Result<(),ValidityFailure>{
+        self.check_validity_using(|target|TargetValidityResult{valid:target.valid(),watch_reason:None}).map_err(|failure|failure.check)
+    }
+    pub(crate) fn check_cached_validity(&self)->Result<(),ValidityCheckFailure>{
+        self.check_validity_using(|target|target.cached_validity())
+    }
+    fn check_validity_using(&self,evaluate:impl FnOnce(&dyn TargetValidity)->TargetValidityResult)->Result<(),ValidityCheckFailure>{
+        let failure=|check|ValidityCheckFailure{check,watch_reason:None};
+        if self.cancelled.load(Ordering::Acquire){return Err(failure(ValidityFailure::CancelRequested));}
+        if self.request.get().is_some_and(|source|source.requested()){self.cancel();return Err(failure(ValidityFailure::CancelRequested));}
+        if self.clock.now()>=self.deadline{return Err(failure(ValidityFailure::DeadlineElapsed));}
+        if let Some(target)=self.target.get(){
+            let result=evaluate(target.as_ref());
+            if !result.valid{return Err(ValidityCheckFailure{check:ValidityFailure::TargetInvalid,watch_reason:result.watch_reason});}
+        }
+        Ok(())
+    }
     pub fn bind_target(&self,target:Arc<dyn TargetValidity>)->bool{self.target.set(target).is_ok()}
+    pub(crate) fn bind_request(&self,source:Arc<dyn CancellationRequest>)->bool{self.request.set(source).is_ok()}
     pub fn cancel(&self) { self.cancelled.store(true,Ordering::Release); }
     pub fn deadline(&self) -> Instant { self.deadline }
     pub(crate) fn diagnostic_state(&self)->(bool,bool){(self.cancelled.load(Ordering::Acquire),self.clock.now()>=self.deadline)}
@@ -135,7 +169,7 @@ impl Coordinator {
             let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
             if s.snapshot.session_id.as_deref()!=Some(session) || !s.snapshot.eligible || s.stopping || s.disabled || s.snapshot.operation_id.is_some(){return None;}
             let target=s.target.clone().expect("eligible target");
-            let cancel=Arc::new(Cancellation{cancelled:AtomicBool::new(false),deadline:self.clock.now()+Duration::from_secs(3),clock:self.clock.clone(),target:std::sync::OnceLock::new()});
+            let cancel=Arc::new(Cancellation{cancelled:AtomicBool::new(false),deadline:self.clock.now()+Duration::from_secs(3),clock:self.clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new()});
             s.cancel=Some(cancel.clone());s.snapshot.eligible=false;s.snapshot.phase="running".into();
             s.snapshot.request_id=Some(request.into());s.snapshot.clip_id=Some(clip.into());
             s.snapshot.operation_id=Some(uuid::Uuid::new_v4().simple().to_string());s.snapshot.reason=None;s.bump();
@@ -243,6 +277,65 @@ pub fn parse_request(value:&serde_json::Value)->crate::contracts::ContractResult
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32,AtomicUsize};
+    #[test]fn cached_watch_reason_cancellation_preserves_all_gates_and_ordinary_bool_path(){
+        struct ProbeClock{at:Instant,reads:Arc<AtomicUsize>}
+        impl Clock for ProbeClock{fn now(&self)->Instant{self.reads.fetch_add(1,Ordering::SeqCst);self.at}}
+        struct Request{value:bool,reads:Arc<AtomicUsize>}
+        impl CancellationRequest for Request{fn requested(&self)->bool{self.reads.fetch_add(1,Ordering::SeqCst);self.value}}
+        struct Cached{value:bool,reads:Arc<AtomicUsize>,details:Arc<AtomicUsize>}
+        impl TargetValidity for Cached{
+            fn valid(&self)->bool{self.reads.fetch_add(1,Ordering::SeqCst);self.value}
+            fn cached_validity(&self)->TargetValidityResult{self.details.fetch_add(1,Ordering::SeqCst);TargetValidityResult{valid:self.valid(),watch_reason:Some(CachedWatchReason::PolicyInvalid)}}
+        }
+        for (flag,request,expired,bound,value,expected,requests,clocks,targets) in [
+            (true,Some(true),true,true,false,Some(ValidityFailure::CancelRequested),0,0,0),
+            (false,Some(true),true,true,false,Some(ValidityFailure::CancelRequested),1,0,0),
+            (false,Some(false),true,true,false,Some(ValidityFailure::DeadlineElapsed),1,1,0),
+            (false,None,true,true,false,Some(ValidityFailure::DeadlineElapsed),0,1,0),
+            (false,Some(false),false,true,false,Some(ValidityFailure::TargetInvalid),1,1,1),
+            (false,None,false,true,false,Some(ValidityFailure::TargetInvalid),0,1,1),
+            (false,None,false,true,true,None,0,1,1),
+            (false,None,false,false,false,None,0,1,0),
+        ]{
+            for rich in [false,true]{
+                let at=Instant::now();let request_reads=Arc::new(AtomicUsize::new(0));let clock_reads=Arc::new(AtomicUsize::new(0));let target_reads=Arc::new(AtomicUsize::new(0));let details=Arc::new(AtomicUsize::new(0));
+                let token=Cancellation::with_test_clock(at+Duration::from_secs(1),Arc::new(ProbeClock{at:if expired{at+Duration::from_secs(2)}else{at},reads:clock_reads.clone()}));
+                if let Some(value)=request{assert!(token.bind_request(Arc::new(Request{value,reads:request_reads.clone()})));}
+                if bound{assert!(token.bind_target(Arc::new(Cached{value,reads:target_reads.clone(),details:details.clone()})));}if flag{token.cancel();}
+                if rich{
+                    let result=token.check_cached_validity();assert_eq!(result.as_ref().err().map(|f|f.check),expected);
+                    assert_eq!(result.err().and_then(|f|f.watch_reason),if expected==Some(ValidityFailure::TargetInvalid){Some(CachedWatchReason::PolicyInvalid)}else{None});
+                }else{assert_eq!(token.valid(),expected.is_none());}
+                assert_eq!(request_reads.load(Ordering::SeqCst),requests);assert_eq!(clock_reads.load(Ordering::SeqCst),clocks);assert_eq!(target_reads.load(Ordering::SeqCst),targets);assert_eq!(details.load(Ordering::SeqCst),if rich{targets}else{0});
+            }
+        }
+    }
+    #[test]fn cached_watch_reason_bool_only_default_evaluates_exactly_once_without_reason(){
+        struct BoolOnly(AtomicUsize,bool);impl TargetValidity for BoolOnly{fn valid(&self)->bool{self.0.fetch_add(1,Ordering::SeqCst);self.1}}
+        for valid in [false,true]{let target=BoolOnly(AtomicUsize::new(0),valid);assert_eq!(target.cached_validity(),TargetValidityResult{valid,watch_reason:None});assert_eq!(target.0.load(Ordering::SeqCst),1);}
+    }
+    #[test]fn cancellation_checked_result_and_boolean_preserve_short_circuit_order(){
+        struct ProbeClock{at:Instant,reads:Arc<AtomicUsize>}
+        impl Clock for ProbeClock{fn now(&self)->Instant{self.reads.fetch_add(1,Ordering::SeqCst);self.at}}
+        struct ProbeTarget{value:bool,reads:Arc<AtomicUsize>}
+        impl TargetValidity for ProbeTarget{fn valid(&self)->bool{self.reads.fetch_add(1,Ordering::SeqCst);self.value}}
+        for (requested,expired,bound,target_valid,expected,clocks,targets) in [
+            (true,true,true,false,Err(ValidityFailure::CancelRequested),0,0),
+            (false,true,true,false,Err(ValidityFailure::DeadlineElapsed),1,0),
+            (false,false,true,false,Err(ValidityFailure::TargetInvalid),1,1),
+            (false,false,true,true,Ok(()),1,1),
+            (false,false,false,false,Ok(()),1,0),
+        ]{
+            for checked in [true,false]{
+                let at=Instant::now();let clock_reads=Arc::new(AtomicUsize::new(0));let target_reads=Arc::new(AtomicUsize::new(0));
+                let sampled=if expired{at+Duration::from_secs(2)}else{at};
+                let token=Cancellation::with_test_clock(at+Duration::from_secs(1),Arc::new(ProbeClock{at:sampled,reads:clock_reads.clone()}));
+                if bound{assert!(token.bind_target(Arc::new(ProbeTarget{value:target_valid,reads:target_reads.clone()})));}if requested{token.cancel();}
+                if checked{assert_eq!(token.check_validity(),expected);}else{assert_eq!(token.valid(),expected.is_ok());}
+                assert_eq!(clock_reads.load(Ordering::SeqCst),clocks);assert_eq!(target_reads.load(Ordering::SeqCst),targets);
+            }
+        }
+    }
     #[test]fn auto_paste_v1_shared_request_contract_and_default_snapshot(){let fixture:serde_json::Value=serde_json::from_str(include_str!("../../tests/fixtures/contracts/auto_paste_v1.json")).unwrap();for c in fixture["requests"].as_array().unwrap(){assert_eq!(parse_request(&c["value"]).is_ok(),c["valid"].as_bool().unwrap());}assert_eq!(serde_json::to_value(Coordinator::new(false).snapshot()).unwrap(),fixture["default"]);}
     fn observation() -> Observation { Observation {target:Target{window:1,focus:2,pid:3,tid:4,created:5,control:vec![1]},normal:true,same_desktop:true,editable_edge:true,ime:Ime::Idle,watch_valid:true} }
     #[test] fn unknown_and_composing_never_qualify() {for ime in [Ime::Unknown,Ime::Composing]{let mut o=observation();o.ime=ime;assert!(!o.eligible());}}
@@ -253,7 +346,7 @@ mod tests {
     #[test]fn auto_paste_cancel_diagnostic_does_not_recheck_target(){
         struct TargetChecks(Arc<AtomicUsize>);impl TargetValidity for TargetChecks{fn valid(&self)->bool{self.0.fetch_add(1,Ordering::SeqCst);true}}
         let clock=Arc::new(Time{base:Instant::now(),ms:AtomicUsize::new(0)});let checks=Arc::new(AtomicUsize::new(0));
-        let token=Cancellation{cancelled:AtomicBool::new(false),deadline:clock.base+Duration::from_secs(3),clock:clock.clone(),target:std::sync::OnceLock::new()};
+        let token=Cancellation{cancelled:AtomicBool::new(false),deadline:clock.base+Duration::from_secs(3),clock:clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new()};
         assert!(token.bind_target(Arc::new(TargetChecks(checks.clone()))));assert_eq!(token.diagnostic_state(),(false,false));token.cancel();assert_eq!(token.diagnostic_state(),(true,false));
         clock.ms.store(3000,Ordering::SeqCst);assert_eq!(token.diagnostic_state(),(true,true));assert_eq!(checks.load(Ordering::SeqCst),0);
     }

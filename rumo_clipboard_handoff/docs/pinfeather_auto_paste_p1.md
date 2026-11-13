@@ -4,6 +4,26 @@
 
 这是候选实现说明，不能作为原生验收记录。当前首轮 4/7、T4/A1、完整 M1、T5 的历史状态不因源码、合成测试或普通构建改变。当前 C 手动路径及其历史验收见 [快捷面板手动复用](pinfeather_c_manual_stage.md)。
 
+## 无发送会话检查入口
+
+私有模式 `--auto-paste-session-check-v1 --profile-dir <本轮独立目录> --grant-file <同级 SESSION-CHECK-GRANT.json>` 与普通 Host、worker、observer 和 event-diagnostic 互斥，拒绝额外或重复参数。它单独装配 Tauri：复用生产 quick-panel 窗口工厂、PanelSessions、真实 App 组件和 NativeSession，向 App 显式注入内存合成条目及不可用的设置、驻留适配。它不启动 HostRuntime、数据库、收录管线、普通命令表、writer 或输入发送端；正常启动仍使用原有装配。
+
+入口只注册 `session_check_v1`。请求使用严格的 schema 1，支持 status、arm、panel_ready、return、cancel、exit；除 status 外须匹配当前 generation，面板请求还须匹配真实 caller 与当前 session。arm 只允许主窗口，panel_ready/return 只允许 quick-panel；return 另需 request_id。前端 JS 标记只选择展示，必须取得后端能力响应，错误时不回落到普通 Host。合成列表、正文和计数不代表真实历史数据。
+
+启动前必须有本轮明确授权；启动后须另有匹配新实例的准备就绪，不能沿用历史轮次。授权文件要求 schema=1、mode=no_send、owner_session、round_id、scope_sha256、candidate_sha256、profile_dir、authorized=true、prepare_ready=false、非空 authorization_source，以及 Unix 秒 issued_at/expires_at；有效期最多270秒。owner 必须同时匹配 CODEX_THREAD_ID 与 CODEX_SESSION_ID；scope 和任务目录分别匹配 PINFEATHER_SESSION_CHECK_SCOPE_SHA256、PINFEATHER_SESSION_CHECK_SCOPE_DIR，候选哈希匹配当前 EXE。目录边界先于文件访问核对，路径拒绝重解析点，profile 必须不存在。
+
+入口用 create_new 写 SESSION-CHECK-CONSUMED.json，再创建独立 WebView profile；窗口和控制器装配后写 SESSION-CHECK-PAGE.json，公布 generation。本轮新就绪另写 SESSION-CHECK-READY.json，字段为 schema=1、owner_session、round_id、scope_sha256、generation、prepare_ready=true、非空 readiness_source。缺少、过期、错实例或授权被改动时不能启用热键、捕获或返回。启动和每次动作都不会自动生成就绪文件。
+
+就绪后用户点击启用，再手动按生产 Ctrl+Alt+V 捕获一次。真实面板中独立的“返回原目标并验证”动作只调用原 begin_return、隐藏、restore、按键释放检查和 observe；操作截止取原3秒预算与本轮剩余有效期的较小值。一次返回意图在派发前消费，确认丢失、迟到就绪、取消或终态都不能重置它。原有策略、身份映射、粘性撤销及观察协议不变；本模式没有复制或回贴能力。
+
+成功结果只名为 observed_no_send，authorizes_paste 恒为 false。结果仅含阶段、固定分类、局部观察布尔和资源回收事实，不含句柄、进程号、RuntimeId、正文或窗口标题。局部观察不能证明控件在整个生命周期内连续相同，也不能外推为正常产品的完整 UIA 事件序列或 P1 验收。
+
+私有返回编排结束后另向 stderr 尽力写一行 schema=1、kind=session_check_return_diagnostic 的分类日志，只含 schema、kind、stage、outcome，含换行最多256字节。stage 为首次终止的 entry_cancel、begin_return、pre_hide_cancel、hide、pre_restore_cancel、restore、released、pre_observe_cancel、observe、post_observe_cancel、eligibility、identity 或 observed_no_send。outcome 保持原 cancelled、gui_failed、refused 或 observed_no_send；例如恢复失败只报告 stage=restore/outcome=refused，不额外探测失败原因。cancel 阶段表示既有取消令牌有效性检查未通过，可能包含截止或目标粘性失效，不能据此认定用户主动取消。日志不包含身份、正文、按键值或新权限，写入失败不改变原结果。它是新 stderr 记录类型，不改变 IPC、UI 结果、关闭收据或 observer/event 协议；任务包装器按本轮进程归属保存日志，新读者须检查 kind/schema。旧候选缺记录或未执行到该编排时保持未知，不能追溯补造阶段。此分类不证明内部 WinEvent/UIA 拒绝原因，也不参与放行。
+
+退出先停止接纳、取消、回收热键及 NativeSession，再运行现有平台清理并隐藏面板。任一清理或关闭收据失败均保持 retained_blocked，不能自动重开本轮。SESSION-CHECK-CLOSED.json 记录 authorized=false、prepare_ready=false、retry_allowed=false 和实际资源结果；原授权文件保留，其 consumed 标记与已有 profile 阻止复用。WebView profile/cache 和收据会写磁盘，保留供核对，不自动清理。
+
+离线单元测试、组件测试和 release 资源检查不创建 Tauri/WebView，不代替真实启动、热键、WinEvent/UIA 或退出回收验收。原生执行仍须独立授权和该轮新就绪。
+
 ## 目标和动作边界
 
 热键线程在面板获取焦点前固定顶层窗口、原焦点窗口、PID/TID、进程创建时间、普通权限和桌面。观察子进程使用同一个普通产品 EXE 的 `--auto-paste-observer-v1`，只返回身份和 UIA 元数据，不读取正文、不操作剪贴板、不激活窗口、不发送输入。该模式拒绝其他参数。
@@ -80,3 +100,59 @@ cancel_requested/deadline_elapsed 是日志时读取的取消标记和自身时�
 `--release` 只选择 Rust 优化配置，不会自动启用 Tauri 的生产资源协议。构建候选前先生成当前前端 `dist`；直接使用 Cargo 时必须显式执行 `cargo build --release --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml --bin pinfeather`。省略该 feature 会使本配置使用开发地址并生成空嵌入资源；将 `dist` 复制到 EXE 旁不能补救。
 
 前端构建后执行 `npm run verify:release-assets`，在 release 配置中构造真实生成的 Tauri Context，确认生产协议、嵌入入口及其引用的 JS/CSS 存在，并核对 JS/CSS 与当前 `dist` 字节一致。该检查不创建 App/WebView，不等于桌面渲染验收。候选的源码、前端构建、实际 feature 集和 EXE 哈希必须一起登记；原生试验使用通过此检查的同一组输入。发布导航白名单保持原规则。
+
+
+### 同来源焦点缓存证据：离线实现边界
+
+新增私有 focus-evidence-v1 父模式和独立 evidence child，严格版本化 Start/Ready/Stop/Final 私有管道。父 owner 拥有单子进程 Job、绝对截止和终态；未确认回收时保留归属，不补开。当前授权外层 schema=4、mode=focus_evidence_no_send，独立 global_cache_authorized、精确三字段清单、显式分阶段 timing 和必需 monitor 实例；旧 no_send 文件与旧 READY 不能开启新能力。独立 FOCUS-EVIDENCE-READY schema3 绑定 owner、round、scope、candidate、当前 generation、父实例、nonce、monitor 实例和快照序号。JS marker 仅路由界面，原生私有 command 核对真实装配能力。
+
+C++ 适配只使用同一 MTA 的缓存请求，TreeScope_Element、RawView、AutomationElementMode_None，无 patterns。全系统焦点 sender 会缓存 ProcessId、RuntimeId、ControlType；回调先读缓存 PID，非目标不再提取其 RuntimeId/ControlType，不导出任何原始身份。缓存异常成为 Unknown，不回退 Current、MSAA 或遍历。队列 64 条/32KiB 仅约束本地复制，不约束 UIAutomationCore。Seal 先关闭接纳；先前取得许可的读取可以结束，不能在 Seal 后入队。handler 遵守 COM 引用寿命。
+
+原生返回、证据分类、owned_resources_closed 与 subscription_cleanup 分开展示。recorded 仅表示有限本地缓存比较记录，coverage 恒 not_proven，通道恒 unpaired，authorizes_paste 恒 false。A→B→A 或 RuntimeId 复用不会恢复原 NativeSession/WinEvent 撤权。ClosedConfirmed 要求正常注销和本地退出/Job 归零；AbortedReaped 不确认注销；RetainedBlocked 不确认本地回收。订阅可能影响 provider 工作量，不能声称环境不受干扰。
+
+本切片只允许离线 FakeCache、合成子进程/Job/管道、jsdom 与编译验证。产品 EXE、真实 UIA 订阅/三字段全局缓存、真实热键/焦点/剪贴板/输入、真实授权及 READY 和个人数据均未获本轮启动授权。离线结果不证明实际 provider 行为、逻辑控件同一性或 P1 自动回贴通过。
+
+2026-11-13 计时修正：focus permission schema=3 明确要求 timing.prepare_seconds=1800、timing.active_seconds=270。启动后的准备窗口最多30分钟；首次成功预留 Arm 时，单独启动不可重置的270秒单调操作截止。grant 总有效期最多2070秒，所有阶段同时受原始墙钟到期和加载时单调上限限制。READY、状态查询、重复 Arm 和墙钟回退均不能续期。普通 session-check-v1 仍只接受最多270秒的旧授权；原返回/清理3秒和证据准备1秒不变。旧 focus schema=2 与新 schema=3 不混用，各候选和每轮授权仍由具体哈希绑定。此修正不续期已结束轮次，也不自动启动新的原生试验。
+
+恢复检查细分诊断保留原 session_check_return_diagnostic schema1 四字段不变。仅在五处外层有效性检查失败时，追加一行 session_check_return_validity schema1，字段为 schema、kind、stage、first_failed_check；分类只取 cancel_requested、deadline_elapsed、target_invalid。它来自原判断的一次短路求值，优先级仍为取消标志、单调截止、原缓存目标有效性，不在失败后重新探测。分类只表示首先失败的检查，不表示其他检查也被执行或只有一个原因；cancel_requested 也不等同于用户主动取消。每行最多256字节，两行共用一次stderr锁定写入，失败不改返回结果；不输出身份或正文。成功或原生函数自身拒绝时不虚构此分类。该日志不能追溯补齐旧轮次缺失的分量。
+
+
+### Focus evidence offline corrections (2026-11-12)
+
+The child revalidates candidate-bound v2 permission and readiness before the native adapter. READY must now bind parent_pid, parent_created and nonce from the private CONSUMED/PAGE receipt, along with generation and the existing owner/round/scope/candidate fields. Start carries the permission byte digest; the child checks the exact document, OS parent instance, matching executable and membership of the specific nonce-named Job. Old unbound READY is rejected. This retains the existing user-controlled file-grant trust model; private identity details remain in private receipts and the parent-child input pipe.
+
+Evidence lifetime retains the original process handle and checks process creation time, window PID/TID and root topology independently of foreground and sticky policy. Waiting, return and both sides of close check lifetime. Native refusal remains independent. Polling cannot prove logical-control continuity or exclude same-process HWND destruction/reuse between checks; coverage stays not_proven.
+
+Seal and callback sequence admission share the gate. Summarization reconciles admitted sequence with queued records, so an unfinished admitted callback makes quality unknown. Late reads cannot enqueue or mutate the sealed snapshot. FakeCache barriers cover a first equal event and a blocked different/unavailable second event. These are offline boundary-fixture and compile checks; product/UIA/provider execution remains separately unauthorized.
+
+### Monitor authority (2026-11-13, offline corrective contract)
+
+The current candidate requires grant schema4 with monitor `{producer_pid, producer_created, max_age_ms:3000}` and READY schema3. The previous schema3 timing grant and READY schema2 remain historical formats and are refused by this private path. Ordinary Host and session-check-v1 retain their contracts. Start/Ready/Stop/Final child pipe versions and original native eligibility/watch rules are unchanged. Candidate hashes bind each version; nothing upgrades or revives an old round.
+
+`tools/focus-evidence-monitor.psm1` is an import-safe producer/READY module; `tools/focus-evidence-ready.ps1` is the maintained operator entry. Importing does not launch or inspect a product. Its monitor function accepts an already authorized primary process and keeps its handle through exit, including failure handling; it never restarts or terminates that process. Callers must supply the separately authorized launch and explicit final scoped inventory. No current owner/candidate grant or native launcher is generated by this offline stage.
+
+CONSUMED/PAGE/CLOSED receipts use schema3 and bind owner, round, scope, candidate, parent PID/creation, generation, nonce and producer PID/creation. CONSUMED establishes the fresh product epoch; the writer requires its matching PAGE and denies an existing CLOSED. A consumed epoch cannot start another product; READY itself is CreateNew. Product Permission creates a nonce-named manual-reset stop event before CONSUMED and retains the exact producer and parent process handles. The monitor opens that event from the bound receipt; the evidence child independently opens the same event and producer/parent instances before native registration. PID lookup alone cannot approve a reused process. No participant resets the stop event.
+
+The atomic `FOCUS-EVIDENCE-MONITOR.json` snapshot is at most8192 bytes with strict schema1 fields, exact instance bindings, positive sequence, update time, expiry, status and fixed error fields. Starting cannot authorize READY. Healthy requires an update no older than3000ms and no future timestamp or error. Failed is sticky, even if later asked to publish healthy; closed cannot restart. A later sequence may advance but cannot clear the failure. Same-sequence changed bytes or lower sequences are refused by the product; READY binds a minimum sequence. Malformed/missing/stale/mismatched snapshots deny admission, and admitted consumer failure latches the kernel event. Producer error records contain a fixed stage/category and exception type, never exception Message, command lines, target identity or content. Atomic replacement prevents partial JSON from being accepted.
+
+The dedicated child retains its authorized monitor Arc in one process-lifetime OnceLock before native registration. Returning from Permission authorization does not drop that owner. A second authorization cannot replace or reset it; the original epoch is stopped. Child process teardown closes its retained event and process handles. That local handle release remains independent of whether native unsubscribe was confirmed.
+
+The writer checks grant/PAGE/CONSUMED, live exact process instances, event state and two bounded snapshots before CreateNew READY. Product parent and child repeat monitor admission, so an ad hoc READY or an old helper cannot bypass it. Queue and worker checks precede new Arm/capture/return actions and run outside controller/state/clipboard locks. Cancellation adds an optional private request source: after the original explicit cancel flag, only cached state and nonblocking kernel waits run, then the original clock and target checks. The no-source order and probe counts remain unchanged; cancel_requested still denotes a request, not user intent. Fatal stop or producer death invalidates evidence independently of normal subscription cleanup and local reap, including a failure noticed around close or when a completed snapshot is later read.
+
+There is no descendant CIM sampling during interaction. The held primary handle and existing product child Job own their lifetimes. Final inventory keeps query_failed and metadata_unknown distinct from confirmed_count=0; null CommandLine/CreationDate is never turned into healthy zero. An omitted/failed final inventory cannot produce a passing monitor result. A final nonzero primary exit, missing/mismatched CLOSED or unconfirmed inventory preserves failure. These checks do not prove absence of every short-lived descendant or shared provider resource.
+
+A live stalled monitor is denied at the next admission/control-point freshness check. An already running guard reads kernel stop/death, without synchronous file/CIM IO or extra target probes; freshness is not continuously polled inside target guards. Stop checks do not make native operations atomic or promise instantaneous interruption. The existing independent one-shot270s active cap, preparation1800s, grant2070s, evidence startup1s and shared return/cleanup3s bounds remain unchanged. There is no retry, replacement, extension of old grants, or native/P1 acceptance from these offline checks.
+
+Evidence finalization checks monitor health both before and after child close, and subsequent status reads repeat that check outside controller/state/clipboard locks. It validates the unchanged grant and the bounded, instance-bound, fresh, non-replayed healthy snapshot. This evidence-health check accepts the product's own CLOSED receipt; action READY validation still refuses CLOSED. The initial waiting_ready status uses only the kernel/deadline check so that observing an unprepared round cannot prematurely consume its starting monitor. Stale or invalid final evidence latches stop and stays unknown after a later healthy heartbeat. Normal unsubscribe and local reap facts remain independent and continue to completion.
+
+The frontend accepts a closed or retained_blocked wrapper changing only evidence result/quality to unknown/unknown. Generation, revision, phase, every native-return field, capability, evidence flags/authority/coverage/pairing and cleanup facts must match the accepted terminal wrapper. A later otherwise identical recorded/complete_local wrapper at that same revision returns the already accepted Unknown view; it cannot revive validity or hide confirmed cleanup. Other terminal changes still permanently close the boundary. Strict parsing, cross-generation denial and older-revision handling precede this rule; no action or retry is created.
+
+A publisher owns a temporary file only after its exact CreateNew succeeds. Failed replacement removes only that attempt's exact filename after rechecking its absolute same-directory boundary and reparse ancestry; it never sweeps historical temporary files. Any publication IO failure permanently blocks further publication attempts/allocation for this state, including requests for healthy. If cleanup also fails, the one owned file is retained, the exposed failure is the fixed monitor_temp_cleanup_failed classification, and further allocation stops. The in-memory error and stop event remain fatal even when no failed snapshot can be persisted. The monitor leaves its publication loop and keeps the primary handle until that process exits on its own, then disposes its owned handles. An unpersistable failure returns monitor_failed with unconfirmed final inventory, never healthy/success; this path has no final publication retry or automatic restart.
+
+### Same-evaluation cached WatchReason (2026-11-14, offline diagnostic contract)
+
+The outer return check may additionally emit one schema1 `session_check_return_watch_reason` record with exactly `schema`, `kind`, `stage`, `reason`. It carries the reason from the same cached target evaluation that failed that outer check, at the existing stage. Finite values are `watch_missing`, `watch_not_ready`, `watch_invalid`, `watch_stopped`, `policy_invalid`, and `diagnostic_unavailable` for an unsupported native code (including an inconsistent matched code). The existing four-field `session_check_return_diagnostic` and `session_check_return_validity` records retain their fields, bytes and meanings. All lines share one stderr lock/write; every line is at most256 bytes and the combined output at most512 bytes, covered over all finite stage/outcome/reason variants.
+
+The additive `pf_watch_current_reason(void*, DWORD*)` returns bool and reason from one call to the unchanged `watch_current_state`. The original bool `pf_watch_current` C ABI remains intact. Rust validates native reason codes at the adapter boundary and keeps the bool unchanged. A local result carries the reason through Cancellation and the outer return report; there is no later resampling, posted validation request, shared last-error slot, clock/monitor/target probe during serialization, or NativeSession diagnostic cache. The default richer TargetValidity method invokes existing bool `valid()` once and supplies no watch reason. Ordinary validity guards continue using the original bool path and short-circuit order.
+
+There is no added line for cancel flag, monitor request, deadline failure, bool-only target, success, or a refusal confined to a native internal check. Absence does not establish that native checks passed. Existing return outcomes, all five outer checks, lifecycle, target policy, writer/send gates, grants/READY, schemas and timers remain unchanged. The C++ tests use only stack Watch state and the actual cached evaluator; they do not start watches or inspect the desktop. Offline tests/builds produce a new ordinary unlaunched candidate, with no native/P1 acceptance claim. Historical round3 still has process_checks_passed=false; the old target_invalid record neither identifies its WatchReason nor proves a monitor cause.

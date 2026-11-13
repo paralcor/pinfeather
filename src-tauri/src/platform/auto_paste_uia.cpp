@@ -398,6 +398,10 @@ static bool watch_current_state(Watch* w,WatchReason* reason=nullptr){
     if(reason)*reason=Matched;return true;
 }
 extern "C" bool pf_watch_current(void* pointer){return watch_current_state(static_cast<Watch*>(pointer));}
+extern "C" bool pf_watch_current_reason(void* pointer,DWORD* output){
+    WatchReason reason=Matched;bool result=watch_current_state(static_cast<Watch*>(pointer),&reason);
+    if(output)*output=reason;return result;
+}
 extern "C" bool pf_watch_valid_ex(void* pointer,PfWatchDiagnostic* out) {
     auto w=static_cast<Watch*>(pointer);if(!w)return watch_result(w,Missing,out,false);
     if(!w->ready)return watch_result(w,NotReady,out,false);
@@ -420,6 +424,14 @@ extern "C" bool pf_watch_stop(void* pointer,DWORD timeout) {
     w->thread.join();if(!w->cleanup_ok)return false;delete w;return true;
 }
 #ifdef PF_TEST_FIXTURES
+extern "C" bool pf_watch_test_cached_current(DWORD flags,DWORD policy,DWORD* reason,bool* ordinary){
+    // Stack-only cached fixture: no watch, thread, hook, window or environment probe.
+    Watch w(nullptr,nullptr,nullptr,0);w.ready=(flags&1)!=0;w.invalid=(flags&2)!=0;w.stop=(flags&4)!=0;w.policy=policy;
+    Watch* pointer=(flags&8)?nullptr:&w;
+    bool result=pf_watch_current_reason(pointer,reason);
+    if(ordinary)*ordinary=pf_watch_current(pointer);
+    if(result!=pf_watch_current_reason(pointer,nullptr)){if(reason)*reason=~0UL;}return result;
+}
 static bool test_request_path(PfWatchDiagnostic* output=nullptr) {
     Watch w(nullptr,nullptr,nullptr,0);
     w.thread=std::thread([&w]{

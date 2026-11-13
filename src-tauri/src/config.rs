@@ -99,7 +99,13 @@ pub enum LaunchMode {
     Worker,
     AutoPasteObserver,
     AutoPasteEventDiagnostic,
+    SessionCheck(SessionCheckArgs),
+    FocusEvidence(SessionCheckArgs),
+    FocusEvidenceChild,
 }
+
+#[derive(Clone, Debug)]
+pub struct SessionCheckArgs { pub profile_dir: PathBuf, pub grant_file: PathBuf }
 
 pub struct HostArgs {
     pub data_dir: PathBuf,
@@ -110,6 +116,31 @@ pub struct HostArgs {
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode, String> {
     let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|a|a==crate::focus_evidence::CHILD_FLAG) {
+        return if args==[crate::focus_evidence::CHILD_FLAG]{Ok(LaunchMode::FocusEvidenceChild)}else{Err("invalid evidence child arguments".into())};
+    }
+    if args.iter().any(|a|a==crate::focus_evidence::PARENT_FLAG) {
+        let mut mapped=args.clone();
+        if mapped.len()!=5||mapped[0]!=crate::focus_evidence::PARENT_FLAG{return Err("invalid focus evidence arguments".into());}
+        mapped[0]="--auto-paste-session-check-v1".into();
+        let grant=mapped.iter().position(|a|a=="--grant-file").ok_or("focus grant required")?;
+        if mapped.get(grant+1).and_then(|a|Path::new(a).file_name()).and_then(|s|s.to_str())!=Some("FOCUS-EVIDENCE-GRANT.json"){return Err("focus grant required".into());}
+        let original=normalize_data_dir(&mapped[grant+1])?;
+        mapped[grant+1]=original.with_file_name("SESSION-CHECK-GRANT.json").to_string_lossy().into_owned();
+        let LaunchMode::SessionCheck(mut check)=parse_args(mapped)? else{return Err("focus mode required".into());};check.grant_file=original;return Ok(LaunchMode::FocusEvidence(check));
+    }
+    if args.iter().any(|arg|arg=="--auto-paste-session-check-v1") {
+        if args.len()!=5||args[0]!="--auto-paste-session-check-v1" {return Err("invalid session check arguments".into());}
+        let mut profile=None;let mut grant=None;
+        for pair in args[1..].chunks_exact(2) {match pair[0].as_str(){
+            "--profile-dir" if profile.is_none()=>profile=Some(normalize_data_dir(&pair[1])?),
+            "--grant-file" if grant.is_none()=>grant=Some(normalize_data_dir(&pair[1])?),
+            _=>return Err("invalid session check arguments".into()),
+        }}
+        let (Some(profile_dir),Some(grant_file))=(profile,grant)else{return Err("session check paths required".into());};
+        if grant_file.file_name().and_then(|s|s.to_str())!=Some("SESSION-CHECK-GRANT.json")||profile_dir.parent()!=grant_file.parent(){return Err("session check profile must be a sibling of its grant".into());}
+        return Ok(LaunchMode::SessionCheck(SessionCheckArgs{profile_dir,grant_file}));
+    }
     if args.iter().any(|arg|arg=="--auto-paste-event-diagnostic-v2"||arg=="--auto-paste-event-diagnostic-v1") {
         return if args==["--auto-paste-event-diagnostic-v2"] {Ok(LaunchMode::AutoPasteEventDiagnostic)} else {Err("event diagnostic mode accepts no other arguments".into())};
     }
@@ -215,6 +246,19 @@ pub fn prepare_data_dir(data_dir: &Path) -> Result<PreparedDataDir, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_check_private_mode_is_explicit_and_separate() {
+        let args = ["--auto-paste-session-check-v1", "--profile-dir", r"D:\Synthetic\check\profile", "--grant-file", r"D:\Synthetic\check\SESSION-CHECK-GRANT.json"];
+        let mode = parse_args(args.map(str::to_owned));
+        assert!(mode.is_ok(), "the private no-send mode must have a separate parser");
+        assert!(!matches!(mode, Ok(LaunchMode::Host(_))));
+    }
+    #[test]fn session_check_mode_rejects_mixed_modes_duplicates_and_scope_escape(){
+        let base=vec!["--auto-paste-session-check-v1".to_owned(),"--profile-dir".into(),r"D:\Synthetic\check\profile".into(),"--grant-file".into(),r"D:\Synthetic\check\SESSION-CHECK-GRANT.json".into()];
+        for extra in ["--data-dir","--enable-auto-paste-p1","--capture-worker-v1","--auto-paste-observer-v1","--start-paused","--auto-paste-session-check-v1"]{let mut v=base.clone();v.push(extra.into());assert!(parse_args(v).is_err(),"{extra}");}
+        let mut escaped=base.clone();escaped[2]=r"D:\Synthetic\other\profile".into();assert!(parse_args(escaped).is_err());
+        let mut duplicate=base;duplicate[3]="--profile-dir".into();assert!(parse_args(duplicate).is_err());
+    }
     use super::{parse_args, LaunchMode};
     #[test]fn auto_paste_event_diagnostic_mode_is_narrow(){
         assert!(parse_args(["--auto-paste-event-diagnostic-v2".into()]).is_ok());
@@ -232,7 +276,7 @@ mod tests {
     fn data_dir(value: &str) -> Result<PathBuf, String> {
         match parse_args(["--data-dir", value].map(String::from))? {
             LaunchMode::Host(args) => Ok(args.data_dir),
-            LaunchMode::Worker | LaunchMode::AutoPasteObserver | LaunchMode::AutoPasteEventDiagnostic => Err(String::from("unexpected worker mode")),
+            LaunchMode::Worker | LaunchMode::AutoPasteObserver | LaunchMode::AutoPasteEventDiagnostic | LaunchMode::SessionCheck(_) | LaunchMode::FocusEvidence(_) | LaunchMode::FocusEvidenceChild => Err(String::from("unexpected worker mode")),
         }
     }
 

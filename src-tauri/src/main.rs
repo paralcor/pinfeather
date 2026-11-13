@@ -17,6 +17,15 @@ fn main() {
         Ok(pinfeather_lib::config::LaunchMode::Host(args)) => {
             pinfeather_lib::run(args);
         }
+        Ok(pinfeather_lib::config::LaunchMode::SessionCheck(args)) => {
+            if let Err(reason)=pinfeather_lib::session_check::run(args){eprintln!("pinfeather session check: {reason}");std::process::exit(2);}
+        }
+        Ok(pinfeather_lib::config::LaunchMode::FocusEvidence(args)) => {
+            if pinfeather_lib::session_check::run_focus(args).is_err(){std::process::exit(2);}
+        }
+        Ok(pinfeather_lib::config::LaunchMode::FocusEvidenceChild) => {
+            if pinfeather_lib::focus_evidence::child_entry().is_err(){std::process::exit(2);}
+        }
         Err(message) => {
             eprintln!("pinfeather: {message}");
             std::process::exit(1);

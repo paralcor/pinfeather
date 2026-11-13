@@ -32,6 +32,8 @@ unsafe extern "C" {
     fn pf_watch_valid_ex(watch:*mut std::ffi::c_void,out:*mut RawWatchDiagnostic)->bool;
     fn pf_watch_diagnostic(watch:*mut std::ffi::c_void,out:*mut RawWatchDiagnostic);
     fn pf_watch_current(watch:*mut std::ffi::c_void)->bool;
+    fn pf_watch_current_reason(watch:*mut std::ffi::c_void,reason:*mut u32)->bool;
+    #[cfg(all(test,feature="test-fixtures"))]fn pf_watch_test_cached_current(flags:u32,policy:u32,reason:*mut u32,ordinary:*mut bool)->bool;
     fn pf_watch_return(watch:*mut std::ffi::c_void)->bool;
     fn pf_watch_stop(watch:*mut std::ffi::c_void,timeout:u32)->bool;
     #[cfg(test)]fn pf_policy_step(state:u32,kind:u32,relation:u32)->u32;
@@ -416,7 +418,17 @@ fn activate_for_restore(cancel:&Cancellation,watch:impl FnOnce()->bool,returning
 }
 pub struct NativeSession {watch:usize,pub bound:Observation,returning:AtomicBool}
 // The queued writer may hold locks: read only already-processed sticky state.
-impl TargetValidity for NativeSession {fn valid(&self)->bool{unsafe{pf_watch_current(self.watch as _)}}}
+fn cached_watch_result(valid:bool,code:u32)->TargetValidityResult{
+    use CachedWatchReason::*;
+    let reason=match code{1=>WatchMissing,2=>WatchNotReady,3=>WatchInvalid,4=>WatchStopped,9=>PolicyInvalid,_=>DiagnosticUnavailable};
+    TargetValidityResult{valid,watch_reason:if valid{None}else{Some(reason)}}
+}
+impl TargetValidity for NativeSession {
+    fn valid(&self)->bool{unsafe{pf_watch_current(self.watch as _)}}
+    fn cached_validity(&self)->TargetValidityResult{
+        let mut reason=0;let valid=unsafe{pf_watch_current_reason(self.watch as _,&mut reason)};cached_watch_result(valid,reason)
+    }
+}
 unsafe impl Send for NativeSession {}
 unsafe impl Sync for NativeSession {}
 impl NativeSession {
@@ -512,6 +524,23 @@ pub fn send()->u32 {
             let expected=match stop{"cancel"=>vec![],"watch"=>vec!["watch"],"returning"=>vec!["watch","returning"],_=>vec!["watch","returning","activate"]};
             assert_eq!(*calls.borrow(),expected);assert_eq!(result,stop=="none");
         }
+    }
+    #[test]fn cached_watch_reason_native_mapping_is_finite_and_never_changes_boolean(){
+        use CachedWatchReason::*;
+        for (code,reason) in [(1,WatchMissing),(2,WatchNotReady),(3,WatchInvalid),(4,WatchStopped),(9,PolicyInvalid),(0,DiagnosticUnavailable),(5,DiagnosticUnavailable),(6,DiagnosticUnavailable),(7,DiagnosticUnavailable),(8,DiagnosticUnavailable),(10,DiagnosticUnavailable),(11,DiagnosticUnavailable),(u32::MAX,DiagnosticUnavailable)]{
+            for valid in [false,true]{assert_eq!(cached_watch_result(valid,code),TargetValidityResult{valid,watch_reason:if valid{None}else{Some(reason)}});}
+        }
+    }
+    #[cfg(feature="test-fixtures")]
+    #[test]fn cached_watch_reason_native_stack_fixture_pins_all_predicates_and_precedence(){
+        // Every combination exercises the actual C++ cached evaluator and both C exports.
+        for flags in 0..16{for policy in 0..16{
+            let expected=if flags&8!=0{1}else if flags&1==0{2}else if flags&2!=0{3}else if flags&4!=0{4}else if policy&4!=0{9}else{0};
+            let mut reason=u32::MAX;let mut ordinary=false;let valid=unsafe{pf_watch_test_cached_current(flags,policy,&mut reason,&mut ordinary)};
+            assert_eq!(reason,expected,"cached native precedence flags={flags} policy={policy}");assert_eq!(valid,expected==0);assert_eq!(ordinary,valid,"old bool ABI diverged");
+            assert_eq!(cached_watch_result(valid,reason).valid,valid);
+        }}
+        let mut reason=0;assert!(!unsafe{pf_watch_current_reason(std::ptr::null_mut(),&mut reason)});assert_eq!(reason,1);assert!(!unsafe{pf_watch_current_reason(std::ptr::null_mut(),std::ptr::null_mut())});
     }
     #[test]fn auto_paste_watch_diagnostic_preserves_finite_failure_classification(){
         let raw=RawWatchDiagnostic{reason:9,flags:1,policy:14,event:2,relation:2,object:2,child:2,previous:10,next:14,..Default::default()};

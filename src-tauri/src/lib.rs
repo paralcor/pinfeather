@@ -11,6 +11,8 @@ pub mod residency;
 pub mod measurement;
 pub mod auto_paste;
 pub mod auto_paste_host;
+pub mod session_check;
+pub mod focus_evidence;
 
 use config::HostArgs;
 
@@ -103,6 +105,12 @@ mod tests {
     }
 }
 
+pub(crate) fn build_quick_panel(app:&tauri::App,profile:std::path::PathBuf,script:&str)->tauri::Result<tauri::WebviewWindow> {
+    tauri::WebviewWindowBuilder::new(app,"quick-panel",tauri::WebviewUrl::App("index.html?panel=1".into()))
+        .title("片羽 · 快捷面板").inner_size(620.0,560.0).visible(false).focused(false).data_directory(profile)
+        .initialization_script(script).on_navigation(|url|navigation_allowed(url,cfg!(debug_assertions))).build()
+}
+
 pub fn run(args: HostArgs) {
     use tauri::{Manager,Emitter};
     let measurement=match args.measurement.as_ref().map(|m|m.open(&args.data_dir,&measurement::Qpc)).transpose(){Ok(host)=>measurement::Measurement(host.map(std::sync::Arc::new)),Err(error)=>{eprintln!("pinfeather measurement: {error:?}");std::process::exit(1);}};
@@ -139,10 +147,7 @@ pub fn run(args: HostArgs) {
             .initialization_script(measurement.script())
             .on_navigation(|url| navigation_allowed(url, cfg!(debug_assertions)))
             .build()?;
-            let quick=tauri::WebviewWindowBuilder::new(app,"quick-panel",tauri::WebviewUrl::App("index.html?panel=1".into()))
-                .title("片羽 · 快捷面板").inner_size(620.0,560.0).visible(false).focused(false).data_directory(webview_dir)
-                .initialization_script(measurement.script())
-                .on_navigation(|url|navigation_allowed(url,cfg!(debug_assertions))).build();
+            let quick=build_quick_panel(app,webview_dir,measurement.script());
             let panel=std::sync::Arc::new(manual_panel::PanelHost::new(app.handle().clone(),quick.is_ok(),args.enable_auto_paste_p1));
             app.manage(panel.clone());
             if let Ok(quick)=quick {
