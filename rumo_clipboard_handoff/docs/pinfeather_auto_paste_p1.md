@@ -66,6 +66,8 @@ WinEvent 监视的目标切换、焦点控件变化、目标销毁和观察失�
 
 cancel_requested/deadline_elapsed 是日志时读取的取消标记和自身时钟，不再次调用 TargetValidity；它们不等于用户取消意图或失败瞬间的完整状态。新增 C++/Rust 40 字节、4 字节对齐的内部输出结构随同一 EXE 编译，旧布尔入口保留；元数据不能改写原布尔结果。仅失败的观察在检查结束并释放验证锁后输出，不记录完整事件流或任何 PID/HWND/控件实例 ID、正文、标题、路径；未知 ABI 枚举只输出 diagnostic_unavailable，不回显原值。每行仍不超过 512 字节。
 
+宿主先接纳一次请求并取得 writer 租约，再隐藏面板、恢复目标、等待触发键释放，随后取得返回后的新鲜目标与 IME 观察。目标、权限或 IME 未通过以及恢复、取消、截止失败均在首次剪贴板写入前停止；捕获时的绑定缓存不能代替这次核验。写入后仍核对完成回执、再次观察目标与 IME，并执行原有收据及发送前守卫。上述恢复、目标/IME核验、取消或截止失败保持 clipboard=not_written；写入入口发现外部 sequence 变化时仍报告 changed，保留外部内容且不执行本次写入。写后失败独立保留实际剪贴板事实；不会因新顺序放宽 IME 或目标规则。
+
 宿主协调器最多接纳每会话一次回贴，不自动重试。完整历史写入复用现有存储队列、writer 和来源登记。成功 OpenClipboard 后、EmptyClipboard 前，在同一剪贴板锁内复核取消和接纳时的 sequence。写锁内取得的记录只证明当时的写入身份，不作为完成回执。首次 CloseClipboard 成功后，writer 只读重新开锁，先核对 owner、关闭后的 sequence 和一次性内部 marker，再逐块比较完整原始 CF_UNICODETEXT 字节；包括首个 NUL 后的存储字节，不做换行或文本归一化。分配区多出的字节必须全零，总读取范围不超过既有 2 MiB 上限。短数据、超限或读取故障均不放行。
 
 确认读取和关闭均成功，且关闭后 owner、sequence 仍与本次确认一致，才签发完成回执。确认失败不重试、不改用最新序号补签，也不把未证实的序号登记为内部来源。完成回执签发后的各次检查仍严格核对 marker、owner、sequence；变化即取消，不覆盖新复制、不恢复旧内容。迟到的已接纳 writer 可以完成这段只读确认并登记已证实的内部来源，其回执不恢复已取消或终态操作的发送资格。本次回贴持有内部复制租约，直到已接纳 writer 结束和操作结束，其他片羽复制不能穿过它。
@@ -78,7 +80,7 @@ cancel_requested/deadline_elapsed 是日志时读取的取消标记和自身时�
 
 已复制但未发送时，界面显示现有原因的保守含义，例如原应用恢复或目标核验未通过、无法确认目标权限或输入状态、操作取消、按键释放等待或截止检查未通过。`input=zero` 单独显示“系统未接收粘贴输入”，不将其等同于从未调用输入。没有保留原因的旧候选通用提示不能用于追溯区分这两种结果。
 
-每个已接纳操作收尾时，宿主 stderr 至多输出一行不超过 512 字节（含换行）的 JSON：`schema=1`、`kind=auto_paste_attempt_result`，以及 `stage`、`clipboard`、`input`、`reason`。阶段固定为 entry、clipboard_baseline、writer_acquire、initial_observation、write、after_write、initial_receipt、hide、restore、key_release、final_observation、final_receipt、ready_to_send、send_gate 或 input_dispatch；其余三项沿用该操作的剪贴板/输入事实枚举和固定原因值，原因可为 null。不包含正文、标识符、窗口/控件数据、标题或路径，不额外调用 UIA、剪贴板、焦点或按键查询。该记录描述已接纳操作的局部结果，旧操作被新会话替换时不代表当前会话状态。
+每个已接纳操作收尾时，宿主 stderr 至多输出一行不超过 512 字节（含换行）的 JSON：`schema=1`、`kind=auto_paste_attempt_result`，以及 `stage`、`clipboard`、`input`、`reason`。阶段固定为 entry、clipboard_baseline、writer_acquire、hide、restore、key_release、initial_observation、write、after_write、initial_receipt、final_observation、final_receipt、ready_to_send、send_gate 或 input_dispatch；其余三项沿用该操作的剪贴板/输入事实枚举和固定原因值，原因可为 null。不包含正文、标识符、窗口/控件数据、标题或路径，不额外调用 UIA、剪贴板、焦点或按键查询。该记录描述已接纳操作的局部结果，旧操作被新会话替换时不代表当前会话状态。
 
 终态先登记，再在状态锁、发送锁和剪贴板锁之外输出诊断；写出失败保留原结果，不重试。记录只供人工读取，不参与准入或恢复资格；缺失记录不能证明没有执行。阶段标明停止位置，不证明其中某个原生调用的具体失败原因。V1 请求/状态字段、原因值和观察模式 stdout 契约不变；旧版本无此诊断，不需要数据迁移。
 
