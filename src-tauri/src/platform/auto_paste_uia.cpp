@@ -424,6 +424,12 @@ extern "C" bool pf_watch_stop(void* pointer,DWORD timeout) {
     w->thread.join();if(!w->cleanup_ok)return false;delete w;return true;
 }
 #ifdef PF_TEST_FIXTURES
+extern "C" bool pf_watch_test_cached_snapshot(PfWatchDiagnostic* out){
+    Watch w(nullptr,nullptr,nullptr,0);w.ready=true;w.policy=2;
+    apply_policy(&w,2,2,2,2,2);apply_policy(&w,2,2,2,2,2);
+    pf_watch_diagnostic(&w,out);
+    return !pf_watch_current(&w)&&w.policy==14&&w.ticket==0&&w.ack==0&&w.thread_id==0;
+}
 extern "C" bool pf_watch_test_cached_current(DWORD flags,DWORD policy,DWORD* reason,bool* ordinary){
     // Stack-only cached fixture: no watch, thread, hook, window or environment probe.
     Watch w(nullptr,nullptr,nullptr,0);w.ready=(flags&1)!=0;w.invalid=(flags&2)!=0;w.stop=(flags&4)!=0;w.policy=policy;

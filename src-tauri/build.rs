@@ -16,6 +16,14 @@ fn main() {
     let focus=std::env::current_dir().unwrap().join("src/platform/focus_evidence_uia.cpp");
     let command=format!("\"{}\" >nul && cl.exe /nologo /c /EHsc /std:c++17 /MT /O2{test_define} \"{}\" /Fo\"{}\" && lib.exe /nologo /OUT:\"{}\" \"{}\"",vcvars.display(),focus.display(),out.join("focus_evidence_uia.obj").display(),out.join("focus_evidence_uia.lib").display(),out.join("focus_evidence_uia.obj").display());
     assert!(std::process::Command::new("cmd.exe").raw_arg(format!("/d /s /c \"{command}\"")).status().expect("focus adapter compiler").success(),"focus adapter build failed");
+    if std::env::var_os("CARGO_FEATURE_TEST_FIXTURES").is_some(){
+        println!("cargo:rerun-if-changed=src/focus_evidence/eof_fixture.cpp");
+        let fixture=std::env::current_dir().unwrap().join("src/focus_evidence/eof_fixture.cpp");
+        let executable=out.join("focus_eof_fixture.exe");
+        let command=format!("\"{}\" >nul && cl.exe /nologo /GS- /O2 /MT \"{}\" /Fo\"{}\" /Fe\"{}\" /link /NODEFAULTLIB /ENTRY:fixture_entry /SUBSYSTEM:CONSOLE kernel32.lib",vcvars.display(),fixture.display(),out.join("focus_eof_fixture.obj").display(),executable.display());
+        assert!(std::process::Command::new("cmd.exe").creation_flags(0x08000000).raw_arg(format!("/d /s /c \"{command}\"")).status().expect("EOF fixture compiler").success(),"EOF fixture build failed");
+        println!("cargo:rustc-env=PINFEATHER_EOF_FIXTURE={}",executable.display());
+    }
     println!("cargo:rustc-link-lib=static=focus_evidence_uia");
     println!("cargo:rustc-link-search=native={}",out.display());
     println!("cargo:rustc-link-lib=static=auto_paste_uia");

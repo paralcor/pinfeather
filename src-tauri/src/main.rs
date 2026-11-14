@@ -24,7 +24,7 @@ fn main() {
             if pinfeather_lib::session_check::run_focus(args).is_err(){std::process::exit(2);}
         }
         Ok(pinfeather_lib::config::LaunchMode::FocusEvidenceChild) => {
-            if pinfeather_lib::focus_evidence::child_entry().is_err(){std::process::exit(2);}
+            if let Err(failure)=pinfeather_lib::focus_evidence::child_entry(){std::process::exit(failure.exit_code());}
         }
         Err(message) => {
             eprintln!("pinfeather: {message}");

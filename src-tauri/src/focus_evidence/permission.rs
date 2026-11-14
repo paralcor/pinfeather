@@ -1,7 +1,7 @@
 //! Independent authorization and readiness; V1 grants cannot deserialize here.
 use crate::{config::SessionCheckArgs,session_check::grant::{self,Grant}};
 use serde::{Deserialize};
-use std::{io::Read,path::Path,sync::{Arc,OnceLock},time::{Instant,Duration}};
+use std::{io::{Read,Write},path::Path,sync::{Arc,OnceLock},time::{Instant,Duration}};
 use super::monitor::{self,Monitor,Producer,Binding};
 const PREPARE_SECONDS:u64=1800;
 const ACTIVE_SECONDS:u64=270;
@@ -84,11 +84,31 @@ impl Permission {
         owner.set(monitor).map_err(|rejected|{rejected.fail();"child_epoch_consumed"})
     }
     pub(crate) fn receipt(&self,args:&SessionCheckArgs,generation:&str,stage:&str,closed:bool)->Result<(),&'static str>{
-        use std::io::Write;
         let path=args.grant_file.with_file_name(format!("FOCUS-EVIDENCE-{stage}.json"));
         let b=serde_json::to_vec(&serde_json::json!({"schema":3,"kind":"focus_evidence_receipt","generation":generation,"owner_session":self.base.owner_session,"round_id":self.base.round_id,"scope_sha256":self.base.scope_sha256,"candidate_sha256":self.base.candidate_sha256,"owned_resources_closed":closed,"authorizes_paste":false,"retry_allowed":false,"parent_pid":std::process::id(),"parent_created":self.parent_created,"nonce":self.nonce,"producer_pid":self.producer.producer_pid,"producer_created":self.producer.producer_created})).map_err(|_|"receipt_failed")?;
         std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|_|"round_consumed")?.write_all(&b).map_err(|_|"receipt_failed")
     }
+    fn result_bytes(&self,generation:&str,result:&impl serde::Serialize)->Result<Vec<u8>,&'static str>{
+        let bytes=serde_json::to_vec(&serde_json::json!({"schema":1,"kind":"focus_evidence_result","generation":generation,"owner_session":self.base.owner_session,"round_id":self.base.round_id,"scope_sha256":self.base.scope_sha256,"candidate_sha256":self.base.candidate_sha256,"parent_pid":std::process::id(),"parent_created":self.parent_created,"nonce":self.nonce,"producer_pid":self.producer.producer_pid,"producer_created":self.producer.producer_created,"authorizes_paste":false,"result":result})).map_err(|_|"result_encoding_failed")?;
+        if bytes.len()>8192{return Err("result_oversized");}Ok(bytes)
+    }
+    pub(crate) fn result(&self,args:&SessionCheckArgs,generation:&str,result:&impl serde::Serialize)->Result<(),&'static str>{write_result(&args.grant_file.with_file_name("FOCUS-EVIDENCE-RESULT.json"),&self.result_bytes(generation,result)?)}
+    fn callback_trace_bytes(&self,generation:&str,trace:&super::trace::Trace)->Result<Vec<u8>,&'static str>{
+        if !super::token(generation){return Err("invalid_trace_generation");}
+        let bytes=serde_json::to_vec(&serde_json::json!({"schema":1,"kind":"focus_evidence_callback_trace","generation":generation,"owner_session":self.base.owner_session,"round_id":self.base.round_id,"scope_sha256":self.base.scope_sha256,"candidate_sha256":self.base.candidate_sha256,"parent_pid":std::process::id(),"parent_created":self.parent_created,"nonce":self.nonce,"producer_pid":self.producer.producer_pid,"producer_created":self.producer.producer_created,"authorizes_paste":false,"trace":trace})).map_err(|_|"trace_encoding_failed")?;
+        if bytes.len()>32768{return Err("trace_oversized");}Ok(bytes)
+    }
+    pub(crate) fn callback_trace(&self,args:&SessionCheckArgs,generation:&str,trace:&super::trace::Trace)->Result<(),&'static str>{write_callback_trace(&args.grant_file.with_file_name("FOCUS-EVIDENCE-CALLBACK-TRACE.json"),&self.callback_trace_bytes(generation,trace)?)}
+}
+fn write_callback_trace(path:&Path,bytes:&[u8])->Result<(),&'static str>{
+    if bytes.len()>32768{return Err("trace_oversized");}grant::no_reparse(path)?;
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|_|"trace_creation_failed")?;
+    file.write_all(bytes).and_then(|_|file.flush()).map_err(|_|"trace_write_failed")
+}
+fn write_result(path:&Path,bytes:&[u8])->Result<(),&'static str>{
+    if bytes.len()>8192{return Err("result_oversized");}grant::no_reparse(path)?;
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|_|"result_creation_failed")?;
+    file.write_all(bytes).and_then(|_|file.flush()).map_err(|_|"result_write_failed")
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn focus_permission_rejects_legacy_and_marker_only(){for v in [serde_json::json!({"schema":1,"mode":"no_send"}),serde_json::json!({"schema":2,"global_cache_authorized":true}),serde_json::json!({"__PINFEATHER_FOCUS_EVIDENCE_V1__":true})]{assert!(parse(&serde_json::to_vec(&v).unwrap()).is_err());}}}
 
@@ -113,6 +133,46 @@ impl Permission {
     fn permission(now:Instant,wall:u64)->Permission{
         let base:Grant=serde_json::from_value(serde_json::json!({"schema":1,"mode":"no_send","owner_session":"synthetic-owner","round_id":"synthetic-clock","scope_sha256":"a".repeat(64),"candidate_sha256":"b".repeat(64),"profile_dir":r"D:\Synthetic\clock\profile","authorized":true,"prepare_ready":false,"authorization_source":"offline only","issued_at":wall,"expires_at":wall+2070})).unwrap();
         Permission{base,document:vec![],deadline:now+Duration::from_secs(2070),prepare_deadline:now+Duration::from_secs(1800),active_deadline:OnceLock::new(),nonce:"b".repeat(32),parent_created:9,fingerprint:"c".repeat(64),producer:Producer{producer_pid:1,producer_created:1,max_age_ms:3000},monitor:OnceLock::new()}
+    }
+    #[test]fn focus_callback_trace_is_bound_optional_and_create_new(){
+        let p=permission(Instant::now(),100);let mut owner=super::super::tests::synthetic_owner();owner.close(Instant::now()+Duration::from_secs(1));
+        let trace=owner.callback_trace.as_ref().unwrap();let bytes=p.callback_trace_bytes(&"a".repeat(32),trace).unwrap();let v:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v.as_object().unwrap().len(),14);assert_eq!(v["kind"],"focus_evidence_callback_trace");assert_eq!(v["schema"],1);assert_eq!(v["owner_session"],"synthetic-owner");assert_eq!(v["round_id"],"synthetic-clock");assert_eq!(v["scope_sha256"],"a".repeat(64));assert_eq!(v["candidate_sha256"],"b".repeat(64));assert_eq!(v["generation"],"a".repeat(32));assert_eq!(v["nonce"],p.nonce);assert_eq!(v["parent_pid"],std::process::id());assert_eq!(v["parent_created"],9);assert_eq!(v["producer_pid"],1);assert_eq!(v["producer_created"],1);assert_eq!(v["authorizes_paste"],false);assert_eq!(v["trace"]["pairing"],"unpaired");assert!(p.callback_trace_bytes("old",trace).is_err());
+        let root=std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap()).join(uuid::Uuid::new_v4().simple().to_string());std::fs::create_dir_all(&root).unwrap();let args=SessionCheckArgs{grant_file:root.join("FOCUS-EVIDENCE-GRANT.json"),profile_dir:root.join("unused-synthetic-profile")};
+        let before=(owner.evidence.clone(),owner.cleanup.clone());p.callback_trace(&args,&"a".repeat(32),trace).unwrap();assert!(p.callback_trace(&args,&"a".repeat(32),trace).is_err());assert_eq!(std::fs::read(root.join("FOCUS-EVIDENCE-CALLBACK-TRACE.json")).unwrap(),bytes);assert_eq!((owner.evidence,owner.cleanup),before);
+        let path=root.join("boundary.json");assert!(write_callback_trace(&path,&vec![b' ';32769]).is_err());assert!(!path.exists());write_callback_trace(&path,&vec![b' ';32768]).unwrap();assert_eq!(std::fs::metadata(&path).unwrap().len(),32768);
+    }
+    #[test]fn focus_terminal_result_binds_instance_and_preserves_refusal_separately_from_cleanup(){
+        let p=permission(Instant::now(),100);
+        let result=serde_json::json!({"phase":"closed","outcome":"capture_failed","resources_closed":true,"focus_evidence":super::super::Evidence::default(),"cleanup":super::super::Cleanup::default()});
+        let bytes=p.result_bytes(&"a".repeat(32),&result).unwrap();
+        let value:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value.as_object().unwrap().len(),14);assert_eq!(value["schema"],1);assert_eq!(value["kind"],"focus_evidence_result");
+        assert_eq!(value["owner_session"],"synthetic-owner");assert_eq!(value["generation"],"a".repeat(32));assert_eq!(value["nonce"],p.nonce);
+        assert_eq!(value["parent_pid"],std::process::id());assert_eq!(value["parent_created"],9);assert_eq!(value["producer_pid"],1);assert_eq!(value["producer_created"],1);
+        assert_eq!(value["scope_sha256"],"a".repeat(64));assert_eq!(value["candidate_sha256"],"b".repeat(64));assert_eq!(value["round_id"],"synthetic-clock");
+        assert_eq!(value["result"],result);assert_eq!(value["authorizes_paste"],false);assert!(bytes.len()<=8192);
+    }
+    #[test]fn focus_terminal_result_is_bounded_and_never_overwrites_an_existing_report(){
+        let p=permission(Instant::now(),100);assert!(p.result_bytes(&"a".repeat(32),&"x".repeat(8193)).is_err());
+        let root=std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap()).join(uuid::Uuid::new_v4().simple().to_string());std::fs::create_dir_all(&root).unwrap();
+        let path=root.join("FOCUS-EVIDENCE-RESULT.json");write_result(&path,b"first").unwrap();
+        assert!(write_result(&path,b"second").is_err());assert_eq!(std::fs::read(&path).unwrap(),b"first");
+    }
+    #[test]fn focus_terminal_result_emits_a_real_serialized_fixture_for_the_maintained_consumer(){
+        let p=permission(Instant::now(),100);let data=std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap());
+        let root=data.join(uuid::Uuid::new_v4().simple().to_string());std::fs::create_dir_all(&root).unwrap();
+        let args=SessionCheckArgs{grant_file:root.join("FOCUS-EVIDENCE-GRANT.json"),profile_dir:root.join("unused-synthetic-profile")};let generation="a".repeat(32);
+        let evidence=super::super::Evidence{result:"recorded".into(),initial_match:true,equal:true,quality:"complete_local".into(),..Default::default()};
+        let cleanup=super::super::Cleanup{terminal:"closed_confirmed".into(),owned_resources_closed:true,subscription_cleanup:"confirmed".into()};
+        let result=serde_json::json!({"phase":"closed","outcome":"observed_no_send","resources_closed":true,"focus_evidence":evidence,"cleanup":cleanup});
+        p.receipt(&args,&generation,"PAGE",false).unwrap();p.receipt(&args,&generation,"CONSUMED",false).unwrap();p.result(&args,&generation,&result).unwrap();
+        let report:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("FOCUS-EVIDENCE-RESULT.json")).unwrap()).unwrap();
+        let expected=serde_json::json!({"owner_session":p.base.owner_session,"round_id":p.base.round_id,"scope_sha256":p.base.scope_sha256,"candidate_sha256":p.base.candidate_sha256});
+        let mut closed=report.as_object().unwrap().clone();closed.remove("result");closed.insert("schema".into(),serde_json::json!(3));closed.insert("kind".into(),serde_json::json!("focus_evidence_receipt"));closed.insert("owned_resources_closed".into(),serde_json::json!(true));closed.insert("retry_allowed".into(),serde_json::json!(false));
+        let binding=serde_json::json!({"expected":expected,"grant":{"monitor":{"producer_pid":p.producer.producer_pid,"producer_created":p.producer.producer_created}},"closed":closed});
+        std::fs::write(root.join("BINDING.json"),serde_json::to_vec(&binding).unwrap()).unwrap();
+        std::fs::write(data.join("TERMINAL-RESULT-FIXTURE.json"),serde_json::to_vec(&serde_json::json!({"root":root,"synthetic_only":true})).unwrap()).unwrap();
     }
     #[test]fn focus_delayed_arm_starts_a_fresh_bounded_operation_clock(){
         let now=Instant::now();let p=permission(now,100);

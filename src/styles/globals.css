@@ -95,7 +95,8 @@ body {
 .search-input:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
 button { font: inherit; cursor: pointer; padding: 7px 12px; border: 1px solid var(--input); border-radius: var(--radius-sm); background: var(--card); color: var(--foreground); }
 button:hover:not(:disabled) { background: var(--accent); }
-button:disabled { cursor: default; opacity: .6; }
+button:disabled, .session-check-return[aria-disabled="true"] { cursor: default; opacity: .6; }
+.session-check-return[aria-disabled="true"]:hover { background: var(--card); }
 button:focus-visible, summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
 .input-status:focus { outline: 2px solid var(--ring); outline-offset: 3px; }
 .counts { display: flex; flex-wrap: wrap; gap: 20px; margin: 0; }

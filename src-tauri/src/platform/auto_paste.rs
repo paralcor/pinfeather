@@ -13,6 +13,21 @@ impl Default for RawRejection {fn default()->Self{unsafe{std::mem::zeroed()}}}
 #[repr(C)]
 #[derive(Default,Clone,Copy)]
 struct RawWatchDiagnostic {reason:u32,flags:u32,policy:u32,invalid_source:u32,event:u32,relation:u32,object:u32,child:u32,previous:u32,next:u32}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize)]
+pub(crate) struct WatchEventSnapshot {
+    pub(crate) event:&'static str,pub(crate) relation:&'static str,pub(crate) object:&'static str,pub(crate) child:&'static str,
+    pub(crate) previous_policy:u8,pub(crate) next_policy:u8,
+}
+fn watch_event_snapshot(raw:&RawWatchDiagnostic)->Option<WatchEventSnapshot>{
+    if raw.reason!=10||raw.policy>15||raw.previous>15||raw.previous&4!=0||raw.next!=(raw.previous|4)||raw.policy!=raw.next{return None;}
+    Some(WatchEventSnapshot{
+        event:*["foreground","focus","destroy"].get(raw.event.checked_sub(1)? as usize)?,
+        relation:*["panel","target","other","target_other_control","target_process_other_window"].get(raw.relation.checked_sub(1)? as usize)?,
+        object:*["window","client","caret","other"].get(raw.object.checked_sub(1)? as usize)?,
+        child:*["self","nonself"].get(raw.child.checked_sub(1)? as usize)?,
+        previous_policy:raw.previous as u8,next_policy:raw.next as u8,
+    })
+}
 fn watch_diagnostic_line(raw:&RawWatchDiagnostic,cancel_requested:bool,deadline_elapsed:bool)->Option<Vec<u8>>{
     let unavailable=||diagnostic_line(&serde_json::json!({"schema":1,"kind":"auto_paste_watch_check","reason":"diagnostic_unavailable"}));
     if raw.reason==0||raw.flags>7||raw.policy>15||raw.previous>15||raw.next>15{return unavailable();}
@@ -34,6 +49,7 @@ unsafe extern "C" {
     fn pf_watch_current(watch:*mut std::ffi::c_void)->bool;
     fn pf_watch_current_reason(watch:*mut std::ffi::c_void,reason:*mut u32)->bool;
     #[cfg(all(test,feature="test-fixtures"))]fn pf_watch_test_cached_current(flags:u32,policy:u32,reason:*mut u32,ordinary:*mut bool)->bool;
+    #[cfg(all(test,feature="test-fixtures"))]fn pf_watch_test_cached_snapshot(out:*mut RawWatchDiagnostic)->bool;
     fn pf_watch_return(watch:*mut std::ffi::c_void)->bool;
     fn pf_watch_stop(watch:*mut std::ffi::c_void,timeout:u32)->bool;
     #[cfg(test)]fn pf_policy_step(state:u32,kind:u32,relation:u32)->u32;
@@ -446,6 +462,10 @@ impl NativeSession {
     pub fn binding_valid(&self)->bool{let mut raw=Raw::default();self.valid()&&unsafe{pf_target(&mut raw)}&&raw.window as usize==self.bound.target.window&&raw.focus as usize==self.bound.target.focus&&raw.pid==self.bound.target.pid&&raw.tid==self.bound.target.tid&&raw.created==self.bound.target.created&&raw.normal==1&&raw.desktop==1}
     pub fn returning(&self)->bool {self.returning.load(Ordering::Acquire)}
     pub fn begin_return(&self)->bool{if !unsafe{pf_watch_return(self.watch as _)}{return false;}self.returning.store(true,Ordering::Release);true}
+    pub(crate) fn cached_watch_event_snapshot(&self)->Option<WatchEventSnapshot>{
+        let mut raw=RawWatchDiagnostic::default();unsafe{pf_watch_diagnostic(self.watch as _,&mut raw);}
+        watch_event_snapshot(&raw)
+    }
     pub fn observe(&self,target:&Target,cancel:&Cancellation)->Option<Observation> {
         let mut failure=None;
         let(result,stage)=checked_observation(target,&self.bound,||cancel.valid(),||{let mut raw=RawWatchDiagnostic::default();let valid=unsafe{pf_watch_valid_ex(self.watch as _,&mut raw)};if !valid{failure=Some(raw);}valid},||self.returning(),||sample(cancel.deadline()));
@@ -541,6 +561,25 @@ pub fn send()->u32 {
             assert_eq!(cached_watch_result(valid,reason).valid,valid);
         }}
         let mut reason=0;assert!(!unsafe{pf_watch_current_reason(std::ptr::null_mut(),&mut reason)});assert_eq!(reason,1);assert!(!unsafe{pf_watch_current_reason(std::ptr::null_mut(),std::ptr::null_mut())});
+    }
+    #[test]fn cached_policy_snapshot_decodes_only_complete_finite_first_invalidation(){
+        for event in 1..=3{for relation in 1..=5{for object in 1..=4{for child in 1..=2{for previous in [0,1,2,3,8,9,10,11]{
+            let raw=RawWatchDiagnostic{reason:10,policy:previous|4,event,relation,object,child,previous,next:previous|4,..Default::default()};
+            let value=watch_event_snapshot(&raw).unwrap();let json=serde_json::to_value(value).unwrap();
+            assert_eq!(json.as_object().unwrap().len(),6);assert_eq!(json["previous_policy"],previous);assert_eq!(json["next_policy"],previous|4);
+            assert_eq!(value.event,["foreground","focus","destroy"][(event-1) as usize]);assert_eq!(value.relation,["panel","target","other","target_other_control","target_process_other_window"][(relation-1) as usize]);
+            assert_eq!(value.object,["window","client","caret","other"][(object-1) as usize]);assert_eq!(value.child,["self","nonself"][(child-1) as usize]);
+            for broken in [RawWatchDiagnostic{reason:9,..raw},RawWatchDiagnostic{policy:16,..raw},RawWatchDiagnostic{previous:16,..raw},RawWatchDiagnostic{previous:4,..raw},RawWatchDiagnostic{next:previous,..raw},RawWatchDiagnostic{policy:previous,..raw},RawWatchDiagnostic{event:0,..raw},RawWatchDiagnostic{event:4,..raw},RawWatchDiagnostic{relation:0,..raw},RawWatchDiagnostic{relation:6,..raw},RawWatchDiagnostic{object:0,..raw},RawWatchDiagnostic{object:5,..raw},RawWatchDiagnostic{child:0,..raw},RawWatchDiagnostic{child:3,..raw}]{assert!(watch_event_snapshot(&broken).is_none());}
+        }}}}}
+        assert!(watch_event_snapshot(&RawWatchDiagnostic::default()).is_none());
+    }
+    #[cfg(feature="test-fixtures")]
+    #[test]fn cached_policy_snapshot_decodes_actual_native_first_event_without_a_watch(){
+        let mut raw=RawWatchDiagnostic::default();assert!(unsafe{pf_watch_test_cached_snapshot(&mut raw)});
+        assert_eq!(raw.reason,10);
+        assert_eq!(watch_event_snapshot(&raw),Some(WatchEventSnapshot{event:"focus",relation:"target",object:"client",child:"nonself",previous_policy:10,next_policy:14}));
+        unsafe{pf_watch_diagnostic(std::ptr::null_mut(),&mut raw);}
+        assert!(watch_event_snapshot(&raw).is_none());
     }
     #[test]fn auto_paste_watch_diagnostic_preserves_finite_failure_classification(){
         let raw=RawWatchDiagnostic{reason:9,flags:1,policy:14,event:2,relation:2,object:2,child:2,previous:10,next:14,..Default::default()};

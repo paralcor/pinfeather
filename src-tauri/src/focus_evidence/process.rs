@@ -17,9 +17,14 @@ impl Process {
     pub fn assigned(&self)->bool{self.assigned}
     pub fn write(&mut self,b:&[u8])->Result<(),&'static str>{self.child.as_mut().and_then(|c|c.stdin.as_mut()).ok_or("pipe_missing")?.write_all(b).map_err(|_|"pipe_failed")}
     pub fn close_input(&mut self){if let Some(c)=self.child.as_mut(){c.stdin.take();}}
+    // Called only before abort_reap. A forced-reap exit code is never a child report.
+    pub fn natural_exit(&mut self,deadline:Instant)->Option<i32>{loop{
+        if let Some(status)=self.child.as_mut()?.try_wait().ok()?{return status.code();}
+        if Instant::now()>=deadline{return None;}std::thread::sleep(Duration::from_millis(2));
+    }}
     fn poll(&mut self)->Result<(),&'static str>{
         let child=self.child.as_mut().ok_or("child_missing")?;
-        if let Some(stdout)=child.stdout.as_mut(){let b=available(stdout,&mut self.stdout_eof,1793)?;self.out.extend(b);if self.out.len()>1792{return Err("stdout_overflow");}}
+        if let Some(stdout)=child.stdout.as_mut(){let b=available(stdout,&mut self.stdout_eof,(256+super::FINAL_LIMIT+1-self.out.len()) as u32)?;self.out.extend(b);if self.out.len()>256+super::FINAL_LIMIT{return Err("stdout_overflow");}}
         if let Some(stderr)=child.stderr.as_mut(){self.err+=available(stderr,&mut self.stderr_eof,513)?.len();if self.err>512{return Err("stderr_overflow");}}
         // Child diagnostics are intentionally never exported, including malformed bytes.
         if self.err!=0{return Err("unexpected_stderr");}Ok(())

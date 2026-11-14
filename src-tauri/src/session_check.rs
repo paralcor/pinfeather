@@ -1,5 +1,6 @@
 //! Private observe-only assembly. This module has no storage, writer, or input ports.
 pub(crate) mod grant;
+mod diagnostic;
 use crate::{auto_paste::{Cancellation,Observation,Target},config::SessionCheckArgs,manual_panel::{PanelHost,PanelSnapshot}};
 use std::{sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver},atomic::{AtomicBool,Ordering}},thread::JoinHandle,time::{Duration,Instant}};
 use tauri::{Manager,Emitter};
@@ -8,6 +9,8 @@ const MARKER:&str="Object.defineProperty(window,'__PINFEATHER_SESSION_CHECK_V1__
 const FOCUS_MARKER:&str="Object.defineProperty(window,'__PINFEATHER_FOCUS_EVIDENCE_V1__',{value:true,writable:false,configurable:false});";
 #[derive(Clone,serde::Serialize)]
 struct FocusView{schema:u8,kind:&'static str,capability:&'static str,native_return:View,focus_evidence:crate::focus_evidence::Evidence,cleanup:crate::focus_evidence::Cleanup}
+#[derive(serde::Serialize)]
+struct TerminalResult{phase:&'static str,outcome:Option<&'static str>,resources_closed:bool,focus_evidence:crate::focus_evidence::Evidence,cleanup:crate::focus_evidence::Cleanup}
 const PHASES:&[&str]=&["waiting_ready","arming","armed","capturing","panel_waiting","panel_ready","returning","closing","closed","retained_blocked"];
 #[derive(Clone,serde::Serialize)]
 pub struct View {
@@ -51,6 +54,7 @@ struct Controller {
     args:SessionCheckArgs,grant:grant::Grant,generation:String,app:tauri::AppHandle,panel:Arc<PanelHost>,
     state:Mutex<State>,tx:SyncSender<Command>,cancelled:AtomicBool,exit_requested:AtomicBool,
     cancellation:Mutex<Option<Arc<Cancellation>>>,worker:Mutex<Option<JoinHandle<()>>>,
+    trace:diagnostic::Trace,
 }
 impl Controller {
     fn snapshot(&self)->View {
@@ -84,10 +88,20 @@ impl Controller {
         let closing=state.phase=="closing";
         drop(state);
         if let Err(reason)=reservation{if closing{self.cancel(false);}return Err(reason);}
+        if action=="arm"{self.trace.arm_accepted();}
+        if action=="capture"{self.trace.record(diagnostic::Stage::HotkeyCaptureAccepted,diagnostic::Outcome::Accepted);}
         if self.tx.try_send(command).is_err(){self.cancel(false);return Err("command_unavailable");}self.publish();Ok(())
     }
     fn phase(&self,phase:&'static str){self.state.lock().unwrap_or_else(|e|e.into_inner()).phase(phase);self.publish();}
     fn finish(&self,outcome:&'static str){self.state.lock().unwrap_or_else(|e|e.into_inner()).finish(outcome);self.publish();}
+    fn record_terminal(&self){let outcome=self.state.lock().unwrap_or_else(|e|e.into_inner()).outcome.unwrap_or("protocol_error");self.trace.record(diagnostic::Stage::Terminal,diagnostic::Outcome::terminal(outcome));}
+    fn write_terminal_result(&self,phase:&'static str){
+        if let Some(permission)=&self.permission{
+            let view=self.focus_snapshot();
+            let result=TerminalResult{phase,outcome:view.native_return.outcome,resources_closed:phase=="closed",focus_evidence:view.focus_evidence,cleanup:view.cleanup};
+            let _=permission.result(&self.args,&self.generation,&result);
+        }
+    }
     fn gui(self:&Arc<Self>,hide:bool,deadline:Instant)->bool {
         let weak=Arc::downgrade(self);let(tx,rx)=mpsc::sync_channel(1);
         if self.app.run_on_main_thread(move||{
@@ -123,6 +137,7 @@ impl Controller {
                     if self.ready().is_err(){self.finish("protocol_error");break;}
                     let weak=Arc::downgrade(&self);let fail=weak.clone();
                     let(owner,result)=crate::platform::hotkey::HotkeyOwner::start(Box::new(crate::platform::hotkey::WindowsHotkey),Arc::new(move||{if let Some(c)=weak.upgrade(){let _=c.queue("capture",None,Command::Capture);}}),Arc::new(move|_|{if let Some(c)=fail.upgrade(){c.finish("hotkey_failed");c.cancelled.store(true,Ordering::Release);}}));
+                    self.trace.record(diagnostic::Stage::HotkeyRegistered,if result.is_ok(){diagnostic::Outcome::Registered}else{diagnostic::Outcome::HotkeyFailed});
                     hotkey=Some(owner);if result.is_err(){self.finish("hotkey_failed");break;}
                     if self.alive(){self.phase("armed");}
                 },
@@ -130,18 +145,18 @@ impl Controller {
                     if self.ready().is_err(){self.finish("protocol_error");break;}
                     let panel=self.app.get_webview_window("quick-panel").and_then(|w|w.hwnd().ok()).map(|w|w.0 as usize);
                     native=panel.and_then(crate::platform::auto_paste::NativeSession::capture);
-                    if native.is_none(){self.finish("capture_failed");break;}
-                    if let Some(permission)=&self.permission {
-                        let session=native.as_ref().unwrap();
-                        if !session.binding_valid()||!self.alive(){self.finish("capture_failed");break;}
-                        instance=crate::focus_evidence::instance::Instance::capture(&session.bound.target);
-                        if instance.is_none(){self.finish("capture_failed");break;}
-                        let deadline=(Instant::now()+Duration::from_secs(1)).min(permission.deadline());
-                        let prepared=crate::focus_evidence::Owner::prepare(&session.bound.target,&self.generation,deadline,permission,&self.args);
-                        let ready=prepared.is_ok();*evidence=Some(match prepared{Ok(o)=>o,Err(o)=>o});
-                        if !ready{self.finish("capture_failed");break;}
-                    }
-                    if !self.gui(false,Instant::now()+Duration::from_secs(2)){self.finish("gui_failed");break;}
+                    let shown=diagnostic::prepare_panel(native.as_ref(),|session|{
+                        if let Some(permission)=&self.permission {
+                            if !session.binding_valid()||!self.alive(){return false;}
+                            instance=crate::focus_evidence::instance::Instance::capture(&session.bound.target);
+                            if instance.is_none(){return false;}
+                            let deadline=(Instant::now()+Duration::from_secs(1)).min(permission.deadline());
+                            let prepared=crate::focus_evidence::Owner::prepare(&session.bound.target,&self.generation,deadline,permission,&self.args);
+                            let ready=prepared.is_ok();*evidence=Some(match prepared{Ok(o)=>o,Err(o)=>o});
+                            if !ready{return false;}
+                        }true
+                    },||self.gui(false,Instant::now()+Duration::from_secs(2)),|stage,outcome|self.trace.record(stage,outcome));
+                    if let Err(reason)=shown{self.finish(reason);break;}
                 },
                 Command::Return{deadline}=>{
                     if self.ready().is_err(){self.finish("protocol_error");break;}
@@ -170,7 +185,13 @@ impl Controller {
         let panel_closed=self.panel.sessions.stop(&self.panel.window).is_ok();
         let clean=evidence_closed&&hotkey_closed&&native_closed&&panel_closed;
         let receipt_closed=if let Some(p)=&self.permission{p.receipt(&self.args,&self.generation,"CLOSED",clean)}else{self.grant.close(&self.args,&self.generation,clean)}.is_ok();
-        self.phase(if clean&&receipt_closed{"closed"}else{"retained_blocked"});
+        let terminal=if clean&&receipt_closed{"closed"}else{"retained_blocked"};
+        self.write_terminal_result(terminal);
+        if let (Some(permission),Some(owner))=(&self.permission,evidence.as_ref()){
+            if owner.cleanup.owned_resources_closed{if let Some(trace)=&owner.callback_trace{let _=permission.callback_trace(&self.args,&self.generation,trace);}}
+        }
+        self.phase(terminal);
+        self.record_terminal();
         if self.exit_requested.load(Ordering::Acquire)&&self.snapshot().resources_closed{self.app.exit(0);}
     }
 }
@@ -187,12 +208,14 @@ trait ReadOnlySession {
     fn restore(&self,target:&Target,cancel:&Cancellation)->bool;
     fn released(&self,cancel:&Cancellation)->bool;
     fn observe(&self,target:&Target,cancel:&Cancellation)->Option<Observation>;
+    fn cached_watch_snapshot(&self)->Option<crate::platform::auto_paste::WatchEventSnapshot>{None}
 }
 impl ReadOnlySession for crate::platform::auto_paste::NativeSession {
     fn begin_return(&self)->bool{self.begin_return()}
     fn restore(&self,t:&Target,c:&Cancellation)->bool{self.restore(t,c)}
     fn released(&self,c:&Cancellation)->bool{crate::platform::auto_paste::released(c)}
     fn observe(&self,t:&Target,c:&Cancellation)->Option<Observation>{self.observe(t,c)}
+    fn cached_watch_snapshot(&self)->Option<crate::platform::auto_paste::WatchEventSnapshot>{self.cached_watch_event_snapshot()}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize)]
 #[serde(rename_all="snake_case")]
@@ -220,9 +243,22 @@ fn return_diagnostic_output(event:&ReturnDiagnostic)->Option<Vec<u8>>{
     }
     if bytes.len()>512{return None;}Some(bytes)
 }
-fn write_return_diagnostic(event:&ReturnDiagnostic)->Result<(),()>{
+fn write_return_diagnostic(session:&dyn ReadOnlySession,event:&ReturnDiagnostic)->Result<(),()>{
     use std::io::Write;
-    let bytes=return_diagnostic_output(event).ok_or(())?;std::io::stderr().lock().write_all(&bytes).map_err(|_|())
+    let bytes=return_diagnostic_output_with_snapshot(event,||session.cached_watch_snapshot()).ok_or(())?;std::io::stderr().lock().write_all(&bytes).map_err(|_|())
+}
+fn return_diagnostic_output_with_snapshot(event:&ReturnDiagnostic,snapshot:impl FnOnce()->Option<crate::platform::auto_paste::WatchEventSnapshot>)->Option<Vec<u8>>{
+    #[derive(serde::Serialize)]
+    struct Detail {schema:u8,kind:&'static str,stage:ReturnStage,#[serde(flatten)]snapshot:crate::platform::auto_paste::WatchEventSnapshot}
+    let mut bytes=return_diagnostic_output(event)?;
+    if event.validity_failure==Some(crate::auto_paste::ValidityFailure::TargetInvalid)&&event.watch_reason==Some(crate::auto_paste::CachedWatchReason::PolicyInvalid){
+        if let Some(snapshot)=snapshot(){
+            if let Ok(mut line)=serde_json::to_vec(&Detail{schema:1,kind:"session_check_return_watch_snapshot",stage:event.stage,snapshot}){
+                if line.len()+1<=384{line.push(b'\n');bytes.extend(line);}
+            }
+        }
+    }
+    Some(bytes)
 }
 fn observe_return_reporting(session:&dyn ReadOnlySession,target:&Target,cancel:&Cancellation,hide:impl FnOnce()->bool,report:impl FnOnce(&ReturnDiagnostic)->Result<(),()>)->Result<Observation,&'static str>{
     let mut stage=ReturnStage::EntryCancel;
@@ -249,7 +285,7 @@ fn return_validity(cancel:&Cancellation,failure:&mut Option<crate::auto_paste::V
     match cancel.check_cached_validity(){Ok(())=>true,Err(value)=>{*failure=Some(value.check);*watch_reason=value.watch_reason;false}}
 }
 fn observe_return(session:&dyn ReadOnlySession,target:&Target,cancel:&Cancellation,hide:impl FnOnce()->bool)->Result<Observation,&'static str>{
-    observe_return_reporting(session,target,cancel,hide,write_return_diagnostic)
+    observe_return_reporting(session,target,cancel,hide,|event|write_return_diagnostic(session,event))
 }
 
 struct Request {action:String,generation:Option<String>,session:Option<String>}
@@ -312,7 +348,7 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
             let quick=crate::build_quick_panel(app,args.profile_dir.clone(),marker)?;
             let panel=Arc::new(PanelHost::new(app.handle().clone(),true,false));
             let(tx,rx)=mpsc::sync_channel(4);
-            let owner=Arc::new(Controller{permission,focus_result:Mutex::new(Default::default()),retained_focus:Mutex::new(None),args,grant,generation,app:app.handle().clone(),panel:panel.clone(),state:Mutex::new(State::new()),tx,cancelled:AtomicBool::new(false),exit_requested:AtomicBool::new(false),cancellation:Mutex::new(None),worker:Mutex::new(None)});
+            let owner=Arc::new(Controller{permission,focus_result:Mutex::new(Default::default()),retained_focus:Mutex::new(None),args,grant,generation,app:app.handle().clone(),panel:panel.clone(),state:Mutex::new(State::new()),tx,cancelled:AtomicBool::new(false),exit_requested:AtomicBool::new(false),cancellation:Mutex::new(None),worker:Mutex::new(None),trace:diagnostic::Trace::new()});
             let weak=Arc::downgrade(&owner);
             quick.on_window_event(move|event|{if let Some(owner)=weak.upgrade(){match event{
                 tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();owner.cancel(false);},
@@ -321,7 +357,7 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
             }}});
             if let Some(p)=&owner.permission{p.receipt(&owner.args,&owner.generation,"PAGE",false)}else{owner.grant.publish_page(&owner.args,&owner.generation)}.map_err(std::io::Error::other)?;
             let worker=owner.clone();*owner.worker.lock().unwrap_or_else(|e|e.into_inner())=Some(std::thread::Builder::new().name("session-check-owner".into()).spawn(move||{
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(||worker.clone().work(rx))).is_err(){worker.finish("protocol_error");worker.phase("retained_blocked");}
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(||worker.clone().work(rx))).is_err(){worker.finish("protocol_error");worker.write_terminal_result("retained_blocked");worker.phase("retained_blocked");worker.record_terminal();}
             })?);
             *slot.lock().unwrap_or_else(|e|e.into_inner())=Some(owner.clone());app.manage(owner);Ok(())
         }).build(tauri::generate_context!()).map_err(|_|"check_startup_failed")?;
@@ -439,6 +475,18 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
             assert_eq!(f.calls.lock().unwrap().len(),if case=="target"{2}else{0});
         }
     }
+    #[test]fn cached_policy_snapshot_appends_first_event_without_replacing_reason(){
+        use crate::auto_paste::{CachedWatchReason,ValidityFailure};
+        use crate::platform::auto_paste::WatchEventSnapshot;
+        let event=ReturnDiagnostic{schema:1,kind:"session_check_return_diagnostic",stage:ReturnStage::PreRestoreCancel,outcome:"refused",validity_failure:Some(ValidityFailure::TargetInvalid),watch_reason:Some(CachedWatchReason::PolicyInvalid)};
+        let snapshot=WatchEventSnapshot{event:"focus",relation:"target",object:"client",child:"nonself",previous_policy:10,next_policy:14};
+        let mut reads=0;
+        let bytes=return_diagnostic_output_with_snapshot(&event,||{reads+=1;Some(snapshot)}).unwrap();
+        let records:Vec<serde_json::Value>=bytes.split(|b|*b==b'\n').filter(|b|!b.is_empty()).map(|b|serde_json::from_slice(b).unwrap()).collect();
+        assert_eq!(records.len(),4,"first invalidating event is lost before restore");
+        assert_eq!(reads,1);assert!(bytes.starts_with(&return_diagnostic_output(&event).unwrap()));
+        assert_eq!(records[3],serde_json::json!({"schema":1,"kind":"session_check_return_watch_snapshot","stage":"pre_restore_cancel","event":"focus","relation":"target","object":"client","child":"nonself","previous_policy":10,"next_policy":14}));
+    }
     #[test]fn cached_watch_reason_same_evaluation_reaches_return_report_at_all_five_checks(){
         use crate::auto_paste::{CachedWatchReason::*,TargetValidity,TargetValidityResult};
         use std::sync::atomic::AtomicUsize;
@@ -463,12 +511,31 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
                         assert_eq!(records[1]["kind"],"session_check_return_validity");assert_eq!(records[1]["first_failed_check"],"target_invalid");assert_eq!(records[1].as_object().unwrap().len(),4);
                         assert_eq!(records[2],serde_json::json!({"schema":1,"kind":"session_check_return_watch_reason","stage":stage,"reason":reason}));
                         assert!(bytes.len()<=512);assert!(bytes.split_inclusive(|b|*b==b'\n').all(|line|line.len()<=256));
+                        let mut snapshot_reads=0;
+                        let extended=return_diagnostic_output_with_snapshot(event,||{snapshot_reads+=1;Some(crate::platform::auto_paste::WatchEventSnapshot{event:"focus",relation:"target",object:"client",child:"nonself",previous_policy:10,next_policy:14})}).unwrap();
+                        assert!(extended.starts_with(&bytes));assert_eq!(snapshot_reads,usize::from(reason==PolicyInvalid));
+                        assert_eq!(extended.split(|b|*b==b'\n').filter(|line|!line.is_empty()).count(),if reason==PolicyInvalid{4}else{3});
                         assert_eq!(reads.load(Ordering::SeqCst),fail_on,"report must not sample the later target state");
                         if sink_fails{Err(())}else{Ok(())}
                     });
                     assert_eq!(result.unwrap_err(),outcome);assert_eq!(reports,1);assert_eq!(reads.load(Ordering::SeqCst),fail_on);assert_eq!(f.calls.lock().unwrap().len(),calls);
                 }
             }
+        }
+    }
+    #[test]fn cached_policy_snapshot_is_bounded_and_only_queries_after_policy_invalidation(){
+        use crate::auto_paste::{CachedWatchReason::*,ValidityFailure::*};
+        use crate::platform::auto_paste::WatchEventSnapshot;
+        for stage in [ReturnStage::EntryCancel,ReturnStage::BeginReturn,ReturnStage::PreHideCancel,ReturnStage::Hide,ReturnStage::PreRestoreCancel,ReturnStage::Restore,ReturnStage::Released,ReturnStage::PreObserveCancel,ReturnStage::Observe,ReturnStage::PostObserveCancel,ReturnStage::Eligibility,ReturnStage::Identity,ReturnStage::ObservedNoSend]{
+            for failure in [None,Some(CancelRequested),Some(DeadlineElapsed),Some(TargetInvalid)]{for reason in [None,Some(WatchMissing),Some(WatchNotReady),Some(WatchInvalid),Some(WatchStopped),Some(PolicyInvalid),Some(DiagnosticUnavailable)]{
+                let event=ReturnDiagnostic{schema:1,kind:"session_check_return_diagnostic",stage,outcome:"refused",validity_failure:failure,watch_reason:reason};
+                let original=return_diagnostic_output(&event).unwrap();let expected=usize::from(failure==Some(TargetInvalid)&&reason==Some(PolicyInvalid));
+                for available in [false,true]{
+                    let mut reads=0;let bytes=return_diagnostic_output_with_snapshot(&event,||{reads+=1;available.then_some(WatchEventSnapshot{event:"foreground",relation:"target_process_other_window",object:"client",child:"nonself",previous_policy:11,next_policy:15})}).unwrap();
+                    assert_eq!(reads,expected);assert!(bytes.starts_with(&original));assert!(bytes.len()<=896);assert!(bytes.split_inclusive(|b|*b==b'\n').all(|line|line.len()<=384));
+                    if expected==0||!available{assert_eq!(bytes,original);}else{let snapshot:serde_json::Value=serde_json::from_slice(&bytes[original.len()..]).unwrap();assert_eq!(snapshot.as_object().unwrap().len(),9);assert_eq!(snapshot["stage"],serde_json::to_value(stage).unwrap());}
+                }
+            }}
         }
     }
     #[test]fn cached_watch_reason_is_absent_for_other_gates_success_and_internal_refusal(){

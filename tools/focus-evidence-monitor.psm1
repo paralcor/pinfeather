@@ -197,6 +197,40 @@ function Get-FocusScopedProcessClass {
     if ($null -eq $Row.CommandLine -or $Row.CommandLine -isnot [string]) { return 'unknown' }
     if ($Row.CommandLine.Contains($Profile,[StringComparison]::OrdinalIgnoreCase)) { return 'owned' };return 'unrelated'
 }
+function Get-FocusEvidenceAssessment {
+    param([string]$Root,$Expected,$Grant,$ClosedReceipt,$ProcessChecksPassed)
+    $assessment=[ordered]@{status='unknown';reason='terminal_report_unavailable_or_invalid';observation_checks_passed=$false;p1_accepted=$false;authorizes_paste=$false;native_outcome=$null;focus_result=$null}
+    if($ProcessChecksPassed -isnot [bool]){$assessment.reason='invalid_process_status';return [pscustomobject]$assessment}
+    if(!$ProcessChecksPassed){$assessment.status='not_passed';$assessment.reason='process_checks_failed';return [pscustomobject]$assessment}
+    try {
+        Assert-FocusReceipt $ClosedReceipt $Grant $Expected $true
+        foreach($name in @('PAGE','CONSUMED')){
+            $receipt=Read-FocusJson (Join-Path $Root ('FOCUS-EVIDENCE-'+$name+'.json'));Assert-FocusReceipt $receipt $Grant $Expected
+            foreach($key in @('parent_pid','parent_created','producer_pid','producer_created','generation','nonce')){if($receipt[$key] -cne $ClosedReceipt[$key]){throw 'result_receipt_mismatch'}}
+        }
+        $report=Read-FocusJson (Join-Path $Root 'FOCUS-EVIDENCE-RESULT.json')
+        Assert-FocusKeys $report @('schema','kind','owner_session','round_id','scope_sha256','candidate_sha256','generation','nonce','parent_pid','parent_created','producer_pid','producer_created','result','authorizes_paste')
+        if(!(Test-FocusInteger $report.schema) -or $report.schema -ne 1 -or $report.kind -isnot [string] -or $report.kind -cne 'focus_evidence_result' -or $report.authorizes_paste -isnot [bool] -or $report.authorizes_paste){throw 'result_invalid'}
+        foreach($key in @('owner_session','round_id','scope_sha256','candidate_sha256','generation','nonce')){if($report[$key] -isnot [string] -or $report[$key] -cne $ClosedReceipt[$key]){throw 'result_binding_mismatch'}}
+        foreach($key in @('parent_pid','parent_created','producer_pid','producer_created')){if(!(Test-FocusInteger $report[$key]) -or $report[$key] -cne $ClosedReceipt[$key]){throw 'result_binding_mismatch'}}
+        $r=$report.result;Assert-FocusKeys $r @('phase','outcome','resources_closed','focus_evidence','cleanup')
+        if($r.phase -isnot [string] -or @('closed','retained_blocked') -cnotcontains $r.phase -or $r.resources_closed -isnot [bool] -or $r.resources_closed -ne ($r.phase -ceq 'closed')){throw 'result_state_invalid'}
+        if($null -ne $r.outcome -and ($r.outcome -isnot [string] -or @('observed_no_send','refused','cancelled','timeout','capture_failed','hotkey_failed','gui_failed','protocol_error','cleanup_failed') -cnotcontains $r.outcome)){throw 'result_outcome_invalid'}
+        $e=$r.focus_evidence;Assert-FocusKeys $e @('result','initial_match','equal','different','unavailable','equal_after_different','product','other','unknown_pid','quality','coverage','pairing','authorizes_paste')
+        foreach($key in @('initial_match','equal','different','unavailable','equal_after_different','product','other','unknown_pid','authorizes_paste')){if($e[$key] -isnot [bool]){throw 'result_evidence_type_invalid'}}
+        foreach($key in @('result','quality','coverage','pairing')){if($e[$key] -isnot [string]){throw 'result_evidence_type_invalid'}}
+        if(@('not_started','recorded','unknown','failed') -cnotcontains $e.result -or @('complete_local','unknown') -cnotcontains $e.quality -or $e.coverage -cne 'not_proven' -or $e.pairing -cne 'unpaired' -or $e.authorizes_paste -or ($e.equal_after_different -and !($e.equal -and $e.different))){throw 'result_evidence_invalid'}
+        if($e.result -ceq 'recorded' -and (!$e.initial_match -or !($e.equal -or $e.different) -or $e.unavailable -or $e.quality -cne 'complete_local')){throw 'result_recorded_invalid'}
+        $c=$r.cleanup;Assert-FocusKeys $c @('terminal','owned_resources_closed','subscription_cleanup')
+        if($c.terminal -isnot [string] -or @('not_started','closed_confirmed','aborted_reaped','retained_blocked') -cnotcontains $c.terminal -or $c.owned_resources_closed -isnot [bool] -or $c.subscription_cleanup -isnot [string] -or @('not_started','confirmed','unconfirmed') -cnotcontains $c.subscription_cleanup){throw 'result_cleanup_invalid'}
+        $assessment.native_outcome=$r.outcome;$assessment.focus_result=$e.result;$assessment.status='not_passed'
+        if($r.outcome -cne 'observed_no_send'){$assessment.reason='native_outcome_not_observed'}
+        elseif($r.phase -cne 'closed' -or !$r.resources_closed -or $c.terminal -cne 'closed_confirmed' -or !$c.owned_resources_closed -or $c.subscription_cleanup -cne 'confirmed'){$assessment.reason='cleanup_unconfirmed'}
+        elseif($e.result -cne 'recorded'){$assessment.reason='focus_evidence_not_recorded'}
+        else{$assessment.status='passed';$assessment.reason='';$assessment.observation_checks_passed=$true}
+    } catch {}
+    [pscustomobject]$assessment
+}
 function Invoke-FocusEvidenceMonitor {
     param([Parameter(Mandatory)]$Primary,[Parameter(Mandatory)][string]$Root,[Parameter(Mandatory)]$Expected,[scriptblock]$FinalInventory)
     # Caller launches only after its own native authorization. This owner never launches/restarts/terminates a product.
@@ -249,7 +283,7 @@ function Invoke-FocusEvidenceMonitor {
             Start-Sleep -Milliseconds 500
         }
         $Primary.WaitForExit();if($stop){$null=$stop.Set()}
-        $closedMatches=$false
+        $closedMatches=$false;$closed=$null
         try {
             $closed=Read-FocusJson (Join-Path $Root 'FOCUS-EVIDENCE-CLOSED.json');Assert-FocusReceipt $closed $grant $Expected $true
             foreach($key in @('parent_pid','parent_created','generation','nonce')){if($closed[$key] -cne $state.Snapshot[$key]){throw 'closed_binding_mismatch'}}
@@ -262,7 +296,9 @@ function Invoke-FocusEvidenceMonitor {
         $inventory=if($FinalInventory){& $FinalInventory}else{@{status='not_sampled';count=$null;error_type=''}}
         if ($inventory.status -ne 'confirmed_count' -or $inventory.count -ne 0) { $failed=$true;$category=if($inventory.status -eq 'query_failed'){'query_failed'}else{'metadata_unknown'};$null=Publish-FocusMonitorState $state $path failed -Stage final_inventory -Category $category -StopSignal {if($stop){$null=$stop.Set()}} }
         $null=Publish-FocusMonitorState $state $path $(if($failed){'failed'}else{'closed'}) -StopSignal {if($stop){$null=$stop.Set()}}
-        [pscustomobject]@{monitor_failed=$state.FailureLatched;primary_exited=$true;primary_exit_code=$Primary.ExitCode;closed_receipt_matches=$closedMatches;held_primary_handle_until_exit=$true;final_inventory=$inventory;descendants_not_sampled_during_interaction=$true}
+        $processPassed=(!$failed -and !$state.FailureLatched -and $closedMatches -and $Primary.ExitCode -eq 0 -and $inventory.status -ceq 'confirmed_count' -and $inventory.count -ceq 0)
+        $assessment=Get-FocusEvidenceAssessment -Root $Root -Expected $Expected -Grant $grant -ClosedReceipt $closed -ProcessChecksPassed $processPassed
+        [pscustomobject]@{monitor_failed=$state.FailureLatched;primary_exited=$true;primary_exit_code=$Primary.ExitCode;closed_receipt_matches=$closedMatches;held_primary_handle_until_exit=$true;final_inventory=$inventory;descendants_not_sampled_during_interaction=$true;observation_assessment=$assessment}
     } catch {
         $failureType=$_.Exception.GetType()
         if(!$state){
@@ -272,7 +308,7 @@ function Invoke-FocusEvidenceMonitor {
         # Publication may be unavailable. The held primary handle is retained even then.
         try{$null=Publish-FocusMonitorState $state $path failed -Stage $stage -Category metadata_unknown -ExceptionType $failureType -StopSignal {if($stop){$null=$stop.Set()}}}catch{if($stop){$null=$stop.Set()}}
         $Primary.WaitForExit()
-        [pscustomobject]@{monitor_failed=$true;primary_exited=$true;primary_exit_code=$Primary.ExitCode;closed_receipt_matches=$false;held_primary_handle_until_exit=$true;final_inventory=@{status='not_confirmed';count=$null;error_type=''};descendants_not_sampled_during_interaction=$true}
+        [pscustomobject]@{monitor_failed=$true;primary_exited=$true;primary_exit_code=$Primary.ExitCode;closed_receipt_matches=$false;held_primary_handle_until_exit=$true;final_inventory=@{status='not_confirmed';count=$null;error_type=''};descendants_not_sampled_during_interaction=$true;observation_assessment=(Get-FocusEvidenceAssessment -ProcessChecksPassed $false)}
     } finally { if($stop){$null=$stop.Set();$stop.Dispose()};$Primary.Dispose() }
 }
-Export-ModuleMember -Function New-FocusEvidenceReady,New-FocusMonitorState,Publish-FocusMonitorState,Get-FocusFinalInventory,Get-FocusScopedProcessClass,Invoke-FocusEvidenceMonitor
+Export-ModuleMember -Function New-FocusEvidenceReady,New-FocusMonitorState,Publish-FocusMonitorState,Get-FocusFinalInventory,Get-FocusScopedProcessClass,Invoke-FocusEvidenceMonitor,Get-FocusEvidenceAssessment

@@ -1,5 +1,8 @@
 //! Private evidence channel. No observation here can grant paste authority.
 mod process;
+mod trace;
+mod startup;
+pub use startup::ChildFailure;
 pub(crate) mod instance;
 pub(crate) mod permission;
 pub(crate) mod monitor;
@@ -7,7 +10,8 @@ use serde::{Deserialize,Serialize};
 use std::{io::{Read,Write},time::{Instant,Duration}};
 
 pub const PARENT_FLAG:&str="--auto-paste-focus-evidence-v1";
-pub const CHILD_FLAG:&str="--focus-evidence-child-v1";
+pub const CHILD_FLAG:&str="--focus-evidence-child-v2";
+const FINAL_LIMIT:usize=16384;
 fn token(s:&str)->bool{s.len()==32&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 #[derive(Serialize,Deserialize,Clone)]
 #[serde(deny_unknown_fields)]
@@ -16,7 +20,7 @@ pub(super) struct Start {
     pid:u32,product_pid:u32,parent_created:u64,permission_sha256:String,grant_file:std::path::PathBuf,profile_dir:std::path::PathBuf,runtime:Vec<i32>,budget_ms:u32,
 }
 impl Start {
-    fn valid(&self)->bool{self.schema==1&&self.kind=="focus_evidence_start"&&token(&self.generation)&&token(&self.nonce)&&self.job_confirmed&&self.global_cache&&self.pid>0&&self.pid<=i32::MAX as u32&&self.product_pid>0&&self.product_pid<=i32::MAX as u32&&self.product_pid!=self.pid&&(1..=64).contains(&self.runtime.len())&&(1..=1000).contains(&self.budget_ms)}
+    fn valid(&self)->bool{self.schema==2&&self.kind=="focus_evidence_start"&&token(&self.generation)&&token(&self.nonce)&&self.job_confirmed&&self.global_cache&&self.pid>0&&self.pid<=i32::MAX as u32&&self.product_pid>0&&self.product_pid<=i32::MAX as u32&&self.product_pid!=self.pid&&(1..=64).contains(&self.runtime.len())&&(1..=1000).contains(&self.budget_ms)}
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +41,8 @@ impl Evidence {
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Final {schema:u8,kind:String,generation:String,nonce:String,evidence:Evidence,unsubscribed:bool}
+struct Final {schema:u8,kind:String,generation:String,nonce:String,evidence:Evidence,unsubscribed:bool,trace:trace::Trace}
+impl Final {fn valid(&self)->bool{self.schema==2&&self.kind=="focus_evidence_final"&&token(&self.generation)&&token(&self.nonce)&&self.trace.valid(&self.evidence)}}
 fn decode<T:serde::de::DeserializeOwned>(bytes:&[u8],limit:usize)->Result<T,&'static str>{
     if bytes.len()>limit||bytes.last()!=Some(&b'\n')||bytes[..bytes.len()-1].contains(&b'\n'){return Err("invalid_frame");}
     serde_json::from_slice(bytes).map_err(|_|"invalid_frame")
@@ -49,10 +54,16 @@ impl Default for Cleanup{fn default()->Self{Self{terminal:"not_started".into(),o
 fn cleanup_result(unsubscribed:bool,reaped:bool)->Cleanup{Cleanup{terminal:if reaped{if unsubscribed{"closed_confirmed"}else{"aborted_reaped"}}else{"retained_blocked"}.into(),owned_resources_closed:reaped,subscription_cleanup:if unsubscribed{"confirmed"}else{"unconfirmed"}.into()}}
 #[repr(C)]
 #[derive(Default)]
-struct Raw {initial:u32,equal:u32,different:u32,unavailable:u32,returned:u32,product:u32,other:u32,unknown:u32,quality:u32,unsubscribed:u32}
-unsafe extern "C" {fn pf_focus_start(pid:u32,product_pid:u32,runtime:*const i32,len:u32)->*mut std::ffi::c_void;fn pf_focus_stop(owner:*mut std::ffi::c_void,out:*mut Raw);}
+struct RawFacts {initial:u32,equal:u32,different:u32,unavailable:u32,returned:u32,product:u32,other:u32,unknown:u32,quality:u32,unsubscribed:u32}
+#[repr(C)]
+#[derive(Default,Clone,Copy)]
+struct RawRow {sequence:u64,source:u32,relation:u32,control_type:u32,reserved:u32}
+#[repr(C)]
+struct Raw {facts:RawFacts,schema:u32,row_count:u32,callback_count:u64,rows:[RawRow;64]}
+impl Default for Raw {fn default()->Self{Self{facts:RawFacts::default(),schema:0,row_count:0,callback_count:0,rows:[RawRow::default();64]}}}
+unsafe extern "C" {fn pf_focus_start_v2(pid:u32,product_pid:u32,runtime:*const i32,len:u32,failure:*mut u32)->*mut std::ffi::c_void;fn pf_focus_stop_v2(owner:*mut std::ffi::c_void,out:*mut Raw);}
 
-pub struct Owner {process:process::Process,start:Start,ready:bool,invalidated:bool,pub evidence:Evidence,pub cleanup:Cleanup}
+pub struct Owner {process:process::Process,start:Start,ready:bool,invalidated:bool,pub evidence:Evidence,pub cleanup:Cleanup,pub(crate) callback_trace:Option<trace::Trace>,startup_failure:Option<startup::Failure>}
 impl Owner {
     pub(crate) fn prepare(target:&crate::auto_paste::Target,generation:&str,deadline:Instant,permission:&permission::Permission,args:&crate::config::SessionCheckArgs)->Result<Self,Self>{
         let mut command=std::process::Command::new(std::env::current_exe().unwrap_or_default());command.arg(CHILD_FLAG);
@@ -63,17 +74,27 @@ impl Owner {
     fn prepare_command(command:&mut std::process::Command,target:&crate::auto_paste::Target,generation:&str,deadline:Instant)->Result<Self,Self>{
         Self::prepare_start(command,Self::start(target,generation,deadline),deadline,false)
     }
-    fn start(target:&crate::auto_paste::Target,generation:&str,deadline:Instant)->Start{Start{schema:1,kind:"focus_evidence_start".into(),generation:generation.into(),nonce:uuid::Uuid::new_v4().simple().to_string(),job_confirmed:true,global_cache:true,pid:target.pid,product_pid:std::process::id(),parent_created:0,permission_sha256:String::new(),grant_file:Default::default(),profile_dir:Default::default(),runtime:target.control.clone(),budget_ms:deadline.saturating_duration_since(Instant::now()).as_millis().min(1000) as u32}}
+    fn start(target:&crate::auto_paste::Target,generation:&str,deadline:Instant)->Start{Start{schema:2,kind:"focus_evidence_start".into(),generation:generation.into(),nonce:uuid::Uuid::new_v4().simple().to_string(),job_confirmed:true,global_cache:true,pid:target.pid,product_pid:std::process::id(),parent_created:0,permission_sha256:String::new(),grant_file:Default::default(),profile_dir:Default::default(),runtime:target.control.clone(),budget_ms:deadline.saturating_duration_since(Instant::now()).as_millis().min(1000) as u32}}
     fn prepare_start(command:&mut std::process::Command,start:Start,deadline:Instant,named:bool)->Result<Self,Self>{
         let name=process::job_name(&start.nonce);let process=process::Process::spawn_named(command,if named{Some(&name)}else{None});
-        let mut owner=Self{process,start,ready:false,invalidated:false,evidence:Evidence::default(),cleanup:Cleanup::default()};
+        let mut owner=Self{process,start,ready:false,invalidated:false,evidence:Evidence::default(),cleanup:Cleanup::default(),callback_trace:None,startup_failure:None};
+        let mut stage=startup::Stage::StartValidation;
         let result=(||{
-            if !owner.start.valid()||!owner.process.assigned(){return Err("start_refused");}
+            if !owner.start.valid(){return Err("invalid_start");}
+            stage=startup::Stage::Job;if !owner.process.assigned(){return Err("job_unavailable");}
+            stage=startup::Stage::StartWrite;
             owner.process.write(&encode(&owner.start,1536)?)?;
-            let bytes=owner.process.line(deadline.checked_sub(Duration::from_millis(100)).unwrap_or(deadline),256)?;let r:Ready=decode(&bytes,256)?;
-            if r.schema!=1||r.kind!="focus_evidence_ready"||r.generation!=owner.start.generation||r.nonce!=owner.start.nonce{return Err("invalid_ready");}Ok(())
+            stage=startup::Stage::ReadyRead;
+            let bytes=owner.process.line(deadline.checked_sub(Duration::from_millis(100)).unwrap_or(deadline),256)?;
+            stage=startup::Stage::ReadyValidation;let r:Ready=decode(&bytes,256)?;
+            if r.schema!=2||r.kind!="focus_evidence_ready"||r.generation!=owner.start.generation||r.nonce!=owner.start.nonce{return Err("invalid_ready");}Ok(())
         })();
-        if result.is_ok(){owner.ready=true;Ok(owner)}else{owner.evidence.result="failed".into();owner.close(deadline);Err(owner)}
+        match result{Ok(())=>{owner.ready=true;Ok(owner)},Err(reason)=>{
+            let observe_until=if stage==startup::Stage::ReadyRead&&reason=="stdout_eof"{deadline.checked_sub(Duration::from_millis(100)).unwrap_or(deadline)}else{Instant::now()};
+            let child_exit=owner.process.natural_exit(observe_until);
+            owner.evidence.result="failed".into();owner.close(deadline);
+            let failure=startup::Failure::new(stage,reason,child_exit,&owner.cleanup);failure.emit();owner.startup_failure=Some(failure);Err(owner)
+        }}
     }
     pub fn invalidate(&mut self){self.invalidated=true;if self.cleanup.terminal!="not_started"{self.evidence.result="unknown".into();self.evidence.quality="unknown".into();}}
     pub fn close(&mut self,deadline:Instant){
@@ -85,11 +106,11 @@ impl Owner {
         let graceful=deadline.checked_sub(Duration::from_millis(100)).unwrap_or(deadline);
         let normal=(||{
             if !self.ready{return Err("not_ready");}
-            self.process.write(&encode(&Stop{schema:1,kind:"focus_evidence_stop".into(),generation:self.start.generation.clone(),nonce:self.start.nonce.clone()},256)?)?;
-            self.process.close_input();let b=self.process.line(graceful,1536)?;let f:Final=decode(&b,1536)?;
-            if f.schema!=1||f.kind!="focus_evidence_final"||f.generation!=self.start.generation||f.nonce!=self.start.nonce||!f.evidence.valid(){return Err("invalid_final");}
+            self.process.write(&encode(&Stop{schema:2,kind:"focus_evidence_stop".into(),generation:self.start.generation.clone(),nonce:self.start.nonce.clone()},256)?)?;
+            self.process.close_input();let b=self.process.line(graceful,FINAL_LIMIT)?;let f:Final=decode(&b,FINAL_LIMIT)?;
+            if !f.valid()||f.generation!=self.start.generation||f.nonce!=self.start.nonce{return Err("invalid_final");}
             if !self.process.exited_clean(graceful){return Err("not_closed");}
-            self.evidence=f.evidence;Ok(f.unsubscribed)
+            self.evidence=f.evidence;self.callback_trace=Some(f.trace);Ok(f.unsubscribed)
         })();
         let unsub=normal==Ok(true);let closed=if normal.is_ok(){true}else{self.process.abort_reap(deadline)};
         if !unsub||self.invalidated{self.evidence.result="unknown".into();self.evidence.quality="unknown".into();}
@@ -99,25 +120,30 @@ impl Owner {
 
 // Child stdin is supervised by the parent deadline: no UIA occurs until a complete
 // strict Start received after Job assignment. A killed child never reports unsubscribe.
-pub fn child_entry()->Result<(),&'static str>{
+pub fn child_entry()->Result<(),ChildFailure>{
     let mut input=std::io::stdin().lock();let mut bytes=Vec::new();
-    read_line(&mut input,&mut bytes,1536)?;
-    let (s,owner)=register_start(&bytes,process::in_job(),permission::Permission::child,|s|unsafe{pf_focus_start(s.pid,s.product_pid,s.runtime.as_ptr(),s.runtime.len() as u32)})?;
-    if owner.is_null(){return Err("binding_failed");}
-    let ready=Ready{schema:1,kind:"focus_evidence_ready".into(),generation:s.generation.clone(),nonce:s.nonce.clone()};
+    read_line(&mut input,&mut bytes,1536).map_err(|_|ChildFailure::StartFrame)?;
+    let (s,owner)=register_start(&bytes,process::in_job(),permission::Permission::child,|s|{
+        let mut failure=9;let ptr=unsafe{pf_focus_start_v2(s.pid,s.product_pid,s.runtime.as_ptr(),s.runtime.len() as u32,&mut failure)};
+        if ptr.is_null(){Err(ChildFailure::from_native(failure))}else{Ok(ptr)}
+    })?;let owner=owner?;
+    let ready=Ready{schema:2,kind:"focus_evidence_ready".into(),generation:s.generation.clone(),nonce:s.nonce.clone()};
     let mut output=std::io::stdout().lock();
-    let result=(||{output.write_all(&encode(&ready,256)?).map_err(|_|"pipe_failed")?;output.flush().map_err(|_|"pipe_failed")?;
-        admit_stop(&mut input,&s)})();
-    let mut raw=Raw::default();unsafe{pf_focus_stop(owner,&mut raw);}
+    let result=(||{output.write_all(&encode(&ready,256).map_err(|_|ChildFailure::ReadyWrite)?).map_err(|_|ChildFailure::ReadyWrite)?;output.flush().map_err(|_|ChildFailure::ReadyWrite)?;
+        admit_stop(&mut input,&s).map_err(|_|ChildFailure::StopRejected)})();
+    let mut raw=Raw::default();unsafe{pf_focus_stop_v2(owner,&mut raw);}
     result?;
-    let evidence=Evidence{result:if raw.quality==1&&(raw.equal|raw.different)!=0&&raw.unavailable==0{"recorded"}else{"unknown"}.into(),initial_match:raw.initial==1,equal:raw.equal==1,different:raw.different==1,unavailable:raw.unavailable==1,equal_after_different:raw.returned==1,product:raw.product==1,other:raw.other==1,unknown_pid:raw.unknown==1,quality:if raw.quality==1{"complete_local"}else{"unknown"}.into(),..Evidence::default()};
-    output.write_all(&encode(&Final{schema:1,kind:"focus_evidence_final".into(),generation:s.generation,nonce:s.nonce,evidence,unsubscribed:raw.unsubscribed==1},1536)?).map_err(|_|"pipe_failed")?;output.flush().map_err(|_|"pipe_failed")
+    let trace=trace::Trace::from_raw(&raw).map_err(|_|ChildFailure::TraceInvalid)?;let evidence=raw_evidence(&raw.facts);
+    let final_frame=Final{schema:2,kind:"focus_evidence_final".into(),generation:s.generation,nonce:s.nonce,evidence,unsubscribed:raw.facts.unsubscribed==1,trace};
+    if !final_frame.valid(){return Err(ChildFailure::TraceInvalid);}
+    output.write_all(&encode(&final_frame,FINAL_LIMIT).map_err(|_|ChildFailure::FinalWrite)?).map_err(|_|ChildFailure::FinalWrite)?;output.flush().map_err(|_|ChildFailure::FinalWrite)
 }
-fn register_start<T>(bytes:&[u8],job:bool,authorize:impl FnOnce(&Start)->Result<(),&'static str>,register:impl FnOnce(&Start)->T)->Result<(Start,T),&'static str>{let start=admit_start_with(bytes,job,authorize)?;let native=register(&start);Ok((start,native))}
+fn raw_evidence(raw:&RawFacts)->Evidence{Evidence{result:if raw.quality==1&&(raw.equal|raw.different)!=0&&raw.unavailable==0{"recorded"}else{"unknown"}.into(),initial_match:raw.initial==1,equal:raw.equal==1,different:raw.different==1,unavailable:raw.unavailable==1,equal_after_different:raw.returned==1,product:raw.product==1,other:raw.other==1,unknown_pid:raw.unknown==1,quality:if raw.quality==1{"complete_local"}else{"unknown"}.into(),..Evidence::default()}}
+fn register_start<T>(bytes:&[u8],job:bool,authorize:impl FnOnce(&Start)->Result<(),&'static str>,register:impl FnOnce(&Start)->T)->Result<(Start,T),ChildFailure>{let start=admit_start_with(bytes,job,authorize)?;let native=register(&start);Ok((start,native))}
 #[cfg(test)]
-fn admit_start(bytes:&[u8],job:bool)->Result<Start,&'static str>{admit_start_with(bytes,job,permission::Permission::child)}
-fn admit_start_with(bytes:&[u8],job:bool,authorize:impl FnOnce(&Start)->Result<(),&'static str>)->Result<Start,&'static str>{let s:Start=decode(bytes,1536)?;if !s.valid(){return Err("start_refused");}if !job{return Err("job_required");}authorize(&s)?;Ok(s)}
-fn admit_stop(input:&mut impl Read,s:&Start)->Result<(),&'static str>{let mut bytes=Vec::new();read_line(input,&mut bytes,256)?;let stop:Stop=decode(&bytes,256)?;if stop.schema!=1||stop.kind!="focus_evidence_stop"||stop.generation!=s.generation||stop.nonce!=s.nonce{return Err("invalid_stop");}let mut tail=[0];if input.read(&mut tail).map_err(|_|"pipe_failed")?!=0{return Err("trailing_input");}Ok(())}
+fn admit_start(bytes:&[u8],job:bool)->Result<Start,ChildFailure>{admit_start_with(bytes,job,permission::Permission::child)}
+fn admit_start_with(bytes:&[u8],job:bool,authorize:impl FnOnce(&Start)->Result<(),&'static str>)->Result<Start,ChildFailure>{let s:Start=decode(bytes,1536).map_err(|_|ChildFailure::StartFrame)?;if !s.valid(){return Err(ChildFailure::StartInvalid);}if !job{return Err(ChildFailure::JobRequired);}authorize(&s).map_err(|_|ChildFailure::PermissionRejected)?;Ok(s)}
+fn admit_stop(input:&mut impl Read,s:&Start)->Result<(),&'static str>{let mut bytes=Vec::new();read_line(input,&mut bytes,256)?;let stop:Stop=decode(&bytes,256)?;if stop.schema!=2||stop.kind!="focus_evidence_stop"||stop.generation!=s.generation||stop.nonce!=s.nonce{return Err("invalid_stop");}let mut tail=[0];if input.read(&mut tail).map_err(|_|"pipe_failed")?!=0{return Err("trailing_input");}Ok(())}
 fn read_line(input:&mut impl Read,out:&mut Vec<u8>,limit:usize)->Result<(),&'static str>{loop{let mut b=[0];if input.read(&mut b).map_err(|_|"pipe_failed")?!=1{return Err("pipe_eof");}out.push(b[0]);if out.len()>limit{return Err("pipe_overflow");}if b[0]==b'\n'{return Ok(());}}}
 
 #[cfg(test)]pub(crate) mod tests;
