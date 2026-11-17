@@ -122,6 +122,12 @@ pub trait PasteWrite: Send {
     fn matches(&mut self, receipt: &Receipt) -> ReceiptCheck;
 }
 pub trait Ports: Send + Sync {
+    fn ime_admission(&self,_target:&Target,_subject:u128,_deadline:Instant)->Option<crate::native_ime_gate::Admission>{
+        #[cfg(test)]{crate::native_ime_gate::Admission::test(&self.ime_source(),_target,_subject,_deadline)}
+        #[cfg(not(test))]{None}
+    }
+    // Existing memory-writer fixtures provide a synthetic source, never a live adapter.
+    #[cfg(test)]
     fn ime_source(&self)->ImeSource{ImeSource::unavailable()}
     fn sequence(&self) -> Option<u32>;
     fn writer(&self) -> Option<Box<dyn PasteWrite>>;
@@ -201,7 +207,7 @@ impl Coordinator {
             let baseline=baseline.filter(|s|*s!=0).ok_or("clipboard_changed")?;
             stage="ime_source";
             let subject=operation.as_deref().and_then(|id|uuid::Uuid::parse_str(id).ok()).map(|id|id.as_u128()).ok_or("permission_unknown")?;
-            let mut ime=crate::native_ime_gate::OperationGate::new(ports.ime_source(),target.clone(),subject,cancel.deadline()).ok_or("permission_unknown")?;
+            let admission=ports.ime_admission(&target,subject,cancel.deadline()).ok_or("permission_unknown")?;
             stage="writer_acquire";
             let mut writer=ports.writer().ok_or("busy")?;
             stage="hide";
@@ -214,6 +220,8 @@ impl Coordinator {
             stage="initial_observation";
             let before=ports.observe(&target,&cancel).ok_or("permission_unknown")?;
             if !before.target_eligible() || before.target!=target{return Err("target_changed");}
+            if !cancel.valid(){return Err("cancelled");}
+            let mut ime=admission.returned(&before).ok_or("permission_unknown")?;
             let _before=ime.qualify(ImeStage::PreWrite,before).ok_or("target_changed")?;
             if !cancel.bind_ime(ime.permit().ok_or("permission_unknown")?){return Err("permission_unknown");}
             if !cancel.valid(){return Err("cancelled");}
@@ -391,7 +399,7 @@ mod tests {
         fn matches(&mut self,_:&Receipt)->ReceiptCheck{let check=self.0.checks.fetch_add(1,Ordering::SeqCst)+1;if self.0.unknown_check.load(Ordering::SeqCst)==check{return ReceiptCheck::Unknown;}if self.0.sequence.load(Ordering::SeqCst)==20{ReceiptCheck::Match}else{ReceiptCheck::Changed}}
     }
     impl Ports for Fake {
-        fn ime_source(&self)->ImeSource{self.source.clone()}
+        fn ime_admission(&self,target:&Target,subject:u128,deadline:Instant)->Option<crate::native_ime_gate::Admission>{crate::native_ime_gate::Admission::test(&self.source,target,subject,deadline)}
         fn sequence(&self)->Option<u32>{Some(self.e.sequence.load(Ordering::SeqCst))}
         fn writer(&self)->Option<Box<dyn PasteWrite>>{Some(Box::new(Writer(self.e.clone())))}
         fn observe(&self,_:&Target,_:&Cancellation)->Option<Observation>{let index=self.e.observes.fetch_add(1,Ordering::SeqCst);self.e.at(if index==0{"before_observation"}else{"final_observation"});let o=if index==0{&self.observation}else{self.final_observation.as_ref().unwrap_or(&self.observation)}.clone();test_ime(&self.source,o.ime);Some(o)}
@@ -425,7 +433,7 @@ mod tests {
     }
     struct Returning<'a>{inner:&'a Fake,returned:AtomicBool,failure:u8}
     impl Ports for Returning<'_>{
-        fn ime_source(&self)->ImeSource{self.inner.ime_source()}
+        fn ime_admission(&self,t:&Target,s:u128,d:Instant)->Option<crate::native_ime_gate::Admission>{self.inner.ime_admission(t,s,d)}
         fn sequence(&self)->Option<u32>{self.inner.sequence()}
         fn writer(&self)->Option<Box<dyn PasteWrite>>{self.inner.writer()}
         fn hide(&self,s:&str,c:&Cancellation)->bool{self.inner.hide(s,c)&&self.failure!=1}
@@ -538,7 +546,7 @@ mod tests {
     #[test]fn auto_paste_external_copy_after_write_prevents_send(){
         let c=bound();let f=fake(4,|_|{});let operation=c.admit("a","r","1",Some(10)).unwrap();
         struct Changed<'a>(&'a Fake);impl Ports for Changed<'_>{
-            fn ime_source(&self)->ImeSource{self.0.ime_source()}
+            fn ime_admission(&self,t:&Target,s:u128,d:Instant)->Option<crate::native_ime_gate::Admission>{self.0.ime_admission(t,s,d)}
             fn sequence(&self)->Option<u32>{self.0.sequence()}fn writer(&self)->Option<Box<dyn PasteWrite>>{struct W(Box<dyn PasteWrite>,Arc<Effects>);impl PasteWrite for W{fn write(&mut self,c:&str,b:u32,t:Arc<Cancellation>)->Result<Receipt,ClipboardFact>{let r=self.0.write(c,b,t);self.1.sequence.store(30,Ordering::SeqCst);r}fn matches(&mut self,r:&Receipt)->ReceiptCheck{self.0.matches(r)}}Some(Box::new(W(self.0.writer().unwrap(),self.0.e.clone())))}
             fn observe(&self,t:&Target,c:&Cancellation)->Option<Observation>{self.0.observe(t,c)}fn hide(&self,s:&str,c:&Cancellation)->bool{self.0.hide(s,c)}fn restore(&self,t:&Target,c:&Cancellation)->bool{self.0.restore(t,c)}fn released(&self,c:&Cancellation)->bool{self.0.released(c)}fn ready_to_send(&self,_:&Target,_:&Cancellation)->bool{panic!("changed clipboard must stop before dispatch")}fn send(&self)->u32{panic!()}}
         let result=c.run(operation,&Changed(&f));assert_eq!(result.clipboard,ClipboardFact::Changed);assert_eq!(f.e.sequence.load(Ordering::SeqCst),30);assert_eq!(f.e.sends.load(Ordering::SeqCst),0);

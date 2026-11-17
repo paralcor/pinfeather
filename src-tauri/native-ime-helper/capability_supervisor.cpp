@@ -1,4 +1,4 @@
-// Private owner for one C1 probe. This module has no product IME source.
+// Private owner for one pinned metadata reader. No product IME source.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -14,13 +14,35 @@
 #ifndef PF_C3A_REVOCATION
 #define PF_C3A_REVOCATION 0
 #endif
+#ifndef PF_SELECTION_SUPERVISION
+#define PF_SELECTION_SUPERVISION 0
+#endif
+#if PF_SELECTION_SUPERVISION
+#if PF_C3A_REVOCATION
+#error Selection and C3a profiles are mutually exclusive.
+#endif
+#define PF_SELECTION_CONTRACT_ONLY
+#include "selection_entry.cpp"
+#undef PF_SELECTION_CONTRACT_ONLY
+#endif
 namespace s1 {
 constexpr bool RevokeProfile=PF_C3A_REVOCATION!=0;
+#if PF_SELECTION_SUPERVISION
+constexpr const char* InnerKind="native-ime-selection-reader";
+constexpr const char* OuterKind="native-ime-selection-supervision";
+#else
 constexpr const char* InnerKind=RevokeProfile?"native-ime-c3a-revocation":"native-ime-c1";
 constexpr const char* OuterKind=RevokeProfile?"native-ime-c3a-revocation-supervision":"native-ime-c1-supervision";
+#endif
 using u64 = std::uint64_t;
 using u32 = std::uint32_t;
+#if PF_SELECTION_SUPERVISION
+constexpr const wchar_t* Root=PF_SELECTION_ROOT;
+constexpr const wchar_t* ProbePath=PF_SELECTION_PROBE_PATH;
+#else
 constexpr const wchar_t* Root = L"D:\\Develop\\Misc Workspace\\archive\\pinfeather-native-ime-capability-c1";
+constexpr const wchar_t* ProbePath=PF_C1_PROBE_PATH;
+#endif
 constexpr u64 WallMs = 90000, KillWaitMs = 5000;
 constexpr u32 CreationFlags = 0x00000004 | 0x08000000 | 0x00080000;
 struct Config { std::string trial, authorization_sha; };
@@ -31,6 +53,9 @@ struct Launch {
     std::vector<std::wstring> arguments;
     u32 flags = CreationFlags;
     bool std_handles_only = true, inherit_job = false;
+#if PF_SELECTION_SUPERVISION
+    selection_entry::Mode mode=selection_entry::Mode::CaptureOnly;
+#endif
 };
 enum class Wait { Signaled, Timeout, Failed };
 enum class Reason { Rejected, StartupFailed, NaturalExit, Timeout, Cancelled, WaitFailed, TerminationUnconfirmed, OutputFailed };
@@ -56,6 +81,9 @@ public:
     virtual Wait wait(u32) = 0;
     virtual bool exit_code(u32&) = 0;
     virtual bool terminate(bool through_job) = 0;
+#if PF_SELECTION_SUPERVISION
+    virtual bool validate_output(const Config&,u32) = 0;
+#endif
     virtual void close_resources() noexcept = 0;
     virtual ~Ops() = default;
 };
@@ -119,6 +147,21 @@ bool fixed_fields(const std::map<std::string, std::string>& got, const std::map<
 }
 bool prepare(const Config& c, Ops& ops, Launch& launch) {
     if (!valid(c) || ops.cancelled()) return false;
+#if PF_SELECTION_SUPERVISION
+    File own,outer,inner,probe,manifest;
+    if(!ops.own_image(own)||!hex(own.sha,64)||!ops.read_locked(authorization_path(c,true),8192,outer)||outer.sha!=c.authorization_sha)return false;
+    std::map<std::string,std::string> grant;
+    if(!fields(outer.bytes,grant)||grant.size()!=11||!fixed_fields(grant,{
+        {"schema","2"},{"kind",OuterKind},{"trial",c.trial},{"supervisor_sha256",own.sha},{"probe_sha256",PF_S1_PROBE_SHA},
+        {"wall_ms","90000"},{"kill_wait_ms","5000"},{"terminate_owned_child_on_timeout","yes"},{"metadata_only","yes"},{"no_product_permission","yes"}}))return false;
+    auto inner_sha=grant.find("probe_authorization_sha256");
+    if(inner_sha==grant.end()||!hex(inner_sha->second,64)||!ops.read_locked(authorization_path(c,false),8192,inner)||inner.sha!=inner_sha->second)return false;
+    selection_entry::Grant selected;selection_entry::Config child{c.trial,inner.sha};
+    if(!selection_entry::authorize(child,inner.bytes,inner.sha,PF_S1_PROBE_SHA,selected)||
+        !ops.read_locked(ProbePath,16*1024*1024,probe)||probe.sha!=PF_S1_PROBE_SHA||
+        !ops.read_locked(PF_SELECTION_MANIFEST_PATH,65536,manifest)||manifest.sha!=PF_SELECTION_MANIFEST_SHA)return false;
+    launch.application=ProbePath;launch.arguments={L"--trial",wide(c.trial),L"--authorization-sha256",wide(inner.sha)};launch.mode=selected.mode;
+#else
     File own, outer, inner, probe, manifest, dll;
     if (!ops.own_image(own) || !hex(own.sha, 64) || !ops.read_locked(authorization_path(c, true), 8192, outer) || outer.sha != c.authorization_sha) return false;
     std::map<std::string, std::string> grant;
@@ -152,6 +195,7 @@ bool prepare(const Config& c, Ops& ops, Launch& launch) {
         {L"--window","window"},{L"--focus","focus"},{L"--duration-ms","duration_ms"},{L"--requests","requests"},{L"--interval-ms","interval_ms"}}) {
         launch.arguments.emplace_back(pair.first); launch.arguments.emplace_back(std::to_wstring(n[pair.second]));
     }
+#endif
     return !ops.cancelled();
 }
 std::wstring quote(const std::wstring& value) {
@@ -178,7 +222,13 @@ const char* reason_name(Reason value) {
 bool success(const Result& result) { return result.reason == Reason::NaturalExit && result.exit_confirmed && result.exit_code_known && !result.exit_code && !result.deadline_exceeded; }
 std::string result_json(const Config& c, const Result& r) {
     auto boolean = [](bool value) { return value ? "true" : "false"; };
-    return "{\"schema\":1,\"kind\":\"c1_supervision_result\",\"trial\":\"" + (valid(c) ? c.trial : "") + "\",\"reason\":\"" + reason_name(r.reason) +
+    return std::string(
+#if PF_SELECTION_SUPERVISION
+        "{\"schema\":2,\"kind\":\"selection_supervision_result\",\"trial\":\""
+#else
+        "{\"schema\":1,\"kind\":\"c1_supervision_result\",\"trial\":\""
+#endif
+        ) + (valid(c) ? c.trial : "") + "\",\"reason\":\"" + reason_name(r.reason) +
         "\",\"child_created\":" + boolean(r.child_created) + ",\"child_exit_confirmed\":" + boolean(r.exit_confirmed) + ",\"child_exit_code\":" + (r.exit_code_known ? std::to_string(r.exit_code) : "null") +
         ",\"deadline_exceeded\":" + boolean(r.deadline_exceeded) + ",\"termination_requested\":" + boolean(r.termination_requested) + ",\"termination_call_succeeded\":" + boolean(r.termination_succeeded) +
         ",\"elapsed_ms\":" + std::to_string(r.elapsed) + ",\"service_retirement\":\"unconfirmed\",\"product_permission\":false}\n";
@@ -205,6 +255,12 @@ Result run(const Config& c, Ops& ops) {
         result.exit_confirmed = true;
         result.exit_code_known = ops.exit_code(result.exit_code);
         if (!result.exit_code_known) result.reason = Reason::WaitFailed;
+#if PF_SELECTION_SUPERVISION
+        if(result.reason==Reason::NaturalExit&&result.exit_code_known){
+            if(!ops.validate_output(c,result.exit_code))result.reason=Reason::OutputFailed;
+            boundary();
+        }
+#endif
     };
     auto stop = [&]() {
         if (!result.child_created || result.exit_confirmed) return;
@@ -352,6 +408,9 @@ class Native final : public Ops {
     std::vector<Handle> locks_;
     Handle job_, process_, thread_, input_, stdout_, stderr_;
     bool consumed_ = false;
+#if PF_SELECTION_SUPERVISION
+    selection_entry::Mode mode_=selection_entry::Mode::CaptureOnly;
+#endif
 public:
     explicit Native(Config c) : config_(std::move(c)), directory_(trial_path(config_, true)) {}
     ~Native() override { close_resources(); }
@@ -382,7 +441,13 @@ public:
         if (!CreateDirectoryW(parent.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
         if (!physical_path(parent, true) || !CreateDirectoryW(directory_.c_str(), nullptr) || !physical_path(directory_, true)) return false;
         Handle receipt(CreateFileW((directory_ + L"\\consumed.json").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-        if (!receipt.good() || !write_all(receipt.get(), "{\"schema\":1,\"kind\":\"c1_supervision_consumed\",\"trial\":\"" + c.trial + "\",\"authorization_sha256\":\"" + c.authorization_sha + "\"}\n")) return false;
+        if (!receipt.good() || !write_all(receipt.get(), std::string(
+#if PF_SELECTION_SUPERVISION
+            "{\"schema\":2,\"kind\":\"selection_supervision_consumed\",\"trial\":\""
+#else
+            "{\"schema\":1,\"kind\":\"c1_supervision_consumed\",\"trial\":\""
+#endif
+            ) + c.trial + "\",\"authorization_sha256\":\"" + c.authorization_sha + "\"}\n")) return false;
         consumed_ = true; return true;
     }
     u64 now() override { return GetTickCount64(); }
@@ -398,7 +463,10 @@ public:
         return SetInformationJobObject(job_.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) != FALSE;
     }
     bool create_child(const Launch& launch) override {
-        if (!job_.good() || process_.good() || launch.application != PF_C1_PROBE_PATH || launch.flags != CreationFlags || !launch.std_handles_only || launch.inherit_job || !consumed_) return false;
+        if (!job_.good() || process_.good() || launch.application != ProbePath || launch.flags != CreationFlags || !launch.std_handles_only || launch.inherit_job || !consumed_) return false;
+#if PF_SELECTION_SUPERVISION
+        mode_=launch.mode;
+#endif
         auto command = command_line(launch); if (command.size() >= 32767) return false;
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         input_ = Handle(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
@@ -419,14 +487,14 @@ public:
         startup.StartupInfo.hStdInput = input_.get(); startup.StartupInfo.hStdOutput = stdout_.get(); startup.StartupInfo.hStdError = stderr_.get();
         PROCESS_INFORMATION process{};
         auto working = launch.application.substr(0, launch.application.find_last_of(L'\\'));
-        if (!CreateProcessW(PF_C1_PROBE_PATH, &command[0], nullptr, nullptr, TRUE, launch.flags, nullptr, working.c_str(), &startup.StartupInfo, &process)) return false;
+        if (!CreateProcessW(ProbePath, &command[0], nullptr, nullptr, TRUE, launch.flags, nullptr, working.c_str(), &startup.StartupInfo, &process)) return false;
         process_ = Handle(process.hProcess); thread_ = Handle(process.hThread); return true;
     }
     bool verify_child() override {
         if (!process_.good() || !thread_.good() || !job_.good()) return false;
         BOOL member = FALSE; std::array<wchar_t, 32768> path{}; DWORD length = DWORD(path.size());
         return IsProcessInJob(process_.get(), job_.get(), &member) && member && QueryFullProcessImageNameW(process_.get(), 0, path.data(), &length) &&
-            length && length < path.size() && _wcsicmp(path.data(), PF_C1_PROBE_PATH) == 0;
+            length && length < path.size() && _wcsicmp(path.data(), ProbePath) == 0;
     }
     bool resume() override { return thread_.good() && ResumeThread(thread_.get()) == 1; }
     Wait wait(u32 duration) override {
@@ -439,6 +507,14 @@ public:
         if (!process_.good()) return false;
         return through_job ? job_.good() && TerminateJobObject(job_.get(), 0xe001) != FALSE : TerminateProcess(process_.get(), 0xe001) != FALSE;
     }
+#if PF_SELECTION_SUPERVISION
+    bool validate_output(const Config& c,u32 code)override{
+        if(!process_.good()||WaitForSingleObject(process_.get(),0)!=WAIT_OBJECT_0)return false;
+        stdout_.reset();stderr_.reset();File output;
+        return read_locked(directory_+L"\\stdout.jsonl",selection_entry::MaxRecords*selection_entry::MaxLine,output)&&
+            selection_entry::validate_output(output.bytes,{c.trial,c.authorization_sha},mode_,code);
+    }
+#endif
     void close_resources() noexcept override {
         thread_.reset(); process_.reset(); job_.reset(); locks_.clear(); input_.reset(); stdout_.reset(); stderr_.reset();
     }

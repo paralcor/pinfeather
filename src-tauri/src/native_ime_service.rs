@@ -56,7 +56,7 @@ impl Lease {
         let scope=Scope::new(u128::from_be_bytes(self.helper),self.binding,subject)?;
         let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());if state.pending.is_some(){return None;}state.route=Some((subject,scope));Some(scope)
     }
-    fn revoke(&self){self.closed.store(true,Ordering::Release);self.view.cancel();}
+    pub(crate) fn revoke(&self){self.closed.store(true,Ordering::Release);self.view.cancel();}
     pub(crate) fn read(&self,ticket:Ticket,deadline:Instant)->Option<Reply>{
         if !self.available()||remaining(deadline)==0||!(self.probe)(){self.revoke();return None;}
         let version=self.version();
@@ -102,7 +102,7 @@ impl Lease {
 impl Drop for Lease{fn drop(&mut self){self.view.cancel();self.backend.stop_lease(self.binding);}}
 pub(crate) struct Service {
     backend:Arc<dyn Backend>,target:Target,helper:[u8;16],build:[u8;16],probe:Arc<dyn Fn()->bool+Send+Sync>,
-    next_binding:AtomicU64,binding_busy:AtomicBool,current:Mutex<Weak<Lease>>,
+    next_binding:AtomicU64,binding_busy:AtomicBool,current:Mutex<Weak<Lease>>,stopped:AtomicBool,
 }
 impl Service {
     // Only a fixture can currently authenticate a service. Production activation
@@ -112,9 +112,12 @@ impl Service {
         let f=Frame{kind:Kind::Hello,helper,build,binding:0,publication:0,request:0,subject:[0;16],version:0,context:0,stage:0,state:0,reason:0,remaining_ms:0,payload:identity.clone()};
         if !backend.send(&f.encode().ok()?,deadline){return None;}let ack=Frame::decode(&backend.receive(deadline)?).ok()?;
         if ack.kind!=Kind::HelloAck||ack.helper!=helper||ack.build!=build||ack.payload!=identity{return None;}
-        Some(Self{backend,target,helper,build,probe,next_binding:AtomicU64::new(2),binding_busy:AtomicBool::new(false),current:Mutex::new(Weak::new())})
+        Some(Self{backend,target,helper,build,probe,next_binding:AtomicU64::new(2),binding_busy:AtomicBool::new(false),current:Mutex::new(Weak::new()),stopped:AtomicBool::new(false)})
     }
+    pub(crate) fn available(&self)->bool{!self.stopped.load(Ordering::Acquire)}
+    pub(crate) fn bind_target(&self,target:&Target,deadline:Instant)->Option<Arc<Lease>>{if target!=&self.target{return None;}self.bind(deadline)}
     pub(crate) fn bind(&self,deadline:Instant)->Option<Arc<Lease>>{
+        if !self.available(){return None;}
         if self.binding_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){return None;}
         struct Busy<'a>(&'a AtomicBool);impl Drop for Busy<'_>{fn drop(&mut self){self.0.store(false,Ordering::Release);}}
         let _busy=Busy(&self.binding_busy);
@@ -130,11 +133,12 @@ impl Service {
         let bound=Frame::decode(&self.backend.receive(deadline)?).ok()?;
         if bound.kind!=Kind::Bound||bound.helper!=self.helper||bound.build!=self.build||bound.binding!=binding{return None;}
         let view=View{pointer:self.backend.cell(binding)?,_root:self.backend.clone()};
-        if view.version()!=bound.version||view.context()!=bound.context||Instant::now()>=deadline{return None;}
+        if view.version()!=bound.version||view.context()!=bound.context||Instant::now()>=deadline||!self.available(){return None;}
         let lease=Arc::new(Lease{view,backend:self.backend.clone(),target:self.target.clone(),helper:self.helper,build:self.build,binding,state:Mutex::new(State{sequence:0,context:bound.context,route:None,pending:None}),closed:AtomicBool::new(false),probe:self.probe.clone()});
-        *self.current.lock().unwrap_or_else(|e|e.into_inner())=Arc::downgrade(&lease);guard.armed=false;Some(lease)
+        *self.current.lock().unwrap_or_else(|e|e.into_inner())=Arc::downgrade(&lease);guard.armed=false;
+        if !self.available(){lease.revoke();return None;}Some(lease)
     }
-    pub(crate) fn stop(&self){let live={self.current.lock().unwrap_or_else(|e|e.into_inner()).upgrade()};if let Some(lease)=live{lease.revoke();}self.backend.retire();}
+    pub(crate) fn stop(&self){if self.stopped.swap(true,Ordering::AcqRel){return;}let live={self.current.lock().unwrap_or_else(|e|e.into_inner()).upgrade()};if let Some(lease)=live{lease.revoke();}self.backend.retire();}
 }
 fn stage(stage:Stage)->u32{match stage{Stage::Capture=>1,Stage::Present=>2,Stage::PreWrite=>3,Stage::Final=>4}}
 #[cfg(all(test,feature="test-fixtures"))]
@@ -159,21 +163,28 @@ mod tests {
         fn pf_ime_synthetic_stop_lease(p:*mut std::ffi::c_void,binding:u64)->bool;
         fn pf_ime_synthetic_close(p:*mut std::ffi::c_void)->bool;
     }
-    struct Synthetic {pointer:NonNull<std::ffi::c_void>,guard:Mutex<()>}
+    struct Synthetic {pointer:NonNull<std::ffi::c_void>,guard:Mutex<()>,defer_stop:AtomicBool,pending_stop:Mutex<Option<u64>>}
     unsafe impl Send for Synthetic{}unsafe impl Sync for Synthetic{}
     impl Backend for Synthetic {
         fn send(&self,bytes:&[u8],deadline:Instant)->bool{let _guard=self.guard.lock().unwrap();Instant::now()<deadline&&unsafe{pf_ime_synthetic_send(self.pointer.as_ptr(),bytes.as_ptr(),bytes.len() as u32)}}
         fn receive(&self,deadline:Instant)->Option<Vec<u8>>{let _guard=self.guard.lock().unwrap();let mut bytes=vec![0;4096];let mut size=4096;if Instant::now()>=deadline||!unsafe{pf_ime_synthetic_receive(self.pointer.as_ptr(),bytes.as_mut_ptr(),&mut size)}{return None;}bytes.truncate(size as usize);Some(bytes)}
         fn cell(&self,binding:u64)->Option<NonNull<std::ffi::c_void>>{let _guard=self.guard.lock().unwrap();NonNull::new(unsafe{pf_ime_synthetic_cell(self.pointer.as_ptr(),binding)})}
-        fn ready(&self)->bool{let _guard=self.guard.lock().unwrap();unsafe{pf_ime_synthetic_ready(self.pointer.as_ptr())}}
-        fn stop_lease(&self,binding:u64){let _guard=self.guard.lock().unwrap();assert!(unsafe{pf_ime_synthetic_stop_lease(self.pointer.as_ptr(),binding)});}
+        fn ready(&self)->bool{if self.pending_stop.lock().unwrap().is_some(){return false;}let _guard=self.guard.lock().unwrap();unsafe{pf_ime_synthetic_ready(self.pointer.as_ptr())}}
+        fn stop_lease(&self,binding:u64){
+            if self.defer_stop.load(Ordering::Acquire){assert!(self.pending_stop.lock().unwrap().replace(binding).is_none());return;}
+            let _guard=self.guard.lock().unwrap();assert!(unsafe{pf_ime_synthetic_stop_lease(self.pointer.as_ptr(),binding)});
+        }
         fn retire(&self){let _guard=self.guard.lock().unwrap();unsafe{pf_ime_synthetic_retire(self.pointer.as_ptr())}}
     }
-    impl Synthetic{fn event(&self){let _guard=self.guard.lock().unwrap();unsafe{pf_ime_synthetic_event(self.pointer.as_ptr(),7)}}}
-    impl Drop for Synthetic{fn drop(&mut self){assert!(unsafe{pf_ime_synthetic_close(self.pointer.as_ptr())},"synthetic resources remain retained");}}
+    impl Synthetic{
+        fn event(&self){self.event_kind(7);}
+        fn event_kind(&self,kind:u32){let _guard=self.guard.lock().unwrap();unsafe{pf_ime_synthetic_event(self.pointer.as_ptr(),kind)}}
+        fn complete_stop(&self){let pending=self.pending_stop.lock().unwrap().take();if let Some(binding)=pending{let _guard=self.guard.lock().unwrap();assert!(unsafe{pf_ime_synthetic_stop_lease(self.pointer.as_ptr(),binding)});}}
+    }
+    impl Drop for Synthetic{fn drop(&mut self){self.complete_stop();assert!(unsafe{pf_ime_synthetic_close(self.pointer.as_ptr())},"synthetic resources remain retained");}}
     fn target()->Target{Target{window:1,focus:2,pid:22,tid:33,created:66,control:vec![6]}}
     fn service(probe:Arc<dyn Fn()->bool+Send+Sync>)->(Service,Arc<Synthetic>){
-        let backend=Arc::new(Synthetic{pointer:NonNull::new(unsafe{pf_ime_synthetic_open()}).unwrap(),guard:Mutex::new(())});
+        let backend=Arc::new(Synthetic{pointer:NonNull::new(unsafe{pf_ime_synthetic_open()}).unwrap(),guard:Mutex::new(()),defer_stop:AtomicBool::new(false),pending_stop:Mutex::new(None)});
         let mut identity=vec![0;104];for (offset,value) in [(0,11u32),(4,22),(8,33),(12,44)]{identity[offset..offset+4].copy_from_slice(&value.to_le_bytes());}
         for (offset,value) in [(16,55u64),(24,66),(32,77)]{identity[offset..offset+8].copy_from_slice(&value.to_le_bytes());}
         identity[40..72].fill(68);identity[72..104].fill(85);
@@ -246,5 +257,112 @@ mod tests {
         gate.qualify(Stage::PreWrite,facts).unwrap();let token=Cancellation::new(deadline);assert!(token.bind_ime(gate.permit().unwrap()));
         {let _io=backend.guard.lock().unwrap();assert!(token.write_valid());}
         backend.event();{let _io=backend.guard.lock().unwrap();assert!(!token.write_valid());}
+    }
+    fn owned_presentation()->(Arc<Service>,Arc<Synthetic>,Arc<crate::native_ime_gate::Presentation>,crate::auto_paste::Observation){
+        use crate::{auto_paste::{Observation,Ime,TargetValidity},native_ime_gate::SourceFactory};
+        struct Watch;impl TargetValidity for Watch{fn valid(&self)->bool{true}}
+        let(root,backend)=service(Arc::new(||true));let root=Arc::new(root);
+        let facts=Observation{target:target(),normal:true,same_desktop:true,editable_edge:true,ime:Ime::Unknown,watch_valid:true};
+        let p=SourceFactory::native_test(root.clone()).capture(&facts,Arc::new(Watch),Instant::now()+std::time::Duration::from_secs(2)).unwrap();
+        (root,backend,p,facts)
+    }
+    #[test]fn native_ime_service_present_and_return_use_different_native_bindings(){
+        use crate::native_ime_gate::Prepare;
+        let(root,backend,p,facts)=owned_presentation();let old=root.current.lock().unwrap().upgrade().unwrap();assert_eq!(old.binding,2);
+        let mut stale=old.frame(Kind::Invalidate);stale.publication=99;stale.version=1;stale.context=1;stale.reason=3;
+        let stale_invalidation=stale.encode().unwrap();stale.kind=Kind::Result;stale.request=91;stale.subject=[4;16];stale.stage=3;stale.state=2;stale.reason=0;stale.remaining_ms=100;
+        let stale_result=stale.encode().unwrap();
+        let Prepare::Permit(permit)=p.prepare()else{panic!("present permission")};assert!(permit.consume());assert_eq!(old.version(),0);
+        assert!(root.bind(Instant::now()+std::time::Duration::from_secs(2)).is_none());drop(old);assert!(backend.ready());
+        backend.event_kind(6);backend.event_kind(5);
+        let admission=p.source().admit(&facts.target,9,Instant::now()+std::time::Duration::from_secs(3)).unwrap();
+        let mut gate=admission.returned(&facts).unwrap();let new=root.current.lock().unwrap().upgrade().unwrap();assert_eq!(new.binding,3);
+        assert!(new.ingest(&stale_invalidation));assert!(new.ingest(&stale_result));assert_eq!(new.state.lock().unwrap().sequence,0);assert!(new.available());
+        assert!(gate.qualify(Stage::PreWrite,facts.clone()).is_some());let token=gate.permit().unwrap();assert!(token.write_valid());
+        backend.event_kind(6);backend.event_kind(5);assert!(!token.write_valid());assert!(gate.qualify(Stage::Final,facts).is_none());assert!(!gate.consume_send());
+        drop(new);drop(gate);drop(token);drop(admission);assert!(!root.available());assert_eq!(p.source().available(),false);
+    }
+    #[test]fn native_ime_service_return_waits_for_stop_ack_not_only_reference_release(){
+        use crate::native_ime_gate::Prepare;
+        let(root,backend,p,facts)=owned_presentation();backend.defer_stop.store(true,Ordering::Release);
+        let Prepare::Permit(permit)=p.prepare()else{panic!("present permission")};assert!(permit.consume());
+        assert!(root.current.lock().unwrap().upgrade().is_none());assert!(!backend.ready());
+        assert!(root.bind(Instant::now()+std::time::Duration::from_secs(2)).is_none());
+        backend.complete_stop();assert!(backend.ready());
+        let admission=p.source().admit(&facts.target,9,Instant::now()+std::time::Duration::from_secs(3)).unwrap();
+        let mut gate=admission.returned(&facts).unwrap();assert!(gate.qualify(Stage::PreWrite,facts).is_some());
+        backend.defer_stop.store(false,Ordering::Release);drop(gate);drop(admission);
+    }
+    #[test]fn native_ime_service_unconfirmed_stop_makes_the_return_attempt_terminal(){
+        use crate::native_ime_gate::Prepare;
+        let(root,backend,p,facts)=owned_presentation();backend.defer_stop.store(true,Ordering::Release);
+        let Prepare::Permit(permit)=p.prepare()else{panic!("present permission")};assert!(permit.consume());
+        let admission=p.source().admit(&facts.target,9,Instant::now()+std::time::Duration::from_secs(3)).unwrap();
+        assert!(admission.returned(&facts).is_none());assert!(!root.available());backend.complete_stop();
+        assert!(admission.returned(&facts).is_none());assert!(root.bind(Instant::now()+std::time::Duration::from_secs(2)).is_none());
+    }
+    #[test]fn native_ime_service_wrong_target_cannot_take_an_unused_binding(){
+        let(root,_)=service(Arc::new(||true));let mut wrong=target();wrong.control.push(99);
+        assert!(root.bind_target(&wrong,Instant::now()+std::time::Duration::from_secs(2)).is_none());
+        let good=root.bind_target(&target(),Instant::now()+std::time::Duration::from_secs(2)).unwrap();assert_eq!(good.binding,2);
+        root.stop();assert_eq!(good.version(),0);assert!(!root.available());assert!(root.bind(Instant::now()+std::time::Duration::from_secs(2)).is_none());
+    }
+    #[test]fn native_ime_service_not_ready_never_sends_bind_or_allocates_an_id(){
+        use std::sync::atomic::AtomicUsize;
+        struct Pending{sent:AtomicUsize,stops:AtomicUsize}
+        impl Backend for Pending{
+            fn send(&self,_:&[u8],_:Instant)->bool{self.sent.fetch_add(1,Ordering::AcqRel);false}
+            fn receive(&self,_:Instant)->Option<Vec<u8>>{None}
+            fn cell(&self,_:u64)->Option<NonNull<std::ffi::c_void>>{panic!("unconfirmed stop cannot open a view")}
+            fn ready(&self)->bool{false}
+            fn stop_lease(&self,_:u64){self.stops.fetch_add(1,Ordering::AcqRel);}
+            fn retire(&self){}
+        }
+        let backend=Arc::new(Pending{sent:AtomicUsize::new(0),stops:AtomicUsize::new(0)});
+        let root=Service{backend:backend.clone(),target:target(),helper:[17;16],build:[160;16],probe:Arc::new(||true),next_binding:AtomicU64::new(2),binding_busy:AtomicBool::new(false),current:Mutex::new(Weak::new()),stopped:AtomicBool::new(false)};
+        assert!(root.bind(Instant::now()+std::time::Duration::from_secs(2)).is_none());
+        assert_eq!(backend.sent.load(Ordering::Acquire),0,"must reject before a Bind reaches the transport");
+        assert_eq!(backend.stops.load(Ordering::Acquire),0);assert_eq!(root.next_binding.load(Ordering::Acquire),2);
+    }
+    #[test]fn native_ime_service_real_coordinator_binds_only_after_return_and_fresh_target_check(){
+        use crate::{auto_paste::*,native_ime_gate::{Admission,SessionSource,Prepare}};
+        use std::sync::atomic::AtomicUsize;
+        struct Writer{root:Arc<Service>,writes:Arc<AtomicUsize>}
+        impl PasteWrite for Writer{
+            fn write(&mut self,_:&str,_:u32,cancel:Arc<Cancellation>)->Result<Receipt,ClipboardFact>{
+                assert!(cancel.write_valid());assert_eq!(self.root.current.lock().unwrap().upgrade().unwrap().binding,3);
+                self.writes.fetch_add(1,Ordering::AcqRel);Ok(Receipt{operation:1,owner:1,sequence:20,marker:[0;28]})
+            }
+            fn matches(&mut self,_:&Receipt)->ReceiptCheck{ReceiptCheck::Match}
+        }
+        struct Flow{root:Arc<Service>,source:SessionSource,facts:Observation,scenario:u8,returned:AtomicBool,observes:AtomicUsize,writes:Arc<AtomicUsize>,sends:AtomicUsize}
+        impl Ports for Flow{
+            fn ime_admission(&self,target:&Target,subject:u128,deadline:Instant)->Option<Admission>{
+                assert!(self.root.current.lock().unwrap().upgrade().is_none());self.source.admit(target,subject,deadline)
+            }
+            fn sequence(&self)->Option<u32>{Some(10)}
+            fn writer(&self)->Option<Box<dyn PasteWrite>>{Some(Box::new(Writer{root:self.root.clone(),writes:self.writes.clone()}))}
+            fn hide(&self,_:&str,_:&Cancellation)->bool{true}
+            fn restore(&self,_:&Target,_:&Cancellation)->bool{self.returned.store(true,Ordering::Release);true}
+            fn released(&self,_:&Cancellation)->bool{self.returned.load(Ordering::Acquire)}
+            fn observe(&self,_:&Target,cancel:&Cancellation)->Option<Observation>{
+                assert!(self.returned.load(Ordering::Acquire));
+                if self.observes.fetch_add(1,Ordering::AcqRel)==0{assert!(self.root.current.lock().unwrap().upgrade().is_none());}
+                let mut facts=self.facts.clone();if self.scenario==1{cancel.cancel();}if self.scenario==2{facts.target.control.push(99);}Some(facts)
+            }
+            fn ready_to_send(&self,_:&Target,cancel:&Cancellation)->bool{cancel.valid()}
+            fn send(&self)->u32{self.sends.fetch_add(1,Ordering::AcqRel);4}
+        }
+        for scenario in 0..3{
+            let(root,_backend,p,facts)=owned_presentation();
+            let Prepare::Permit(permit)=p.prepare()else{panic!("present permission")};assert!(permit.consume());
+            let mut initial=facts.clone();initial.ime=Ime::Idle;let c=Coordinator::new(true);c.bind("panel",Some(initial));
+            let flow=Flow{root:root.clone(),source:p.source(),facts,scenario,returned:AtomicBool::new(false),observes:AtomicUsize::new(0),writes:Arc::new(AtomicUsize::new(0)),sends:AtomicUsize::new(0)};
+            let result=c.execute("panel","request","clip",&flow);
+            let expected=usize::from(scenario==0);assert_eq!(flow.writes.load(Ordering::Acquire),expected);assert_eq!(flow.sends.load(Ordering::Acquire),expected);
+            assert_eq!(root.next_binding.load(Ordering::Acquire),if scenario==0{4}else{3});assert!(!root.available());
+            assert_eq!(result.clipboard,if scenario==0{ClipboardFact::Written}else{ClipboardFact::NotWritten});
+            assert_eq!(result.input,if scenario==0{InputFact::Complete}else{InputFact::NotSent});
+        }
     }
 }
