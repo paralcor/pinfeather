@@ -11,6 +11,11 @@ pub mod residency;
 pub mod measurement;
 pub mod auto_paste;
 pub mod auto_paste_host;
+#[allow(dead_code)] // Native IME integration is not enabled by registering its contracts.
+mod native_ime_contract;
+mod native_ime_gate;
+mod native_ime_wire;
+mod native_ime_service;
 pub mod session_check;
 pub mod focus_evidence;
 
@@ -155,7 +160,7 @@ pub fn run(args: HostArgs) {
                 let m=measurement.clone();
                 quick.on_window_event(move|event|match event{
                     tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();p.dismiss();},
-                    tauri::WindowEvent::Focused(false)=>{if !p.auto_hiding.load(std::sync::atomic::Ordering::Acquire)&&p.sessions.snapshot().phase=="ready"&&p.window.0.get_webview_window("quick-panel").and_then(|w|w.is_focused().ok())==Some(false){p.dismiss();}},
+                    tauri::WindowEvent::Focused(false)=>{if !p.auto_hiding.load(std::sync::atomic::Ordering::Acquire)&&p.sessions.presentation_active()&&p.window.0.get_webview_window("quick-panel").and_then(|w|w.is_focused().ok())==Some(false){p.dismiss();}},
                     tauri::WindowEvent::Destroyed=>{m.invalidate_window("quick-panel","destroyed");let _=p.stop();},
                     _=>{},
                 });

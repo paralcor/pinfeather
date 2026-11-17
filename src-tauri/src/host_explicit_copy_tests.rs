@@ -5,7 +5,7 @@ use base64::{Engine,engine::general_purpose::STANDARD};
 use std::{collections::BTreeMap,sync::atomic::{AtomicUsize,AtomicU32}};
 
 #[derive(Default)]
-struct Written { calls:usize,created:usize,next:usize,owned:BTreeMap<usize,Vec<u8>>,transferred:Vec<(String,Vec<u8>)>,freed:usize,closed:usize,dropped:usize }
+struct Written { calls:usize,created:usize,next:usize,owned:BTreeMap<usize,Vec<u8>>,transferred:Vec<(String,Vec<u8>)>,freed:usize,closed:usize,dropped:usize,emptied:usize }
 struct Control { fail:AtomicUsize,block:AtomicUsize,sequence:AtomicU32,entered:mpsc::SyncSender<()>,release:Mutex<mpsc::Receiver<()>>,written:Mutex<Written>,owner_alive:Arc<AtomicBool>,owner_violation:AtomicBool,target_valid:AtomicBool,stamp_fail:AtomicBool,write_close_advance:AtomicBool,external_on_close:AtomicUsize,clipboard_owner:AtomicUsize,confirm_close_advance:AtomicBool,receipt_open_barrier:AtomicBool,attest_fail:AtomicBool }
 impl crate::auto_paste::TargetValidity for Control {fn valid(&self)->bool{self.target_valid.load(Ordering::Acquire)}}
 struct MockWriter {control:Arc<Control>,step:usize}
@@ -30,7 +30,7 @@ impl WriteApi for MockWriter {
         if self.control.block.load(Ordering::Acquire)==13{self.control.entered.send(()).unwrap();self.control.release.lock().unwrap().recv_timeout(Duration::from_secs(8)).unwrap();}
         self.check()
     }
-    fn empty(&mut self)->ContractResult<()>{self.check()}
+    fn empty(&mut self)->ContractResult<()>{self.control.written.lock().unwrap().emptied+=1;self.check()}
     fn allocate(&mut self,bytes:&[u8])->ContractResult<usize>{self.check()?;let mut w=self.control.written.lock().unwrap();w.next+=1;let id=w.next;w.owned.insert(id,bytes.to_vec());Ok(id)}
     fn set(&mut self,name:&str,handle:usize)->ContractResult<()>{self.check()?;let mut w=self.control.written.lock().unwrap();let bytes=w.owned.remove(&handle).expect("transfer an owned handle once");w.transferred.push((name.into(),bytes));Ok(())}
     fn free(&mut self,handle:usize){let mut w=self.control.written.lock().unwrap();assert!(w.owned.remove(&handle).is_some());w.freed+=1;}
@@ -95,9 +95,10 @@ fn response(formats:Vec<WireFormat>)->CaptureResponse {
     let mut r=CaptureResponse::empty(&WorkerMessage{version:1,capture_id:"synthetic".into(),policy_epoch:0});
     r.result=CaptureResult::Captured;r.reason=None;r.attempts=1;r.sequence_before=1;r.sequence_locked=1;r.sequence_after=1;r.formats=formats;r
 }
-struct AutoPorts {runtime:Arc<HostRuntime>,control:Arc<Control>,sends:AtomicUsize}
+struct AutoPorts {runtime:Arc<HostRuntime>,control:Arc<Control>,sends:AtomicUsize,source:crate::auto_paste::ImeSource}
 fn auto_observation()->crate::auto_paste::Observation{use crate::auto_paste::*;Observation{target:Target{window:1,focus:2,pid:3,tid:4,created:5,control:vec![1]},normal:true,same_desktop:true,editable_edge:true,ime:Ime::Idle,watch_valid:true}}
 impl crate::auto_paste::Ports for AutoPorts {
+    fn ime_source(&self)->crate::auto_paste::ImeSource{self.source.clone()}
     fn sequence(&self)->Option<u32>{Some(self.control.sequence.load(Ordering::Acquire))}
     fn writer(&self)->Option<Box<dyn crate::auto_paste::PasteWrite>>{self.runtime.auto_paste_writer(self.control.clone())}
     fn observe(&self,_:&crate::auto_paste::Target,_:&crate::auto_paste::Cancellation)->Option<crate::auto_paste::Observation>{Some(auto_observation())}
@@ -107,8 +108,45 @@ impl crate::auto_paste::Ports for AutoPorts {
     fn ready_to_send(&self,_:&crate::auto_paste::Target,_:&crate::auto_paste::Cancellation)->bool{true}
     fn send(&self)->u32{self.sends.fetch_add(1,Ordering::AcqRel);4}
 }
-fn auto_ports(f:&Fixture)->Arc<AutoPorts>{Arc::new(AutoPorts{runtime:f.runtime.clone(),control:f.control.clone(),sends:AtomicUsize::new(0)})}
+fn auto_ports(f:&Fixture)->Arc<AutoPorts>{Arc::new(AutoPorts{runtime:f.runtime.clone(),control:f.control.clone(),sends:AtomicUsize::new(0),source:crate::auto_paste::ImeSource::test_ready(auto_observation().target)})}
 fn auto_coordinator()->Arc<crate::auto_paste::Coordinator>{let c=Arc::new(crate::auto_paste::Coordinator::new(true));c.bind("a",Some(auto_observation()));c}
+fn arm_test_token(token:&Arc<crate::auto_paste::Cancellation>){
+    let f=auto_observation();let source=crate::auto_paste::ImeSource::test_ready(f.target.clone());
+    let mut gate=crate::native_ime_gate::OperationGate::new(source,f.target.clone(),uuid::Uuid::new_v4().as_u128(),token.deadline()).unwrap();
+    gate.qualify(crate::native_ime_contract::Stage::PreWrite,f).unwrap();assert!(token.bind_ime(gate.permit().unwrap()));
+}
+#[test]
+fn native_ime_real_writer_rejects_an_unarmed_operation_before_queue(){
+    use crate::auto_paste::*;
+    let f=fixture(vec![text("synthetic unarmed IME")]);
+    let(tx,queued)=mpsc::sync_channel(1);*f.runtime.shared.auto_copy_queued.lock().unwrap()=Some(tx);
+    let mut writer=f.runtime.auto_paste_writer(f.control.clone()).unwrap();
+    let token=Arc::new(Cancellation::new(Instant::now()+Duration::from_secs(3)));
+    assert_eq!(writer.write("1",50,token),Err(ClipboardFact::NotWritten));
+    assert!(queued.try_recv().is_err(),"an unarmed token must be rejected before queue admission");
+    assert!(f.control.written.lock().unwrap().transferred.is_empty());
+}
+#[test]
+fn native_ime_worker_checks_revocation_after_open_before_empty(){
+    use crate::auto_paste::*;
+    let f=fixture(vec![text("synthetic IME after open")]);f.control.block.store(1,Ordering::Release);
+    let p=auto_ports(&f);let pp=p.clone();let c=auto_coordinator();
+    let task=std::thread::spawn(move||c.execute("a","r","1",&*pp));
+    f.entered.recv_timeout(Duration::from_secs(3)).unwrap();p.source.dirty();f.release.send(()).unwrap();
+    let result=task.join().unwrap();assert_eq!(result.clipboard,ClipboardFact::NotWritten);assert_eq!(result.input,InputFact::NotSent);
+    let w=f.control.written.lock().unwrap();assert_eq!(w.emptied,0);assert!(w.transferred.is_empty());assert_eq!(p.sends.load(Ordering::Acquire),0);
+}
+#[test]
+fn native_ime_worker_checks_revocation_after_queue_admission(){
+    use crate::auto_paste::*;
+    let f=fixture(vec![text("synthetic IME queued")]);let p=auto_ports(&f);let pp=p.clone();let c=auto_coordinator();
+    let(tx,queued)=mpsc::sync_channel(1);*f.runtime.shared.auto_copy_queued.lock().unwrap()=Some(tx);
+    let state=f.runtime.shared.state.lock().unwrap();
+    let task=std::thread::spawn(move||c.execute("a","r","1",&*pp));
+    queued.recv_timeout(Duration::from_secs(3)).unwrap();p.source.dirty();drop(state);
+    let result=task.join().unwrap();assert_eq!(result.clipboard,ClipboardFact::NotWritten);assert_eq!(result.input,InputFact::NotSent);
+    let w=f.control.written.lock().unwrap();assert_eq!(w.emptied,0);assert!(w.transferred.is_empty());assert_eq!(p.sends.load(Ordering::Acquire),0);
+}
 #[test]
 fn auto_paste_runtime_receipt_is_for_completed_write_close(){
     use crate::auto_paste::*;
@@ -212,7 +250,7 @@ fn auto_paste_runtime_external_change_after_completed_receipt_never_sends(){
 fn auto_paste_runtime_timeout_keeps_copy_lease_until_writer_reaps(){
     use crate::auto_paste::*;
     let f=fixture(vec![text("synthetic writer timeout")]);f.control.block.store(9,Ordering::Release);
-    let mut writer=f.runtime.auto_paste_writer(f.control.clone()).unwrap();let cancel=Arc::new(Cancellation::new(Instant::now()+Duration::from_millis(100)));
+    let mut writer=f.runtime.auto_paste_writer(f.control.clone()).unwrap();let cancel=Arc::new(Cancellation::new(Instant::now()+Duration::from_millis(100)));arm_test_token(&cancel);
     let task=std::thread::spawn(move||{let result=writer.write("1",50,cancel);(result,writer)});
     f.entered.recv_timeout(Duration::from_secs(2)).unwrap();let(result,writer)=task.join().unwrap();assert_eq!(result.unwrap_err(),ClipboardFact::Unknown);drop(writer);
     assert!(f.runtime.shared.copy_busy.load(Ordering::Acquire));assert!(f.runtime.auto_paste_writer(f.control.clone()).is_none());

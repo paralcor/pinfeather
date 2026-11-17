@@ -449,12 +449,16 @@ unsafe impl Send for NativeSession {}
 unsafe impl Sync for NativeSession {}
 impl NativeSession {
     pub fn capture(panel:usize)->Option<Arc<Self>> {
+        Self::capture_with(panel,None,false)
+    }
+    pub(crate) fn capture_target(panel:usize,deadline:Instant)->Option<Arc<Self>>{Self::capture_with(panel,Some(deadline),true)}
+    fn capture_with(panel:usize,deadline:Option<Instant>,target_only:bool)->Option<Arc<Self>> {
         if OBSERVER.try_lock().ok()?.as_ref()?.disabled()||WATCH_FAILED.load(Ordering::Acquire){return None;}
         let mut raw=Raw::default();if !unsafe{pf_target(&mut raw)}||raw.normal!=1||raw.desktop!=1{return None;}
         let watch=unsafe{pf_watch_start(raw.window,raw.focus,panel as u64,raw.pid)} as usize;
         if !unsafe{pf_watch_valid(watch as _)}{stop_watch(watch,1000);return None;}
-        let observed=sample(Instant::now()+Duration::from_secs(2));
-        if let Some(bound)=observed.filter(|o|o.target.window==raw.window as usize&&o.target.focus==raw.focus as usize&&o.target.created==raw.created&&o.target.pid==raw.pid&&o.target.tid==raw.tid&&o.eligible()&&unsafe{pf_watch_valid(watch as _)}) {
+        let observed=sample(deadline.unwrap_or_else(||Instant::now()+Duration::from_secs(2)));
+        if let Some(bound)=observed.filter(|o|o.target.window==raw.window as usize&&o.target.focus==raw.focus as usize&&o.target.created==raw.created&&o.target.pid==raw.pid&&o.target.tid==raw.tid&&(if target_only{o.target_eligible()}else{o.eligible()})&&unsafe{pf_watch_valid(watch as _)}) {
             Some(Arc::new(Self{watch,bound,returning:AtomicBool::new(false)}))
         }else{stop_watch(watch,1000);None}
     }
@@ -475,6 +479,9 @@ impl NativeSession {
             if event_identity::applicable(stage,&raw){event_identity::diagnose(self,cancel);}
         }
         observation_check_diagnostic(stage,result.is_some());result
+    }
+    pub(crate) fn observe_target(&self,target:&Target,cancel:&Cancellation)->Option<Observation>{
+        checked_observation(target,&self.bound,||cancel.valid(),||self.valid(),||self.returning(),||sample(cancel.deadline())).0
     }
     pub fn restore(&self,target:&Target,cancel:&Cancellation)->bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SetForegroundWindow,GetForegroundWindow,GetGUIThreadInfo,GUITHREADINFO};
@@ -511,6 +518,29 @@ pub fn send()->u32 {
 }
 #[cfg(test)]mod tests {
     use super::*;
+    #[cfg(feature="test-fixtures")]
+    unsafe extern "C" {fn pf_test_ime_from_ranges(active:bool,conversion:bool)->u32;}
+    #[cfg(feature="test-fixtures")]
+    fn range_observation(active:bool,conversion:bool)->Observation {
+        let raw=Raw{window:1,focus:2,created:3,pid:4,tid:5,normal:1,desktop:1,editable:1,
+            ime:unsafe{pf_test_ime_from_ranges(active,conversion)},count:1,control:[1;64]};
+        observation(raw).unwrap()
+    }
+    #[cfg(feature="test-fixtures")]
+    #[test]fn auto_paste_ranges_after_commit_are_unknown_not_composing(){
+        let observed=range_observation(true,true);
+        assert_eq!(observed.ime,Ime::Unknown);
+        assert!(!observed.eligible());
+    }
+    #[cfg(feature="test-fixtures")]
+    #[test]fn auto_paste_ranges_do_not_expand_existing_admission(){
+        for active in [false,true]{for conversion in [false,true]{
+            let observed=range_observation(active,conversion);
+            assert_eq!(observed.eligible(),!active&&!conversion);
+            if !active&&!conversion{assert_eq!(observed.ime,Ime::Idle);}
+            else if active!=conversion{assert_eq!(observed.ime,Ime::Unknown);}
+        }}
+    }
     struct RestoreClock{base:Instant,ms:std::sync::atomic::AtomicUsize}
     impl Clock for RestoreClock{fn now(&self)->Instant{self.base+Duration::from_millis(self.ms.load(Ordering::SeqCst) as u64)}}
     fn restore_token()->(Cancellation,Arc<RestoreClock>){

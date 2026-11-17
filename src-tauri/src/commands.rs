@@ -85,7 +85,11 @@ pub fn get_manual_panel_state(window:tauri::WebviewWindow,panel:tauri::State<'_,
 #[tauri::command]
 pub fn open_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>)->ContractResult<crate::manual_panel::PanelSnapshot>{authorize_main(&window)?;panel.open_manual()}
 #[tauri::command]
-pub fn ready_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,request:serde_json::Value)->ContractResult<crate::manual_panel::PanelSnapshot>{authorize_panel(&window)?;let session=parse_panel_session(&request)?;panel.sessions.ready(&session,&panel.window)}
+pub async fn ready_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,request:serde_json::Value)->ContractResult<crate::manual_panel::PanelSnapshot>{
+    authorize_panel(&window)?;let session=parse_panel_session(&request)?;
+    if panel.sessions.auto_presentation(&session)?.is_none(){return panel.sessions.ready(&session,&panel.window);}
+    let panel=panel.inner().clone();tauri::async_runtime::spawn_blocking(move||panel.ready_auto(session)).await.map_err(|_|join_failed())?
+}
 #[tauri::command]
 pub fn hide_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,request:serde_json::Value)->ContractResult<crate::manual_panel::PanelSnapshot>{authorize_panel(&window)?;let session=parse_panel_session(&request)?;{panel.auto_paste.cancel_session(&session);panel.sessions.hide(&session,&panel.window)}}
 #[derive(serde::Serialize)]

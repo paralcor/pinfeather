@@ -67,3 +67,11 @@ R2f 的单次真实焦点诊断取得 ControlType=50004、IsKeyboardFocusable=tr
 用户后续将“已准备”定义为对已说明的确切范围同时批准并确认准备。metadata v3据此完成一次查询，得到PID38152及新创建时间，未查询焦点/UIA/IME。仅离线重绑的新F00 v2已通过137项方法和实际ZIP检查，7个native/source资产不变；新范围仍待新的“已准备”，没有自动实采。原始身份结果、单条同源确认记录和新包摘要见上述结果记录。
 
 F00 v2随后取得新的单条准备确认并完成一次实际采集：三份Win32快照稳定，两次是同一UIA对象，三次HasKeyboardFocus均为已知false；同first补读为Pane50033、不可键盘聚焦。用户人工确认等待期间空白框有闪烁光标，此观察与raw分开保留，未证明根因。焦点诊断可记录，但首次归属仍未通过，IME/回贴许可不变；本次已终结，不重复同样采样，先做离线区分分析。
+
+## 生产判定与版本边界（2026-11-15）
+
+生产观察将两个范围都不存在保留为既有的暂定 Idle；只要任一范围存在，就返回 Unknown，不能仅凭双非空断言 Composing。Unknown 仍拒绝面板回贴准入与发送。这不扩大允许发送的范围组合，也不证明双空在冷启动、订阅前已组词等情形下具有完整覆盖。
+
+本机安装文件版本为 Edge 157.0.4341.57，仅为磁盘版本元数据，未查询正在运行的 provider。已核对同主版本的 Chromium 157.0.8103.79（提交 6dc9bc3bdaea5c35ed6d41fceab2f7a3a2227c4f）：节点缓存传入的组词范围，两个范围接口读取同一缓存；提交标志为 true 时，TextEdit 事件函数在调用 UIA 前直接返回，因此源码中剩余的 CompositionFinalized 分支不构成有效结束信号。[节点与事件实现](https://chromium.googlesource.com/chromium/src/+/6dc9bc3bdaea5c35ed6d41fceab2f7a3a2227c4f/ui/accessibility/platform/ax_platform_node_win.cc#818)、[范围接口](https://chromium.googlesource.com/chromium/src/+/6dc9bc3bdaea5c35ed6d41fceab2f7a3a2227c4f/ui/accessibility/platform/ax_platform_node_textprovider_win.cc#300)。这是上游实现证据，尚未建立 Edge 已加载二进制与该提交的对应。
+
+微软的 TextEdit provider 契约描述了提交与取消时的完成事件，但注册 API 没有提供先前组词状态的补发或原子初始化保证。不能凭无事件、一次 Finalized、范围双空或普通 TextChanged 新增放行依据；真实提交/取消后回贴仍待可用原生判据与授权验收。[TextEdit 契约](https://learn.microsoft.com/en-us/windows/win32/winauto/textedit-control-pattern)、[事件注册](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation3-addtextedittextchangedeventhandler)。

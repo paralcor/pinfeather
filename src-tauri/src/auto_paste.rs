@@ -1,6 +1,8 @@
 //! One operation authority; platform and history IO run outside the state lock.
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
+pub use crate::native_ime_gate::Source as ImeSource;
+use crate::native_ime_contract::Stage as ImeStage;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +21,10 @@ pub struct Observation {
 }
 impl Observation {
     pub fn eligible(&self) -> bool {
-        self.normal && self.same_desktop && self.editable_edge && self.ime == Ime::Idle
+        self.target_eligible() && self.ime == Ime::Idle
+    }
+    pub(crate) fn target_eligible(&self)->bool {
+        self.normal && self.same_desktop && self.editable_edge
             && self.watch_valid && self.target.window != 0 && self.target.focus != 0
             && self.target.pid != 0 && self.target.tid != 0 && self.target.created != 0
             && !self.target.control.is_empty()
@@ -78,12 +83,15 @@ pub(crate) trait CancellationRequest:Send+Sync {fn requested(&self)->bool;}
 pub(crate) enum ValidityFailure {CancelRequested,DeadlineElapsed,TargetInvalid}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct ValidityCheckFailure {pub(crate) check:ValidityFailure,pub(crate) watch_reason:Option<CachedWatchReason>}
-pub struct Cancellation { cancelled: AtomicBool, deadline: Instant, clock:Arc<dyn Clock>, target:std::sync::OnceLock<Arc<dyn TargetValidity>>, request:std::sync::OnceLock<Arc<dyn CancellationRequest>> }
+pub struct Cancellation { cancelled: AtomicBool, deadline: Instant, clock:Arc<dyn Clock>, target:std::sync::OnceLock<Arc<dyn TargetValidity>>, request:std::sync::OnceLock<Arc<dyn CancellationRequest>>, ime:std::sync::OnceLock<Arc<crate::native_ime_gate::ImePermit>> }
 impl Cancellation {
-    pub fn new(deadline: Instant) -> Self { Self {cancelled:AtomicBool::new(false),deadline,clock:Arc::new(RealClock),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new()} }
+    pub fn new(deadline: Instant) -> Self { Self {cancelled:AtomicBool::new(false),deadline,clock:Arc::new(RealClock),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()} }
     #[cfg(test)]
-    pub(crate) fn with_test_clock(deadline:Instant,clock:Arc<dyn Clock>)->Self{Self{cancelled:AtomicBool::new(false),deadline,clock,target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new()}}
+    pub(crate) fn with_test_clock(deadline:Instant,clock:Arc<dyn Clock>)->Self{Self{cancelled:AtomicBool::new(false),deadline,clock,target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()}}
     pub fn valid(&self) -> bool { self.check_validity().is_ok() }
+    pub(crate) fn write_valid(&self)->bool { self.valid()&&self.ime.get().is_some_and(|ime|ime.write_valid()) }
+    pub(crate) fn bind_ime(&self,ime:Arc<crate::native_ime_gate::ImePermit>)->bool{self.ime.set(ime).is_ok()}
+    fn consume_ime_send(&self)->bool{self.valid()&&self.ime.get().is_some_and(|ime|ime.consume_send())}
     pub(crate) fn check_validity(&self)->Result<(),ValidityFailure>{
         self.check_validity_using(|target|TargetValidityResult{valid:target.valid(),watch_reason:None}).map_err(|failure|failure.check)
     }
@@ -95,6 +103,7 @@ impl Cancellation {
         if self.cancelled.load(Ordering::Acquire){return Err(failure(ValidityFailure::CancelRequested));}
         if self.request.get().is_some_and(|source|source.requested()){self.cancel();return Err(failure(ValidityFailure::CancelRequested));}
         if self.clock.now()>=self.deadline{return Err(failure(ValidityFailure::DeadlineElapsed));}
+        if self.ime.get().is_some_and(|ime|!ime.valid()){self.cancel();return Err(failure(ValidityFailure::CancelRequested));}
         if let Some(target)=self.target.get(){
             let result=evaluate(target.as_ref());
             if !result.valid{return Err(ValidityCheckFailure{check:ValidityFailure::TargetInvalid,watch_reason:result.watch_reason});}
@@ -113,6 +122,7 @@ pub trait PasteWrite: Send {
     fn matches(&mut self, receipt: &Receipt) -> ReceiptCheck;
 }
 pub trait Ports: Send + Sync {
+    fn ime_source(&self)->ImeSource{ImeSource::unavailable()}
     fn sequence(&self) -> Option<u32>;
     fn writer(&self) -> Option<Box<dyn PasteWrite>>;
     fn observe(&self, target: &Target, cancel: &Cancellation) -> Option<Observation>;
@@ -137,6 +147,9 @@ impl Coordinator {
     pub fn snapshot(&self) -> Snapshot {self.state.lock().unwrap_or_else(|e|e.into_inner()).snapshot.clone()}
     pub fn running_valid(&self,session:&str)->bool{let s=self.state.lock().unwrap_or_else(|e|e.into_inner());!s.stopping&&s.snapshot.session_id.as_deref()==Some(session)&&s.snapshot.phase=="running"&&s.cancel.as_ref().is_some_and(|c|c.valid())}
     pub fn bind(&self, session: &str, observation: Option<Observation>) {
+        drop(self.bind_deferred(session,observation));
+    }
+    pub(crate) fn bind_deferred(&self, session: &str, observation: Option<Observation>)->Option<Arc<Cancellation>> {
         let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
         let retired=s.cancel.take();if let Some(c)=&retired{c.cancel();}
@@ -146,7 +159,7 @@ impl Coordinator {
         s.snapshot.request_id=None;s.snapshot.clip_id=None;s.snapshot.operation_id=None;
         s.snapshot.phase="bound".into();s.snapshot.clipboard=ClipboardFact::NotWritten;s.snapshot.input=InputFact::NotSent;
         s.snapshot.reason=if s.disabled{Some("input_state_unknown".into())}else{(!eligible).then(||"permission_unknown".into())};s.bump();
-        drop(s);drop(_send);drop(retired);
+        drop(s);drop(_send);retired
     }
     pub fn cancel(&self) {
         let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());
@@ -169,7 +182,7 @@ impl Coordinator {
             let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
             if s.snapshot.session_id.as_deref()!=Some(session) || !s.snapshot.eligible || s.stopping || s.disabled || s.snapshot.operation_id.is_some(){return None;}
             let target=s.target.clone().expect("eligible target");
-            let cancel=Arc::new(Cancellation{cancelled:AtomicBool::new(false),deadline:self.clock.now()+Duration::from_secs(3),clock:self.clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new()});
+            let cancel=Arc::new(Cancellation{cancelled:AtomicBool::new(false),deadline:self.clock.now()+Duration::from_secs(3),clock:self.clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()});
             s.cancel=Some(cancel.clone());s.snapshot.eligible=false;s.snapshot.phase="running".into();
             s.snapshot.request_id=Some(request.into());s.snapshot.clip_id=Some(clip.into());
             s.snapshot.operation_id=Some(uuid::Uuid::new_v4().simple().to_string());s.snapshot.reason=None;s.bump();
@@ -186,6 +199,9 @@ impl Coordinator {
             if !cancel.valid(){return Err("cancelled");}
             stage="clipboard_baseline";
             let baseline=baseline.filter(|s|*s!=0).ok_or("clipboard_changed")?;
+            stage="ime_source";
+            let subject=operation.as_deref().and_then(|id|uuid::Uuid::parse_str(id).ok()).map(|id|id.as_u128()).ok_or("permission_unknown")?;
+            let mut ime=crate::native_ime_gate::OperationGate::new(ports.ime_source(),target.clone(),subject,cancel.deadline()).ok_or("permission_unknown")?;
             stage="writer_acquire";
             let mut writer=ports.writer().ok_or("busy")?;
             stage="hide";
@@ -197,7 +213,9 @@ impl Coordinator {
             // Returning first makes the native observation fresh before clipboard mutation.
             stage="initial_observation";
             let before=ports.observe(&target,&cancel).ok_or("permission_unknown")?;
-            if !before.eligible() || before.target!=target{return Err("target_changed");}
+            if !before.target_eligible() || before.target!=target{return Err("target_changed");}
+            let _before=ime.qualify(ImeStage::PreWrite,before).ok_or("target_changed")?;
+            if !cancel.bind_ime(ime.permit().ok_or("permission_unknown")?){return Err("permission_unknown");}
             if !cancel.valid(){return Err("cancelled");}
             stage="write";
             let receipt=writer.write(&clip,baseline,cancel.clone()).map_err(|fact|{clipboard=fact.clone();if !cancel.valid(){"cancelled"}else{match fact{ClipboardFact::Changed=>"clipboard_changed",ClipboardFact::Unknown=>"write_result_unknown",_=>"write_not_executed"}}})?;
@@ -208,7 +226,8 @@ impl Coordinator {
             match writer.matches(&receipt){ReceiptCheck::Match=>{},ReceiptCheck::Changed=>{clipboard=ClipboardFact::Changed;return Err("clipboard_changed");},ReceiptCheck::Unknown=>{clipboard=ClipboardFact::Unknown;return Err("clipboard_check_unknown");}}
             stage="final_observation";
             let final_observation=ports.observe(&target,&cancel).ok_or("permission_unknown")?;
-            if !final_observation.eligible() || final_observation.target!=target{return Err("target_changed");}
+            if !final_observation.target_eligible() || final_observation.target!=target{return Err("target_changed");}
+            let _final_observation=ime.qualify(ImeStage::Final,final_observation).ok_or("target_changed")?;
             stage="final_receipt";
             match writer.matches(&receipt){ReceiptCheck::Match=>{},ReceiptCheck::Changed=>{clipboard=ClipboardFact::Changed;return Err("clipboard_changed");},ReceiptCheck::Unknown=>{clipboard=ClipboardFact::Unknown;return Err("clipboard_check_unknown");}}
             stage="ready_to_send";
@@ -216,7 +235,7 @@ impl Coordinator {
             // Seal and send share a short gate. No observation or clipboard IO while held.
             stage="send_gate";
             let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());
-            if !cancel.valid(){return Err("cancelled");}
+            if !cancel.valid()||!ime.consume_send()||!cancel.consume_ime_send(){return Err("cancelled");}
             stage="input_dispatch";
             input=match ports.send(){0=>InputFact::Zero,4=>InputFact::Complete,_=>InputFact::Partial};
             Ok(())
@@ -226,12 +245,13 @@ impl Coordinator {
         let diagnostic=AttemptDiagnostic{schema:1,kind:"auto_paste_attempt_result",stage,clipboard:clipboard.clone(),input:input.clone(),reason:result.as_ref().err().copied()};
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
         if matches!(input,InputFact::Partial|InputFact::Unknown){s.disabled=true;s.snapshot.eligible=false;s.snapshot.reason=Some("input_state_unknown".into());}
-        if s.snapshot.operation_id==operation {
-            s.cancel.take();
+        let retired=if s.snapshot.operation_id==operation {
+            let retired=s.cancel.take();
             s.snapshot.clipboard=clipboard;s.snapshot.input=input;s.snapshot.phase="terminal".into();
-            s.snapshot.reason=result.err().map(str::to_owned);s.bump();
-        }
+            s.snapshot.reason=result.err().map(str::to_owned);s.bump();retired
+        }else{None};
         let snapshot=s.snapshot.clone();drop(s);
+        drop(retired);
         emit(&diagnostic);snapshot
     }
 }
@@ -277,6 +297,11 @@ pub fn parse_request(value:&serde_json::Value)->crate::contracts::ContractResult
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]fn native_ime_unarmed_token_is_not_clipboard_permission(){
+        let token=Cancellation::new(Instant::now()+Duration::from_secs(3));
+        assert!(token.valid(),"prewrite cancellation checks must remain usable before arming");
+        assert!(!token.write_valid(),"a live cancellation token alone must not authorize mutation");
+    }
     use std::sync::atomic::{AtomicU32,AtomicUsize};
     #[test]fn cached_watch_reason_cancellation_preserves_all_gates_and_ordinary_bool_path(){
         struct ProbeClock{at:Instant,reads:Arc<AtomicUsize>}
@@ -347,13 +372,13 @@ mod tests {
     #[test]fn auto_paste_cancel_diagnostic_does_not_recheck_target(){
         struct TargetChecks(Arc<AtomicUsize>);impl TargetValidity for TargetChecks{fn valid(&self)->bool{self.0.fetch_add(1,Ordering::SeqCst);true}}
         let clock=Arc::new(Time{base:Instant::now(),ms:AtomicUsize::new(0)});let checks=Arc::new(AtomicUsize::new(0));
-        let token=Cancellation{cancelled:AtomicBool::new(false),deadline:clock.base+Duration::from_secs(3),clock:clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new()};
+        let token=Cancellation{cancelled:AtomicBool::new(false),deadline:clock.base+Duration::from_secs(3),clock:clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()};
         assert!(token.bind_target(Arc::new(TargetChecks(checks.clone()))));assert_eq!(token.diagnostic_state(),(false,false));token.cancel();assert_eq!(token.diagnostic_state(),(true,false));
         clock.ms.store(3000,Ordering::SeqCst);assert_eq!(token.diagnostic_state(),(true,true));assert_eq!(checks.load(Ordering::SeqCst),0);
     }
     struct Effects {sequence:AtomicU32,writes:AtomicUsize,sends:AtomicUsize,observes:AtomicUsize,checks:AtomicUsize,unknown_check:AtomicUsize,change_before:AtomicBool,count:u32,hook:Box<dyn Fn(&str)+Send+Sync>}
     impl Effects{fn at(&self,stage:&str){(self.hook)(stage);}}
-    struct Fake {e:Arc<Effects>,observation:Observation,final_observation:Option<Observation>}
+    struct Fake {e:Arc<Effects>,observation:Observation,final_observation:Option<Observation>,source:ImeSource}
     struct Writer(Arc<Effects>);
     impl PasteWrite for Writer {
         fn write(&mut self,clip:&str,baseline:u32,cancel:Arc<Cancellation>)->Result<Receipt,ClipboardFact>{
@@ -366,19 +391,41 @@ mod tests {
         fn matches(&mut self,_:&Receipt)->ReceiptCheck{let check=self.0.checks.fetch_add(1,Ordering::SeqCst)+1;if self.0.unknown_check.load(Ordering::SeqCst)==check{return ReceiptCheck::Unknown;}if self.0.sequence.load(Ordering::SeqCst)==20{ReceiptCheck::Match}else{ReceiptCheck::Changed}}
     }
     impl Ports for Fake {
+        fn ime_source(&self)->ImeSource{self.source.clone()}
         fn sequence(&self)->Option<u32>{Some(self.e.sequence.load(Ordering::SeqCst))}
         fn writer(&self)->Option<Box<dyn PasteWrite>>{Some(Box::new(Writer(self.e.clone())))}
-        fn observe(&self,_:&Target,_:&Cancellation)->Option<Observation>{let index=self.e.observes.fetch_add(1,Ordering::SeqCst);self.e.at(if index==0{"before_observation"}else{"final_observation"});Some(if index==0{&self.observation}else{self.final_observation.as_ref().unwrap_or(&self.observation)}.clone())}
+        fn observe(&self,_:&Target,_:&Cancellation)->Option<Observation>{let index=self.e.observes.fetch_add(1,Ordering::SeqCst);self.e.at(if index==0{"before_observation"}else{"final_observation"});let o=if index==0{&self.observation}else{self.final_observation.as_ref().unwrap_or(&self.observation)}.clone();test_ime(&self.source,o.ime);Some(o)}
         fn hide(&self,_:&str,cancel:&Cancellation)->bool{self.e.at("hide");cancel.valid()}
         fn restore(&self,_:&Target,cancel:&Cancellation)->bool{self.e.at("restore");cancel.valid()}
         fn released(&self,cancel:&Cancellation)->bool{self.e.at("released");cancel.valid()}
-        fn ready_to_send(&self,_:&Target,cancel:&Cancellation)->bool{self.e.at("ready");cancel.valid()}
+        fn ready_to_send(&self,_:&Target,cancel:&Cancellation)->bool{self.e.at("ready");let valid=cancel.valid();self.e.at("ready_checked");valid}
         fn send(&self)->u32{self.e.at("send");self.e.sends.fetch_add(1,Ordering::SeqCst);self.e.count}
     }
-    fn fake(count:u32,hook:impl Fn(&str)+Send+Sync+'static)->Fake{Fake{e:Arc::new(Effects{sequence:AtomicU32::new(10),writes:AtomicUsize::new(0),sends:AtomicUsize::new(0),observes:AtomicUsize::new(0),checks:AtomicUsize::new(0),unknown_check:AtomicUsize::new(0),change_before:AtomicBool::new(false),count,hook:Box::new(hook)}),observation:observation(),final_observation:None}}
+    fn test_ime(source:&ImeSource,ime:Ime){source.set_composition(match ime{Ime::Idle=>crate::native_ime_contract::Composition::NoComposition,Ime::Composing=>crate::native_ime_contract::Composition::Composing,Ime::Unknown=>crate::native_ime_contract::Composition::Unknown});}
+    fn fake(count:u32,hook:impl Fn(&str)+Send+Sync+'static)->Fake{Fake{e:Arc::new(Effects{sequence:AtomicU32::new(10),writes:AtomicUsize::new(0),sends:AtomicUsize::new(0),observes:AtomicUsize::new(0),checks:AtomicUsize::new(0),unknown_check:AtomicUsize::new(0),change_before:AtomicBool::new(false),count,hook:Box::new(hook)}),source:ImeSource::test_ready(observation().target),observation:observation(),final_observation:None}}
     fn bound()->Coordinator{let c=Coordinator::new(true);c.bind("a",Some(observation()));c}
+    #[test]fn native_ime_unavailable_blocks_the_real_coordinator_before_any_effect(){
+        let c=bound();let mut f=fake(4,|_|{});f.source=ImeSource::unavailable();
+        let result=c.execute("a","r","1",&f);assert_eq!(result.clipboard,ClipboardFact::NotWritten);assert_eq!(result.input,InputFact::NotSent);
+        assert_eq!(f.e.writes.load(Ordering::Acquire),0);assert_eq!(f.e.sends.load(Ordering::Acquire),0);assert_eq!(f.e.observes.load(Ordering::Acquire),0);
+    }
+    #[test]fn native_ime_postwrite_dirty_preserves_written_fact_without_sending(){
+        let cell=Arc::new(Mutex::new(None::<ImeSource>));let changed=cell.clone();
+        let f=fake(4,move|stage|{if stage=="after_write"{changed.lock().unwrap().as_ref().unwrap().dirty();}});
+        *cell.lock().unwrap()=Some(f.source.clone());let result=bound().execute("a","r","1",&f);
+        assert_eq!(result.clipboard,ClipboardFact::Written);assert_eq!(result.input,InputFact::NotSent);assert_eq!(f.e.writes.load(Ordering::Acquire),1);assert_eq!(f.e.sends.load(Ordering::Acquire),0);
+    }
+    #[test]fn native_ime_send_gate_rechecks_after_an_earlier_successful_ready_check(){
+        let(entered,ready)=std::sync::mpsc::sync_channel(1);let(release,go)=std::sync::mpsc::sync_channel(1);let go=Mutex::new(go);
+        let f=Arc::new(fake(4,move|stage|{if stage=="ready_checked"{entered.send(()).unwrap();go.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();}}));
+        let c=Arc::new(bound());let gate=c.send_gate.lock().unwrap();let owner=c.clone();let ports=f.clone();
+        let task=std::thread::spawn(move||owner.execute("a","r","1",&*ports));
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();f.source.dirty();release.send(()).unwrap();drop(gate);
+        let result=task.join().unwrap();assert_eq!(result.clipboard,ClipboardFact::Written);assert_eq!(result.input,InputFact::NotSent);assert_eq!(f.e.sends.load(Ordering::Acquire),0);
+    }
     struct Returning<'a>{inner:&'a Fake,returned:AtomicBool,failure:u8}
     impl Ports for Returning<'_>{
+        fn ime_source(&self)->ImeSource{self.inner.ime_source()}
         fn sequence(&self)->Option<u32>{self.inner.sequence()}
         fn writer(&self)->Option<Box<dyn PasteWrite>>{self.inner.writer()}
         fn hide(&self,s:&str,c:&Cancellation)->bool{self.inner.hide(s,c)&&self.failure!=1}
@@ -395,7 +442,7 @@ mod tests {
                 7=>o.watch_valid=false,8=>o.normal=false,9=>o.same_desktop=false,10=>o.editable_edge=false,
                 11=>return None,12=>o.target.pid+=1,13=>o.target.created+=1,14=>o.target.window+=1,
                 15=>o.target.focus+=1,16=>o.target.tid+=1,17=>o.target.control.clear(),_=>{}
-            }}Some(o)
+            }}test_ime(&self.inner.source,o.ime);Some(o)
         }
         fn ready_to_send(&self,t:&Target,c:&Cancellation)->bool{self.inner.ready_to_send(t,c)}
         fn send(&self)->u32{self.inner.send()}
@@ -491,6 +538,7 @@ mod tests {
     #[test]fn auto_paste_external_copy_after_write_prevents_send(){
         let c=bound();let f=fake(4,|_|{});let operation=c.admit("a","r","1",Some(10)).unwrap();
         struct Changed<'a>(&'a Fake);impl Ports for Changed<'_>{
+            fn ime_source(&self)->ImeSource{self.0.ime_source()}
             fn sequence(&self)->Option<u32>{self.0.sequence()}fn writer(&self)->Option<Box<dyn PasteWrite>>{struct W(Box<dyn PasteWrite>,Arc<Effects>);impl PasteWrite for W{fn write(&mut self,c:&str,b:u32,t:Arc<Cancellation>)->Result<Receipt,ClipboardFact>{let r=self.0.write(c,b,t);self.1.sequence.store(30,Ordering::SeqCst);r}fn matches(&mut self,r:&Receipt)->ReceiptCheck{self.0.matches(r)}}Some(Box::new(W(self.0.writer().unwrap(),self.0.e.clone())))}
             fn observe(&self,t:&Target,c:&Cancellation)->Option<Observation>{self.0.observe(t,c)}fn hide(&self,s:&str,c:&Cancellation)->bool{self.0.hide(s,c)}fn restore(&self,t:&Target,c:&Cancellation)->bool{self.0.restore(t,c)}fn released(&self,c:&Cancellation)->bool{self.0.released(c)}fn ready_to_send(&self,_:&Target,_:&Cancellation)->bool{panic!("changed clipboard must stop before dispatch")}fn send(&self)->u32{panic!()}}
         let result=c.run(operation,&Changed(&f));assert_eq!(result.clipboard,ClipboardFact::Changed);assert_eq!(f.e.sequence.load(Ordering::SeqCst),30);assert_eq!(f.e.sends.load(Ordering::SeqCst),0);

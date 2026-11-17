@@ -452,7 +452,7 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,id:i64,deadli
     let before_write=||{
         if shared.copy_stopping.load(Ordering::Acquire){return Err(ContractError::new(ErrorCode::Busy,"runtime is stopping"));}
         if Instant::now()>=deadline{return Err(ContractError::new(ErrorCode::Timeout,"clipboard write expired"));}
-        if guard.as_ref().is_some_and(|(_,cancel)|!cancel.valid()){return Err(ContractError::new(ErrorCode::TargetChanged,"auto paste cancelled"));}
+        if guard.as_ref().is_some_and(|(_,cancel)|!cancel.write_valid()){return Err(ContractError::new(ErrorCode::TargetChanged,"auto paste cancelled"));}
         Ok(())
     };
     before_write()?;
@@ -502,7 +502,7 @@ struct AutoPasteWriter {runtime:Arc<HostRuntime>,permit:Arc<WritePermit>,target:
 impl crate::auto_paste::PasteWrite for AutoPasteWriter {
     fn write(&mut self,clip:&str,baseline:u32,cancel:Arc<crate::auto_paste::Cancellation>)->Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>{
         use crate::auto_paste::ClipboardFact;
-        if !cancel.bind_target(self.target.clone())||!cancel.valid(){return Err(ClipboardFact::NotWritten);}
+        if !cancel.bind_target(self.target.clone())||!cancel.write_valid(){return Err(ClipboardFact::NotWritten);}
         let request=parse_copy_clip_text_request(&serde_json::json!({"request_id":"auto-paste","clip_id":clip})).map_err(|_|ClipboardFact::NotWritten)?;
         let(tx,rx)=mpsc::sync_channel(1);
         let deadline=cancel.deadline();

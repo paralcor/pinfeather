@@ -60,6 +60,14 @@ static bool token(HANDLE process, DWORD& integrity, DWORD& elevated, DWORD& ui) 
     integrity=*GetSidSubAuthority(sid,*GetSidSubAuthorityCount(sid)-1);
     return true;
 }
+static unsigned long ime_from_ranges(bool active,bool conversion) {
+    // Committed text can retain both cached ranges; presence does not prove composition.
+    // Both absent preserves the existing provisional admission, not provider coverage.
+    return (!active&&!conversion)?1:0;
+}
+#ifdef PF_TEST_FIXTURES
+extern "C" unsigned long pf_test_ime_from_ranges(bool active,bool conversion) {return ime_from_ranges(active,conversion);}
+#endif
 static bool target_checked(PfObservation* out,PfRejection* failure) {
     *out={}; HWND top=GetForegroundWindow(); DWORD pid=0;
     DWORD tid=GetWindowThreadProcessId(top,&pid);
@@ -161,8 +169,8 @@ extern "C" bool pf_uia(PfObservation* out,PfRejection* failure) {
         if(FAILED(hr)||!edit.p) return reject_call(failure,"textedit_pattern",hr);
         hr=edit->GetActiveComposition(active.out());if(FAILED(hr)) return reject_call(failure,"active_composition_query",hr);
         hr=edit->GetConversionTarget(conversion.out());if(FAILED(hr)) return reject_call(failure,"conversion_target_query",hr);
-        // Range presence remains the original conservative predicate, not a new permission.
-        before.ime=(!active.p&&!conversion.p)?1:(active.p&&conversion.p)?2:0;
+        // Range presence alone cannot distinguish active composition from a committed cache.
+        before.ime=ime_from_ranges(active.p!=nullptr,conversion.p!=nullptr);
         failure->phase=3;
         BOOL same=FALSE,focused=FALSE;
         hr=automation->GetFocusedElement(second.out());if(FAILED(hr)||!second.p) return reject_call(failure,"focused_element",hr);
