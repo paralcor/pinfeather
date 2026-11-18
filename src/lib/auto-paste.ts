@@ -5,6 +5,7 @@ export interface AutoPasteSnapshot {
   phase:"idle"|"bound"|"running"|"terminal";
   clipboard:"not_written"|"written"|"changed"|"unknown";
   input:"not_sent"|"zero"|"complete"|"partial"|"unknown"; reason:string|null;
+  editor_result?:"committed"|"refused"|"unknown";
 }
 export interface AutoPasteControl {
   snapshot():Promise<AutoPasteSnapshot>;
@@ -22,7 +23,10 @@ export function parseAutoPasteRequest(value:unknown):{session_id:string;request_
 export function parseAutoPasteSnapshot(value:unknown):AutoPasteSnapshot|null {
   if(typeof value!=="object"||value===null||Array.isArray(value))return null;
   const v=value as Record<string,unknown>;
-  if(Object.keys(v).sort().join(",")!=="clip_id,clipboard,eligible,enabled,input,operation_id,phase,reason,request_id,revision,session_id")return null;
+  const keys = Object.keys(v).sort().join(",");
+  const legacyKeys = "clip_id,clipboard,eligible,enabled,input,operation_id,phase,reason,request_id,revision,session_id";
+  const editorKeys = "clip_id,clipboard,editor_result,eligible,enabled,input,operation_id,phase,reason,request_id,revision,session_id";
+  if(keys !== legacyKeys && keys !== editorKeys)return null;
   if(typeof v.revision!=="string"||!/^(0|[1-9][0-9]*)$/.test(v.revision)||BigInt(v.revision)>18446744073709551615n)return null;
   if(typeof v.enabled!=="boolean"||typeof v.eligible!=="boolean"||v.eligible&&!v.enabled)return null;
   if(!["idle","bound","running","terminal"].includes(v.phase as string)||!["not_written","written","changed","unknown"].includes(v.clipboard as string)||!["not_sent","zero","complete","partial","unknown"].includes(v.input as string))return null;
@@ -35,9 +39,17 @@ export function parseAutoPasteSnapshot(value:unknown):AutoPasteSnapshot|null {
   if(!active&&(v.operation_id!==null||v.request_id!==null||v.clip_id!==null||v.input!=="not_sent"||v.clipboard!=="not_written"))return null;
   if(v.eligible&&(v.phase!=="bound"||v.session_id===null))return null;
   if(["zero","complete","partial"].includes(v.input as string)&&v.clipboard!=="written")return null;
+  if(keys === editorKeys && (v.phase !== "terminal" || v.input !== "not_sent" ||
+    v.clipboard !== "not_written" || v.reason !== null ||
+    !["committed", "refused", "unknown"].includes(v.editor_result as string)))return null;
   return v as unknown as AutoPasteSnapshot;
 }
 export function autoPasteMessage(value:AutoPasteSnapshot):string {
+  switch (value.editor_result) {
+    case "committed": return "已回贴到原应用。";
+    case "refused": return "此次回贴未写入原应用。";
+    case "unknown": return "回贴结果不确定，请在原应用核对；不会自动重试。";
+  }
   if(value.input==="complete")return "已发送粘贴指令，请在目标应用确认。";
   if(value.input==="partial"||value.input==="unknown"||value.reason==="input_state_unknown")return "输入结果不确定，自动回贴已关闭；请检查按键状态，不会自动重试。";
   if(value.clipboard==="changed")return "剪贴板已变化，已取消回贴。";

@@ -138,5 +138,5 @@ pub fn get_auto_paste_state_v1(window:tauri::WebviewWindow,panel:tauri::State<'_
 pub async fn request_auto_paste_v1(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,runtime:tauri::State<'_,Arc<HostRuntime>>,request:serde_json::Value)->ContractResult<crate::auto_paste::Snapshot>{
     authorize_panel(&window)?;let request=crate::auto_paste::parse_request(&request)?;
     let panel=panel.inner().clone();let runtime=runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move||panel.auto_paste.request(&panel,runtime,&request.session_id,&request.request_id,&request.clip_id)).await.map_err(|_|join_failed())?
+    tauri::async_runtime::spawn_blocking(move||panel.auto_paste.request(&panel,runtime,&request)).await.map_err(|_|join_failed())?
 }

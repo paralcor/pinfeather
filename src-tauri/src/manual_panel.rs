@@ -2,6 +2,7 @@
 use std::sync::{Mutex,Arc,Condvar,atomic::{AtomicBool,Ordering}};
 use crate::contracts::{ContractError,ContractResult,ErrorCode};
 use crate::native_ime_gate::{Presentation,PresentPermit};
+use crate::auto_paste::editor::broker::{EditorPairing, windows::{observe_editor, ObservedEditor}};
 use serde::Serialize;
 use std::time::Instant;
 #[derive(Debug,Clone,Serialize)]
@@ -22,11 +23,11 @@ impl PanelSessions {
     pub fn new(available:bool)->Self{Self{state:Mutex::new(State{revision:0,session:None,phase:if available{Phase::Hidden}else{Phase::Unavailable},hotkey:"not_started".into(),error:if available{None}else{Some("快捷面板创建失败，主窗口仍可使用。".into())},live:Arc::new(AtomicBool::new(false)),auto:None}),changed:Condvar::new()}}
     pub fn snapshot(&self)->PanelSnapshot{self.state.lock().unwrap_or_else(|e|e.into_inner()).snapshot()}
     pub fn hotkey(&self,status:&str,error:Option<String>,window:&dyn PanelWindow){let snapshot={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.hotkey=status.into();s.error=error;s.revision+=1;s.snapshot()};let _=window.publish(&snapshot);}
-    pub fn open(&self,window:&dyn PanelWindow)->ContractResult<PanelSnapshot>{self.open_with(window,None)}
-    pub(crate) fn open_auto(&self,window:&dyn PanelWindow,auto:Arc<Presentation>)->ContractResult<PanelSnapshot>{self.open_with(window,Some(auto))}
-    fn open_with(&self,window:&dyn PanelWindow,auto:Option<Arc<Presentation>>)->ContractResult<PanelSnapshot>{
+    pub fn open(&self,window:&dyn PanelWindow)->ContractResult<PanelSnapshot>{self.open_with(window,None,None)}
+    pub(crate) fn open_auto(&self,window:&dyn PanelWindow,auto:Arc<Presentation>)->ContractResult<PanelSnapshot>{self.open_with(window,Some(auto),None)}
+    fn open_with(&self,window:&dyn PanelWindow,auto:Option<Arc<Presentation>>,expected_revision:Option<u64>)->ContractResult<PanelSnapshot>{
         let(snapshot,live,retired)={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
-            if matches!(s.phase,Phase::Stopping|Phase::Unavailable){return Err(denied());}
+            if matches!(s.phase,Phase::Stopping|Phase::Unavailable)||expected_revision.is_some_and(|r|r!=s.revision){return Err(denied());}
             let id=uuid::Uuid::new_v4().simple().to_string();if auto.as_ref().is_some_and(|p|!p.bind_panel(&id)){return Err(denied());}
             s.revoke();let retired=s.auto.take();s.auto=auto;s.live=Arc::new(AtomicBool::new(true));s.session=Some(id);s.phase=Phase::Waiting;s.error=None;s.revision+=1;(s.snapshot(),s.live.clone(),retired)};
         drop(retired);self.changed.notify_all();let id=snapshot.session_id.as_deref().unwrap();
@@ -34,6 +35,10 @@ impl PanelSessions {
         if !self.current(id,&live){return Err(denied());}
         if let Err(error)=window.publish(&snapshot){return Err(self.fail_current(id,&live,error,window));}
         if !self.current(id,&live){return Err(denied());}Ok(snapshot)
+    }
+    fn observation_revision(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        (!matches!(state.phase, Phase::Stopping | Phase::Unavailable)).then_some(state.revision)
     }
     pub fn ready(&self,session:&str,window:&dyn PanelWindow)->ContractResult<PanelSnapshot>{self.present(session,window,None)}
     pub(crate) fn present_auto(&self,session:&str,window:&dyn PanelWindow,permit:&PresentPermit)->ContractResult<PanelSnapshot>{self.present(session,window,Some(permit))}
@@ -105,6 +110,12 @@ pub struct PanelHost {
     pub window:TauriPanelWindow,
     pub hotkey:Mutex<Option<crate::platform::hotkey::HotkeyOwner>>,
     dispatch_pending:std::sync::atomic::AtomicBool,
+    editor_observation: Option<EditorPairing>,
+}
+
+enum HotkeyCapture {
+    Desktop(Option<crate::auto_paste::Observation>),
+    Editor(Option<(u64, ObservedEditor)>),
 }
 fn measured_hotkey_admission(host:&crate::measurement::MeasureHost,ticks:Vec<u64>,pending:&std::sync::atomic::AtomicBool)->(bool,Option<(String,u64)>){
     use std::sync::atomic::Ordering;
@@ -113,10 +124,48 @@ fn measured_hotkey_admission(host:&crate::measurement::MeasureHost,ticks:Vec<u64
     (!busy,accepted)
 }
 impl PanelHost {
-    pub fn new(handle:tauri::AppHandle,available:bool,auto_paste:bool)->Self{Self{auto_paste:crate::auto_paste_host::Host::new(auto_paste),auto_hiding:std::sync::atomic::AtomicBool::new(false),sessions:PanelSessions::new(available),window:TauriPanelWindow(handle),hotkey:Mutex::new(None),dispatch_pending:std::sync::atomic::AtomicBool::new(false)}}
-    pub fn open_manual(&self)->ContractResult<PanelSnapshot>{self.auto_paste.cancel();self.auto_hiding.store(false,std::sync::atomic::Ordering::Release);let snapshot=self.sessions.open(&self.window)?;if let Some(id)=&snapshot.session_id{let retired=self.sessions.bind_waiting(id,||self.auto_paste.coordinator.bind_deferred(id,None))?;drop(retired);}Ok(snapshot)}
+    pub fn new(handle:tauri::AppHandle,available:bool,auto_paste:bool)->Self{Self{auto_paste:crate::auto_paste_host::Host::new(auto_paste),auto_hiding:std::sync::atomic::AtomicBool::new(false),sessions:PanelSessions::new(available),window:TauriPanelWindow(handle),hotkey:Mutex::new(None),dispatch_pending:std::sync::atomic::AtomicBool::new(false),editor_observation:None}}
+    pub(crate) fn with_editor_observation(mut self, pairing: Option<EditorPairing>) -> Self {
+        self.editor_observation = pairing;
+        self
+    }
+    pub fn open_manual(&self)->ContractResult<PanelSnapshot>{self.auto_paste.cancel();self.open_copy_panel(None)}
+
+    fn open_copy_panel(&self, expected_revision: Option<u64>) -> ContractResult<PanelSnapshot> {
+        self.auto_hiding.store(false, Ordering::Release);
+        let snapshot = self.sessions.open_with(&self.window, None, expected_revision)?;
+        if let Some(id) = &snapshot.session_id {
+            let retired = self.sessions.bind_waiting(id, || self.auto_paste.coordinator.bind_deferred(id, None))?;
+            drop(retired);
+        }
+        Ok(snapshot)
+    }
     pub fn dismiss(&self){self.auto_paste.cancel();self.sessions.dismiss(&self.window);}
     fn capture_target(&self)->Option<crate::auto_paste::Observation>{use tauri::Manager;let deadline=Instant::now()+std::time::Duration::from_secs(2);let hwnd=self.window.0.get_webview_window("quick-panel").and_then(|w|w.hwnd().ok()).map(|h|h.0 as usize)?;self.auto_paste.capture(hwnd,deadline)}
+    fn capture_hotkey(&self) -> HotkeyCapture {
+        let Some(pairing) = &self.editor_observation else {
+            return HotkeyCapture::Desktop(self.capture_target());
+        };
+        let captured = self.sessions.observation_revision().and_then(|revision| {
+            let live = || self.sessions.observation_revision() == Some(revision);
+            observe_editor(pairing, &live).ok().map(|editor| (revision, editor))
+        });
+        HotkeyCapture::Editor(captured)
+    }
+
+    fn open_after_capture(&self, capture: HotkeyCapture) -> ContractResult<PanelSnapshot> {
+        match capture {
+            HotkeyCapture::Desktop(observation) => self.open_hotkey(observation),
+            HotkeyCapture::Editor(observed) => {
+                let (revision, editor) = observed.ok_or_else(denied)?;
+                if !editor.still_foreground() {
+                    return Err(denied());
+                }
+                // The handshake is closed. This session exposes the copy-only panel.
+                self.open_copy_panel(Some(revision))
+            }
+        }
+    }
     fn open_hotkey(&self,observation:Option<crate::auto_paste::Observation>)->ContractResult<PanelSnapshot>{
         let enabled=self.auto_paste.coordinator.snapshot().enabled;
         if enabled&&(observation.is_none()||!self.auto_paste.binding_valid()){return Err(denied());}
@@ -143,7 +192,7 @@ impl PanelHost {
         if let Some(measurement)=self.window.0.try_state::<crate::measurement::Measurement>(){if measurement.0.is_some(){self.start_measured_hotkey(measurement.inner().clone());return;}}
         use std::sync::{Arc,atomic::Ordering};let weak=Arc::downgrade(self);let report=weak.clone();
         let(owner,result)=crate::platform::hotkey::HotkeyOwner::start(Box::new(crate::platform::hotkey::WindowsHotkey),Arc::new(move||{
-            if let Some(panel)=weak.upgrade(){if panel.dispatch_pending.swap(true,Ordering::AcqRel){return;}let observation=panel.capture_target();let target=panel.clone();if panel.window.0.run_on_main_thread(move||{if target.open_hotkey(observation).is_err(){target.sessions.hotkey("ready",Some("原目标未取得回贴资格，请从主窗口打开面板浏览或复制。".into()),&target.window);}target.dispatch_pending.store(false,Ordering::Release);}).is_err(){panel.dispatch_pending.store(false,Ordering::Release);panel.sessions.hotkey("failed",Some("快捷键派发失败，可使用主窗口入口。".into()),&panel.window);}}
+            if let Some(panel)=weak.upgrade(){if panel.dispatch_pending.swap(true,Ordering::AcqRel){return;}let capture=panel.capture_hotkey();let target=panel.clone();if panel.window.0.run_on_main_thread(move||{if target.open_after_capture(capture).is_err(){target.sessions.hotkey("ready",Some("原目标未取得回贴资格，请从主窗口打开面板浏览或复制。".into()),&target.window);}target.dispatch_pending.store(false,Ordering::Release);}).is_err(){panel.dispatch_pending.store(false,Ordering::Release);panel.sessions.hotkey("failed",Some("快捷键派发失败，可使用主窗口入口。".into()),&panel.window);}}
         }),Arc::new(move|error|{if let Some(panel)=report.upgrade(){panel.sessions.hotkey("failed",Some(error),&panel.window);}}));
         *self.hotkey.lock().unwrap_or_else(|e|e.into_inner())=Some(owner);
         self.sessions.hotkey(if result.is_ok(){"ready"}else{"failed"},result.err(),&self.window);
@@ -154,8 +203,8 @@ impl PanelHost {
             if let Some(panel)=weak.upgrade(){
                 let Some(host)=&measurement.0 else{return;};let(dispatch,accepted)=measured_hotkey_admission(host,ticks,&panel.dispatch_pending);
                 if !dispatch{return;}
-                let observation=panel.capture_target();let target=panel.clone();let m=measurement.clone();
-                if panel.window.0.run_on_main_thread(move||{match target.open_hotkey(observation){Ok(snapshot)=>{if let(Some(host),Some(session),Some((attempt,tick)))=(&m.0,snapshot.session_id,accepted){if host.panel_open(&attempt,tick,session).is_err(){m.invalidate_window("quick-panel","open_failed");}}},Err(_)=>m.invalidate_window("quick-panel","open_failed")};target.dispatch_pending.store(false,Ordering::Release);}).is_err(){panel.dispatch_pending.store(false,Ordering::Release);measurement.invalidate_window("quick-panel","dispatch_failed");panel.sessions.hotkey("failed",Some("快捷键派发失败，可使用主窗口入口。".into()),&panel.window);}
+                let capture=panel.capture_hotkey();let target=panel.clone();let m=measurement.clone();
+                if panel.window.0.run_on_main_thread(move||{match target.open_after_capture(capture){Ok(snapshot)=>{if let(Some(host),Some(session),Some((attempt,tick)))=(&m.0,snapshot.session_id,accepted){if host.panel_open(&attempt,tick,session).is_err(){m.invalidate_window("quick-panel","open_failed");}}},Err(_)=>m.invalidate_window("quick-panel","open_failed")};target.dispatch_pending.store(false,Ordering::Release);}).is_err(){panel.dispatch_pending.store(false,Ordering::Release);measurement.invalidate_window("quick-panel","dispatch_failed");panel.sessions.hotkey("failed",Some("快捷键派发失败，可使用主窗口入口。".into()),&panel.window);}
             }
         }),Arc::new(move|error|{failures.fail();if let Some(panel)=report.upgrade(){panel.sessions.hotkey("failed",Some(error),&panel.window);}}));
         *self.hotkey.lock().unwrap_or_else(|e|e.into_inner())=Some(owner);self.sessions.hotkey(if result.is_ok(){"ready"}else{"failed"},result.err(),&self.window);
@@ -210,6 +259,23 @@ mod tests {
         fn show(&self)->Result<(),String>{self.shown.fetch_add(1,Ordering::SeqCst);if self.fail.load(Ordering::SeqCst)==2{Err("show failed".into())}else{Ok(())}}
         fn focus(&self)->Result<(),String>{self.focused.fetch_add(1,Ordering::SeqCst);if self.fail.load(Ordering::SeqCst)==3{Err("focus failed".into())}else{Ok(())}}
         fn publish(&self,_:&PanelSnapshot)->Result<(),String>{if self.fail.load(Ordering::SeqCst)==4{Err("publish failed".into())}else{Ok(())}}
+    }
+    #[test]
+    fn manual_panel_editor_observation_recognizes_only_the_current_revision() {
+        let panel = PanelSessions::new(true);
+        let window = Window::default();
+        let attempt = panel.observation_revision().unwrap();
+        let first = panel.open_with(&window, None, Some(attempt)).unwrap();
+        assert!(panel.open_with(&window, None, Some(attempt)).is_err());
+        assert_eq!(panel.snapshot().session_id, first.session_id);
+        assert!(panel.auto_presentation(first.session_id.as_deref().unwrap()).unwrap().is_none());
+        assert_eq!(window.shown.load(Ordering::SeqCst), 0);
+        panel.ready(first.session_id.as_deref().unwrap(), &window).unwrap();
+        let pending = panel.observation_revision().unwrap();
+        panel.seal();
+        assert_eq!(panel.observation_revision(), None);
+        assert!(panel.open_with(&window, None, Some(pending)).is_err());
+        assert_eq!(window.shown.load(Ordering::SeqCst), 1);
     }
     fn native_ime_auto()->(crate::native_ime_gate::Source,Arc<Presentation>){
         struct Watch;impl crate::auto_paste::TargetValidity for Watch{fn valid(&self)->bool{true}}

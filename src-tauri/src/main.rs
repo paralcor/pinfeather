@@ -14,6 +14,11 @@ fn main() {
         Ok(pinfeather_lib::config::LaunchMode::AutoPasteEventDiagnostic) => {
             if pinfeather_lib::platform::auto_paste::event_diagnostic_entry().is_err(){std::process::exit(2);}
         }
+        Ok(pinfeather_lib::config::LaunchMode::EditorNativeHost(args)) => {
+            if !pinfeather_lib::run_editor_native_host(args) {
+                std::process::exit(2);
+            }
+        }
         Ok(pinfeather_lib::config::LaunchMode::Host(args)) => {
             pinfeather_lib::run(args);
         }

@@ -21,6 +21,19 @@ pub mod focus_evidence;
 
 use config::HostArgs;
 
+#[doc(hidden)]
+pub fn run_editor_native_host(args: [String; 2]) -> bool {
+    #[cfg(windows)]
+    {
+        auto_paste::editor::broker::windows::handoff::run(args).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        false
+    }
+}
+
 /// 导航允许范围：本地应用协议与（仅调试构建）明确的 Vite 开发源，不开放任意远程源。
 /// 应用源仅接受默认端口，防止同主机其它端口的本地服务被当作应用导航目标。
 fn navigation_allowed(url: &tauri::Url, allow_dev_origin: bool) -> bool {
@@ -153,7 +166,9 @@ pub fn run(args: HostArgs) {
             .on_navigation(|url| navigation_allowed(url, cfg!(debug_assertions)))
             .build()?;
             let quick=build_quick_panel(app,webview_dir,measurement.script());
-            let panel=std::sync::Arc::new(manual_panel::PanelHost::new(app.handle().clone(),quick.is_ok(),args.enable_auto_paste_p1));
+            let panel = manual_panel::PanelHost::new(app.handle().clone(), quick.is_ok(), args.enable_auto_paste_p1)
+                .with_editor_observation(args.editor_observation);
+            let panel = std::sync::Arc::new(panel);
             app.manage(panel.clone());
             if let Ok(quick)=quick {
                 let p=panel.clone();

@@ -59,6 +59,7 @@ pub struct HistoryManagementResult { pub items:u64, pub deleted:u64, pub backup_
 
 enum Query {
     AutoCopy(i64,u32,Arc<crate::auto_paste::Cancellation>,Arc<WritePermit>,SyncSender<Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>>),
+    EditorText(i64, Arc<crate::auto_paste::Cancellation>, SyncSender<ContractResult<String>>),
     Manage(HistoryManagement,PathBuf,Instant,SyncSender<ContractResult<HistoryManagementResult>>),
     List(ListClipsRequest,SyncSender<ContractResult<ListClipsResult>>),
     Copy(i64,Instant,WritePermit,SyncSender<WriteReply>),
@@ -316,6 +317,18 @@ impl HostRuntime {
         let request=parse_get_clip_text_request(&serde_json::json!({"request_id":request.request_id,"clip_id":request.clip_id,"offset":request.offset}))?;
         if self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).stopping{return Err(ContractError::new(ErrorCode::Busy,"runtime is stopping"));}
         let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::Text(request,tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();rx.recv_timeout(Duration::from_secs(5)).map_err(|_|ContractError::new(ErrorCode::Timeout,"history query timed out"))?
+    }
+    pub(crate) fn read_editor_paste_text(&self, clip: &str, cancel: &Arc<crate::auto_paste::Cancellation>) -> ContractResult<String> {
+        let request = parse_copy_clip_text_request(&serde_json::json!({"request_id":"editor-paste","clip_id":clip}))?;
+        if self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).stopping || !cancel.valid() {
+            return Err(ContractError::new(ErrorCode::TargetChanged, "editor paste no longer active"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.queries.try_send(Query::EditorText(positive_id_as_i64(&request.clip_id), cancel.clone(), tx))
+            .map_err(|_| ContractError::new(ErrorCode::Busy, "history query queue is full"))?;
+        self.shared.wake.notify_all();
+        rx.recv_timeout(cancel.deadline().saturating_duration_since(Instant::now()))
+            .map_err(|_| ContractError::new(ErrorCode::Timeout, "editor text read timed out"))?
     }
     /// Internal Rust entry only; the WebView has no arbitrary write command.
     pub fn write_stored_text(&self,clip_id:i64)->ContractResult<u64>{
@@ -584,6 +597,14 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
             }
             Ok(Query::List(request,reply))=>{let _=reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s|s.list_recent(&request)));}
             Ok(Query::Text(request,reply))=>{let _=reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s|s.get_clip_text(&request)));}
+            Ok(Query::EditorText(id, cancel, reply)) => {
+                let result = if cancel.valid() {
+                    store.as_ref().ok_or_else(unavailable).and_then(|s| s.editor_paste_text(id))
+                } else {
+                    Err(ContractError::new(ErrorCode::TargetChanged, "editor paste no longer active"))
+                };
+                let _ = reply.send(result);
+            }
             Ok(Query::Copy(id,deadline,permit,reply))=>{
                 let result=execute_copy(shared,store,id,deadline);
                 drop(permit);let _=reply.send(result);shared.wake.notify_all();

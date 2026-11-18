@@ -46,7 +46,12 @@ pub struct Snapshot {
     pub session_id: Option<String>, pub request_id: Option<String>, pub clip_id: Option<String>,
     pub operation_id: Option<String>, pub phase: String,
     pub clipboard: ClipboardFact, pub input: InputFact, pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_result: Option<EditorResult>,
 }
+pub(crate) mod editor;
+pub use editor::EditorResult;
+pub(crate) use editor::EditorTarget;
 #[derive(serde::Serialize)]
 struct AttemptDiagnostic {
     schema:u8,kind:&'static str,stage:&'static str,
@@ -140,7 +145,12 @@ pub trait Ports: Send + Sync {
     fn ready_to_send(&self, target: &Target, cancel: &Cancellation) -> bool;
     fn send(&self) -> u32;
 }
-struct State { snapshot: Snapshot, target: Option<Target>, cancel: Option<Arc<Cancellation>>, stopping: bool, disabled: bool, revision: u64 }
+enum BoundTarget {
+    Native(Target),
+    #[cfg_attr(not(all(test, feature = "test-fixtures")), allow(dead_code))]
+    Editor,
+}
+struct State { snapshot: Snapshot, target: Option<BoundTarget>, cancel: Option<Arc<Cancellation>>, stopping: bool, disabled: bool, editor_uncertain: bool, revision: u64 }
 pub struct Coordinator { state: Mutex<State>, send_gate: Mutex<()>, clock:Arc<dyn Clock> }
 pub struct Operation {target:Target,cancel:Arc<Cancellation>,operation:Option<String>,session:String,clip:String,baseline:Option<u32>}
 impl Coordinator {
@@ -148,7 +158,7 @@ impl Coordinator {
         Self::with_clock(enabled,Arc::new(RealClock))
     }
     pub fn with_clock(enabled:bool,clock:Arc<dyn Clock>)->Self {
-        Self {state:Mutex::new(State {snapshot: Snapshot {revision:"0".into(),enabled,eligible:false,session_id:None,request_id:None,clip_id:None,operation_id:None,phase:"idle".into(),clipboard:ClipboardFact::NotWritten,input:InputFact::NotSent,reason:None},target:None,cancel:None,stopping:false,disabled:false,revision:0}),send_gate:Mutex::new(()),clock}
+        Self {state:Mutex::new(State {snapshot: Snapshot {revision:"0".into(),enabled,eligible:false,session_id:None,request_id:None,clip_id:None,operation_id:None,phase:"idle".into(),clipboard:ClipboardFact::NotWritten,input:InputFact::NotSent,reason:None,editor_result:None},target:None,cancel:None,stopping:false,disabled:false,editor_uncertain:false,revision:0}),send_gate:Mutex::new(()),clock}
     }
     pub fn snapshot(&self) -> Snapshot {self.state.lock().unwrap_or_else(|e|e.into_inner()).snapshot.clone()}
     pub fn running_valid(&self,session:&str)->bool{let s=self.state.lock().unwrap_or_else(|e|e.into_inner());!s.stopping&&s.snapshot.session_id.as_deref()==Some(session)&&s.snapshot.phase=="running"&&s.cancel.as_ref().is_some_and(|c|c.valid())}
@@ -156,14 +166,27 @@ impl Coordinator {
         drop(self.bind_deferred(session,observation));
     }
     pub(crate) fn bind_deferred(&self, session: &str, observation: Option<Observation>)->Option<Arc<Cancellation>> {
+        let target = observation.filter(Observation::eligible).map(|o| BoundTarget::Native(o.target));
+        self.bind_target(session, target)
+    }
+    #[cfg(all(test, feature = "test-fixtures"))]
+    pub(crate) fn bind_editor_fixture(&self, session: &str) {
+        drop(self.bind_target(session, Some(BoundTarget::Editor)));
+    }
+    fn bind_target(&self, session: &str, target: Option<BoundTarget>) -> Option<Arc<Cancellation>> {
         let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
         let retired=s.cancel.take();if let Some(c)=&retired{c.cancel();}
-        let eligible=s.snapshot.enabled && !s.stopping && !s.disabled && observation.as_ref().is_some_and(Observation::eligible);
-        s.target=observation.filter(|_|eligible).map(|o|o.target);
+        let available = match &target {
+            Some(BoundTarget::Native(_)) => true,
+            Some(BoundTarget::Editor) => !s.editor_uncertain,
+            None => false,
+        };
+        let eligible=s.snapshot.enabled && !s.stopping && !s.disabled && available;
+        s.target=target.filter(|_|eligible);
         s.snapshot.session_id=Some(session.into());s.snapshot.eligible=eligible;
         s.snapshot.request_id=None;s.snapshot.clip_id=None;s.snapshot.operation_id=None;
-        s.snapshot.phase="bound".into();s.snapshot.clipboard=ClipboardFact::NotWritten;s.snapshot.input=InputFact::NotSent;
+        s.snapshot.phase="bound".into();s.snapshot.clipboard=ClipboardFact::NotWritten;s.snapshot.input=InputFact::NotSent;s.snapshot.editor_result=None;
         s.snapshot.reason=if s.disabled{Some("input_state_unknown".into())}else{(!eligible).then(||"permission_unknown".into())};s.bump();
         drop(s);drop(_send);retired
     }
@@ -185,14 +208,20 @@ impl Coordinator {
         self.run(operation,ports)
     }
     pub fn admit(&self,session:&str,request:&str,clip:&str,baseline:Option<u32>)->Option<Operation> {
-            let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
-            if s.snapshot.session_id.as_deref()!=Some(session) || !s.snapshot.eligible || s.stopping || s.disabled || s.snapshot.operation_id.is_some(){return None;}
-            let target=s.target.clone().expect("eligible target");
-            let cancel=Arc::new(Cancellation{cancelled:AtomicBool::new(false),deadline:self.clock.now()+Duration::from_secs(3),clock:self.clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()});
-            s.cancel=Some(cancel.clone());s.snapshot.eligible=false;s.snapshot.phase="running".into();
-            s.snapshot.request_id=Some(request.into());s.snapshot.clip_id=Some(clip.into());
-            s.snapshot.operation_id=Some(uuid::Uuid::new_v4().simple().to_string());s.snapshot.reason=None;s.bump();
-            Some(Operation{target,cancel,operation:s.snapshot.operation_id.clone(),session:session.into(),clip:clip.into(),baseline})
+        let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        let Some(BoundTarget::Native(target)) = &s.target else { return None; };
+        let target = target.clone();
+        let (cancel, operation) = self.begin_attempt(&mut s, session, request, clip)?;
+        Some(Operation{target,cancel,operation:Some(operation),session:session.into(),clip:clip.into(),baseline})
+    }
+    fn begin_attempt(&self, s: &mut State, session: &str, request: &str, clip: &str) -> Option<(Arc<Cancellation>, String)> {
+        if s.snapshot.session_id.as_deref()!=Some(session) || !s.snapshot.eligible || s.stopping || s.disabled || s.snapshot.operation_id.is_some(){return None;}
+        let cancel=Arc::new(Cancellation{cancelled:AtomicBool::new(false),deadline:self.clock.now()+Duration::from_secs(3),clock:self.clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()});
+        s.cancel=Some(cancel.clone());s.snapshot.eligible=false;s.snapshot.phase="running".into();
+        s.snapshot.request_id=Some(request.into());s.snapshot.clip_id=Some(clip.into());
+        let operation = uuid::Uuid::new_v4().simple().to_string();
+        s.snapshot.operation_id=Some(operation.clone());s.snapshot.reason=None;s.bump();
+        Some((cancel, operation))
     }
     pub fn run(&self,operation:Operation,ports:&dyn Ports)->Snapshot {
         self.run_with_diagnostic(operation,ports,AttemptDiagnostic::write_stderr)

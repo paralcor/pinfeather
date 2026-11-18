@@ -1,6 +1,31 @@
 import {expect,it} from "vitest";
 import fixture from "../../tests/fixtures/contracts/auto_paste_v1.json";
 import {parseAutoPasteRequest,parseAutoPasteSnapshot,autoPasteMessage} from "./auto-paste";
+
+it("accepts only correlated terminal editor results without native write or input facts", () => {
+  const terminal = {
+    ...fixture.default, enabled: true, session_id: "a".repeat(32), request_id: "paste-1",
+    clip_id: "1", operation_id: "b".repeat(32), phase: "terminal",
+  };
+  for (const [editor_result, message] of [
+    ["committed", "已回贴到原应用。"],
+    ["refused", "此次回贴未写入原应用。"],
+    ["unknown", "回贴结果不确定，请在原应用核对；不会自动重试。"],
+  ]) {
+    const value = parseAutoPasteSnapshot({...terminal, editor_result});
+    expect(value).not.toBeNull();
+    expect(autoPasteMessage(value!)).toBe(message);
+  }
+  for (const extra of [
+    {editor_result: "invented"}, {editor_result: null},
+    {editor_result: "committed", clipboard: "written"},
+    {editor_result: "committed", input: "complete"},
+    {editor_result: "committed", phase: "running"},
+    {editor_result: "committed", operation_id: null},
+  ]) {
+    expect(parseAutoPasteSnapshot({...terminal, ...extra})).toBeNull();
+  }
+});
 it("strictly shares V1 requests with the Rust parser",()=>{for(const c of fixture.requests)expect(parseAutoPasteRequest(c.value)!==null).toBe(c.valid);});
 it("strictly parses host states and independent clipboard/input facts",()=>{for(const c of fixture.states)expect(parseAutoPasteSnapshot(c.value)!==null).toBe(c.valid);});
 it("never claims that input delivery proves insertion",()=>{for(const c of fixture.states.filter(c=>c.valid)){const value=parseAutoPasteSnapshot(c.value)!;expect(autoPasteMessage(value)).not.toContain("粘贴成功");}});
