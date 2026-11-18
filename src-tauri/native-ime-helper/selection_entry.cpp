@@ -179,7 +179,11 @@ int run(const Grant& g,DriverOps& ops){
                             if(!boundary()){revoked=true;break;}
                             auto state=core->snapshot();if(state.phase==selection::Phase::Revoked){revoked=true;break;}
                             auto relation=ops.poll();if(!boundary()){revoked=true;break;}
-                            if(relation==Relation::Other||relation==Relation::Error){identity=Identity::Mismatch;away=Identity::Mismatch;core->cancel();rejected=true;break;}
+                            if(relation==Relation::Other||relation==Relation::Error){
+                                identity=relation==Relation::Error?Identity::Error:Identity::Mismatch;
+                                away=identity;
+                                core->cancel();rejected=true;break;
+                            }
                             if(!is_away&&relation==Relation::Away){
                                 if(!core->away()){revoked=true;break;}away=Identity::Matched;auto r=core->snapshot();if(r.phase!=selection::Phase::Away){revoked=true;break;}
                                 is_away=true;if(!record("away",r)){rejected=true;break;}

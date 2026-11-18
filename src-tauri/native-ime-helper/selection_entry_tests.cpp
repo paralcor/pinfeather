@@ -1,6 +1,7 @@
 #define PF_SELECTION_ENTRY_TESTS
 #include "selection_entry.cpp"
 #include <functional>
+#include <sstream>
 #include <stdexcept>
 
 namespace {
@@ -39,6 +40,44 @@ struct Fake:DriverOps,selection::Ops {
     bool finish()override{++finishes;return finish_ok;}
 };
 int execute(Fake& f,Mode mode=Mode::Roundtrip){int code=run(grant(mode),f);check(f.releases==1,"one owner releases driver resources");check(validate_output(f.output,config(),mode,unsigned(code)),"producer output satisfies shared strict consumer");return code;}
+void check_route_rejection(Relation relation, const char* classification, bool was_away, bool clean = true) {
+    Fake f;
+    f.route = {relation, Relation::Original};
+    if (was_away) f.route.insert(f.route.begin(), Relation::Away);
+    f.finish_ok = clean;
+
+    check(execute(f) == (clean ? 1 : 2), "route rejection exit reflects cleanup");
+    check(f.polls == (was_away ? 2u : 1u) && f.compares == 0, "route rejection stops polling and comparison");
+    if (clean) check(f.unsubs == 3 && f.finishes == 1, "route rejection releases all subscriptions");
+
+    std::istringstream records(f.output);
+    std::string line;
+    auto read_record = [&]() {
+        Json row;
+        check(std::getline(records, line) && Parser(line).parse(row), "expected metadata record");
+        return row;
+    };
+    check(str(read_record(), "stage", "captured"), "capture precedes route rejection");
+    if (was_away) check(str(read_record(), "stage", "away"), "away precedes route rejection");
+
+    auto rejected = read_record();
+    check(str(rejected, "stage", "rejected"), "route ends in rejection");
+    check(str(rejected, "identity", classification) && str(rejected, "away_identity", classification),
+          "rejected record preserves route classification");
+    const auto* core = get(rejected, "core", Json::Object);
+    check(core && str(*core, "reason", "cancelled"), "route rejection cancels the candidate");
+
+    auto stopped = read_record();
+    check(str(stopped, "stage", clean ? "stopped" : "retained_unknown"), "cleanup stage reflects the result");
+    check(str(stopped, "identity", classification) && str(stopped, "away_identity", classification),
+          "cleanup record preserves route classification");
+    auto terminal = read_record();
+    bool cleanup_confirmed = false;
+    check(str(terminal, "trial_outcome", "rejected") &&
+          flag(terminal, "cleanup_confirmed", cleanup_confirmed) && cleanup_confirmed == clean,
+          "terminal rejects and reports only confirmed cleanup");
+    check(!std::getline(records, line), "no records follow the terminal");
+}
 std::string replace_once(std::string s,const std::string& a,const std::string& b){auto p=s.find(a);check(p!=s.npos,"negative fixture anchor");s.replace(p,a.size(),b);return s;}
 using Test=std::pair<const char*,std::function<void()>>;
 std::vector<Test> tests(){return {
@@ -57,8 +96,9 @@ std::vector<Test> tests(){return {
     {"wrong_container",[]{Fake f;f.belongs=false;check(execute(f)==1&&!f.compares,"range membership must hold");}},
     {"capture_callback",[]{Fake f;f.dirty_capture=true;check(execute(f)==1&&!f.compares,"callback during capture prevents initial candidate");}},
     {"no_away_no_compare",[]{Fake f;f.route={Relation::Original};f.cancel_at=1250;check(execute(f)==0&&!f.compares&&f.output.find("\"trial_outcome\":\"revoked\"")!=f.output.npos,"returning without away never compares");}},
-    {"wrong_away",[]{Fake f;f.route={Relation::Other};check(execute(f)==1&&!f.compares,"unbound window rejects before comparison");}},
-    {"instance_lost_while_away",[]{Fake f;f.route={Relation::Away,Relation::Error};check(execute(f)==1&&!f.compares,"lost original or away instance rejects");}},
+    {"wrong_away",[]{for(bool was_away:{false,true})check_route_rejection(Relation::Other,"mismatch",was_away);}},
+    {"instance_lost_while_away",[]{for(bool was_away:{false,true})check_route_rejection(Relation::Error,"error",was_away);}},
+    {"route_rejection_cleanup_unknown",[]{check_route_rejection(Relation::Error,"error",false,false);}},
     {"away_api_failure",[]{Fake f;f.away_ok=false;check(execute(f)==0&&!f.compares,"failed expected-away check revokes");}},
     {"dirty_then_equal",[]{Fake f;f.dirty_poll=1;check(execute(f)==0&&!f.compares&&f.output.find("\"candidate_consistent\":true")==f.output.npos,"dirty history cannot be restored by equal endpoints");}},
     {"callback_during_compare",[]{Fake f;f.dirty_compare=true;check(execute(f)==0&&f.compares==1&&f.output.find("\"candidate_consistent\":true")==f.output.npos,"callback wins before comparison publication");}},
