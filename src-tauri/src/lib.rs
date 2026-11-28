@@ -174,8 +174,8 @@ pub fn run(args: HostArgs) {
                 let p=panel.clone();
                 let m=measurement.clone();
                 quick.on_window_event(move|event|match event{
-                    tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();p.dismiss();},
-                    tauri::WindowEvent::Focused(false)=>{if !p.auto_hiding.load(std::sync::atomic::Ordering::Acquire)&&p.sessions.presentation_active()&&p.window.0.get_webview_window("quick-panel").and_then(|w|w.is_focused().ok())==Some(false){p.dismiss();}},
+                    tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();p.dismiss_from(manual_panel::HideCause::WindowClose);},
+                    tauri::WindowEvent::Focused(false)=>{if !p.auto_hiding.load(std::sync::atomic::Ordering::Acquire)&&p.sessions.presentation_active()&&p.window.0.get_webview_window("quick-panel").and_then(|w|w.is_focused().ok())==Some(false){p.dismiss_from(manual_panel::HideCause::FocusLoss);}},
                     tauri::WindowEvent::Destroyed=>{m.invalidate_window("quick-panel","destroyed");let _=p.stop();},
                     _=>{},
                 });

@@ -3,6 +3,7 @@ mod process;
 mod trace;
 mod startup;
 pub use startup::ChildFailure;
+pub(crate) use trace::{RestoreTiming, WinEventTiming};
 pub(crate) mod instance;
 pub(crate) mod permission;
 pub(crate) mod monitor;
@@ -27,7 +28,11 @@ impl Start {
 struct Ready {schema:u8,kind:String,generation:String,nonce:String}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stop {schema:u8,kind:String,generation:String,nonce:String}
+struct Stop {
+    schema:u8,kind:String,generation:String,nonce:String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    return_timing:Option<serde_json::Value>,
+}
 #[derive(Clone,Serialize,Deserialize,Debug,PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
@@ -41,8 +46,22 @@ impl Evidence {
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Final {schema:u8,kind:String,generation:String,nonce:String,evidence:Evidence,unsubscribed:bool,trace:trace::Trace}
-impl Final {fn valid(&self)->bool{self.schema==2&&self.kind=="focus_evidence_final"&&token(&self.generation)&&token(&self.nonce)&&self.trace.valid(&self.evidence)}}
+struct Final {
+    schema:u8,kind:String,generation:String,nonce:String,evidence:Evidence,unsubscribed:bool,trace:trace::Trace,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    return_phase:Option<serde_json::Value>,
+}
+impl Final {
+    fn valid(&self)->bool{self.schema==2&&self.kind=="focus_evidence_final"&&token(&self.generation)&&token(&self.nonce)&&self.trace.valid(&self.evidence)}
+
+    fn return_phase(&self, timing: RestoreTiming) -> Option<trace::PhaseEvidence> {
+        if !self.unsubscribed {
+            return None;
+        }
+        let phase: trace::PhaseEvidence = serde_json::from_value(self.return_phase.clone()?).ok()?;
+        phase.valid(&self.trace, timing).then_some(phase)
+    }
+}
 fn decode<T:serde::de::DeserializeOwned>(bytes:&[u8],limit:usize)->Result<T,&'static str>{
     if bytes.len()>limit||bytes.last()!=Some(&b'\n')||bytes[..bytes.len()-1].contains(&b'\n'){return Err("invalid_frame");}
     serde_json::from_slice(bytes).map_err(|_|"invalid_frame")
@@ -61,14 +80,26 @@ struct RawRow {sequence:u64,source:u32,relation:u32,control_type:u32,reserved:u3
 #[repr(C)]
 struct Raw {facts:RawFacts,schema:u32,row_count:u32,callback_count:u64,rows:[RawRow;64]}
 impl Default for Raw {fn default()->Self{Self{facts:RawFacts::default(),schema:0,row_count:0,callback_count:0,rows:[RawRow::default();64]}}}
-unsafe extern "C" {fn pf_focus_start_v2(pid:u32,product_pid:u32,runtime:*const i32,len:u32,failure:*mut u32)->*mut std::ffi::c_void;fn pf_focus_stop_v2(owner:*mut std::ffi::c_void,out:*mut Raw);}
+unsafe extern "C" {
+    #[cfg(all(test,feature="test-fixtures"))]
+    fn pf_focus_start_v2(pid:u32,product_pid:u32,runtime:*const i32,len:u32,failure:*mut u32)->*mut std::ffi::c_void;
+    fn pf_focus_start_timed(pid:u32,product_pid:u32,runtime:*const i32,len:u32,failure:*mut u32)->*mut std::ffi::c_void;
+    fn pf_focus_stop_timed(owner:*mut std::ffi::c_void,out:*mut Raw,ticks:*mut u64);
+}
 
-pub struct Owner {process:process::Process,start:Start,ready:bool,invalidated:bool,pub evidence:Evidence,pub cleanup:Cleanup,pub(crate) callback_trace:Option<trace::Trace>,startup_failure:Option<startup::Failure>}
+pub struct Owner {
+    process:process::Process,start:Start,ready:bool,invalidated:bool,pub evidence:Evidence,pub cleanup:Cleanup,
+    pub(crate) callback_trace:Option<trace::Trace>,startup_failure:Option<startup::Failure>,
+    restore_timing:Option<RestoreTiming>,return_phase:Option<trace::PhaseEvidence>,
+}
 impl Owner {
     pub(crate) fn prepare(target:&crate::auto_paste::Target,generation:&str,deadline:Instant,permission:&permission::Permission,args:&crate::config::SessionCheckArgs)->Result<Self,Self>{
         let mut command=std::process::Command::new(std::env::current_exe().unwrap_or_default());command.arg(CHILD_FLAG);
         let mut start=Self::start(target,generation,deadline);start.nonce=permission.nonce.clone();start.parent_created=permission.parent_created;start.permission_sha256=permission.fingerprint.clone();start.grant_file=args.grant_file.clone();start.profile_dir=args.profile_dir.clone();
-        Self::prepare_start(&mut command,start,deadline,true)
+        Self::prepare_start(&mut command,start,deadline,true).map(|mut owner| {
+            owner.restore_timing = Some(RestoreTiming::default());
+            owner
+        })
     }
     #[cfg(test)]
     fn prepare_command(command:&mut std::process::Command,target:&crate::auto_paste::Target,generation:&str,deadline:Instant)->Result<Self,Self>{
@@ -77,7 +108,7 @@ impl Owner {
     fn start(target:&crate::auto_paste::Target,generation:&str,deadline:Instant)->Start{Start{schema:2,kind:"focus_evidence_start".into(),generation:generation.into(),nonce:uuid::Uuid::new_v4().simple().to_string(),job_confirmed:true,global_cache:true,pid:target.pid,product_pid:std::process::id(),parent_created:0,permission_sha256:String::new(),grant_file:Default::default(),profile_dir:Default::default(),runtime:target.control.clone(),budget_ms:deadline.saturating_duration_since(Instant::now()).as_millis().min(1000) as u32}}
     fn prepare_start(command:&mut std::process::Command,start:Start,deadline:Instant,named:bool)->Result<Self,Self>{
         let name=process::job_name(&start.nonce);let process=process::Process::spawn_named(command,if named{Some(&name)}else{None});
-        let mut owner=Self{process,start,ready:false,invalidated:false,evidence:Evidence::default(),cleanup:Cleanup::default(),callback_trace:None,startup_failure:None};
+        let mut owner=Self{process,start,ready:false,invalidated:false,evidence:Evidence::default(),cleanup:Cleanup::default(),callback_trace:None,startup_failure:None,restore_timing:None,return_phase:None};
         let mut stage=startup::Stage::StartValidation;
         let result=(||{
             if !owner.start.valid(){return Err("invalid_start");}
@@ -97,6 +128,62 @@ impl Owner {
         }}
     }
     pub fn invalidate(&mut self){self.invalidated=true;if self.cleanup.terminal!="not_started"{self.evidence.result="unknown".into();self.evidence.quality="unknown".into();}}
+    pub(crate) fn restore_timing(&mut self) -> Option<&mut RestoreTiming> {
+        self.restore_timing.as_mut()
+    }
+
+    pub(crate) fn emit_return_phase(&self) {
+        #[derive(Serialize)]
+        struct Diagnostic<'a> {
+            schema: u8,
+            kind: &'static str,
+            generation: &'a str,
+            coverage: &'static str,
+            authorizes_paste: bool,
+            #[serde(flatten)]
+            phase: trace::PhaseEvidence,
+        }
+        if self.restore_timing.is_none() {
+            return;
+        }
+        let phase = if self.invalidated {
+            trace::PhaseEvidence::default()
+        } else {
+            self.return_phase.unwrap_or_default()
+        };
+        let report = Diagnostic {
+            schema: 1,
+            kind: "focus_evidence_return_phase",
+            generation: &self.start.generation,
+            coverage: "not_proven",
+            authorizes_paste: false,
+            phase,
+        };
+        if let Ok(line) = encode(&report, 512) {
+            let _ = std::io::stderr().lock().write_all(&line);
+        }
+    }
+
+    pub(crate) fn emit_win_event_phase(&self, snapshot: WinEventTiming) {
+        let Some(timing) = self.restore_timing else { return };
+        if self.invalidated || self.cleanup.terminal != "closed_confirmed" {
+            return;
+        }
+        let report = serde_json::json!({
+            "schema": 1,
+            "kind": "focus_evidence_win_event_phase",
+            "generation": self.start.generation,
+            "scope": "through_watch_stop",
+            "activation_path": timing.activation_path(),
+            "pairing": "unpaired",
+            "authorizes_paste": false,
+            "win_event": trace::WinEventPhase::classify(snapshot, timing),
+        });
+        if let Ok(line) = encode(&report, 512) {
+            let _ = std::io::stderr().lock().write_all(&line);
+        }
+    }
+
     pub fn close(&mut self,deadline:Instant){
         if self.cleanup.terminal=="retained_blocked"{
             if self.process.abort_reap(deadline){self.cleanup.terminal="aborted_reaped".into();self.cleanup.owned_resources_closed=true;}
@@ -106,10 +193,12 @@ impl Owner {
         let graceful=deadline.checked_sub(Duration::from_millis(100)).unwrap_or(deadline);
         let normal=(||{
             if !self.ready{return Err("not_ready");}
-            self.process.write(&encode(&Stop{schema:2,kind:"focus_evidence_stop".into(),generation:self.start.generation.clone(),nonce:self.start.nonce.clone()},256)?)?;
+            let return_timing = self.restore_timing.and_then(|timing| serde_json::to_value(timing).ok());
+            self.process.write(&encode(&Stop{schema:2,kind:"focus_evidence_stop".into(),generation:self.start.generation.clone(),nonce:self.start.nonce.clone(),return_timing},256)?)?;
             self.process.close_input();let b=self.process.line(graceful,FINAL_LIMIT)?;let f:Final=decode(&b,FINAL_LIMIT)?;
             if !f.valid()||f.generation!=self.start.generation||f.nonce!=self.start.nonce{return Err("invalid_final");}
             if !self.process.exited_clean(graceful){return Err("not_closed");}
+            self.return_phase = self.restore_timing.and_then(|timing| f.return_phase(timing));
             self.evidence=f.evidence;self.callback_trace=Some(f.trace);Ok(f.unsubscribed)
         })();
         let unsub=normal==Ok(true);let closed=if normal.is_ok(){true}else{self.process.abort_reap(deadline)};
@@ -124,17 +213,23 @@ pub fn child_entry()->Result<(),ChildFailure>{
     let mut input=std::io::stdin().lock();let mut bytes=Vec::new();
     read_line(&mut input,&mut bytes,1536).map_err(|_|ChildFailure::StartFrame)?;
     let (s,owner)=register_start(&bytes,process::in_job(),permission::Permission::child,|s|{
-        let mut failure=9;let ptr=unsafe{pf_focus_start_v2(s.pid,s.product_pid,s.runtime.as_ptr(),s.runtime.len() as u32,&mut failure)};
+        let mut failure=9;let ptr=unsafe{pf_focus_start_timed(s.pid,s.product_pid,s.runtime.as_ptr(),s.runtime.len() as u32,&mut failure)};
         if ptr.is_null(){Err(ChildFailure::from_native(failure))}else{Ok(ptr)}
     })?;let owner=owner?;
     let ready=Ready{schema:2,kind:"focus_evidence_ready".into(),generation:s.generation.clone(),nonce:s.nonce.clone()};
     let mut output=std::io::stdout().lock();
     let result=(||{output.write_all(&encode(&ready,256).map_err(|_|ChildFailure::ReadyWrite)?).map_err(|_|ChildFailure::ReadyWrite)?;output.flush().map_err(|_|ChildFailure::ReadyWrite)?;
         admit_stop(&mut input,&s).map_err(|_|ChildFailure::StopRejected)})();
-    let mut raw=Raw::default();unsafe{pf_focus_stop_v2(owner,&mut raw);}
-    result?;
+    let mut raw=Raw::default();
+    let mut ticks = [0; 64];
+    unsafe{pf_focus_stop_timed(owner,&mut raw,ticks.as_mut_ptr());}
+    let stop = result?;
     let trace=trace::Trace::from_raw(&raw).map_err(|_|ChildFailure::TraceInvalid)?;let evidence=raw_evidence(&raw.facts);
-    let final_frame=Final{schema:2,kind:"focus_evidence_final".into(),generation:s.generation,nonce:s.nonce,evidence,unsubscribed:raw.facts.unsubscribed==1,trace};
+    let unsubscribed = raw.facts.unsubscribed == 1;
+    let return_phase = stop.return_timing
+        .and_then(|value| serde_json::from_value::<RestoreTiming>(value).ok())
+        .and_then(|timing| serde_json::to_value(trace::PhaseEvidence::classify(&trace, timing, &ticks, unsubscribed)).ok());
+    let final_frame=Final{schema:2,kind:"focus_evidence_final".into(),generation:s.generation,nonce:s.nonce,evidence,unsubscribed,trace,return_phase};
     if !final_frame.valid(){return Err(ChildFailure::TraceInvalid);}
     output.write_all(&encode(&final_frame,FINAL_LIMIT).map_err(|_|ChildFailure::FinalWrite)?).map_err(|_|ChildFailure::FinalWrite)?;output.flush().map_err(|_|ChildFailure::FinalWrite)
 }
@@ -143,7 +238,7 @@ fn register_start<T>(bytes:&[u8],job:bool,authorize:impl FnOnce(&Start)->Result<
 #[cfg(test)]
 fn admit_start(bytes:&[u8],job:bool)->Result<Start,ChildFailure>{admit_start_with(bytes,job,permission::Permission::child)}
 fn admit_start_with(bytes:&[u8],job:bool,authorize:impl FnOnce(&Start)->Result<(),&'static str>)->Result<Start,ChildFailure>{let s:Start=decode(bytes,1536).map_err(|_|ChildFailure::StartFrame)?;if !s.valid(){return Err(ChildFailure::StartInvalid);}if !job{return Err(ChildFailure::JobRequired);}authorize(&s).map_err(|_|ChildFailure::PermissionRejected)?;Ok(s)}
-fn admit_stop(input:&mut impl Read,s:&Start)->Result<(),&'static str>{let mut bytes=Vec::new();read_line(input,&mut bytes,256)?;let stop:Stop=decode(&bytes,256)?;if stop.schema!=2||stop.kind!="focus_evidence_stop"||stop.generation!=s.generation||stop.nonce!=s.nonce{return Err("invalid_stop");}let mut tail=[0];if input.read(&mut tail).map_err(|_|"pipe_failed")?!=0{return Err("trailing_input");}Ok(())}
+fn admit_stop(input:&mut impl Read,s:&Start)->Result<Stop,&'static str>{let mut bytes=Vec::new();read_line(input,&mut bytes,256)?;let stop:Stop=decode(&bytes,256)?;if stop.schema!=2||stop.kind!="focus_evidence_stop"||stop.generation!=s.generation||stop.nonce!=s.nonce{return Err("invalid_stop");}let mut tail=[0];if input.read(&mut tail).map_err(|_|"pipe_failed")?!=0{return Err("trailing_input");}Ok(stop)}
 fn read_line(input:&mut impl Read,out:&mut Vec<u8>,limit:usize)->Result<(),&'static str>{loop{let mut b=[0];if input.read(&mut b).map_err(|_|"pipe_failed")?!=1{return Err("pipe_eof");}out.push(b[0]);if out.len()>limit{return Err("pipe_overflow");}if b[0]==b'\n'{return Ok(());}}}
 
 #[cfg(test)]pub(crate) mod tests;

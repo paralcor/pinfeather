@@ -12,7 +12,7 @@
 
 // Separate from the original WinEvent and policy adapter. Cached primitives only.
 namespace {
-struct Cached { int kind=0; LONG type=0; std::vector<LONG> runtime; unsigned long long sequence=0; };
+struct Cached { int kind=0; LONG type=0; std::vector<LONG> runtime; unsigned long long sequence=0, tick=0; };
 struct Reader { virtual HRESULT get(PROPERTYID id, VARIANT* out)=0; virtual ~Reader()=default; };
 struct ElementReader:Reader { IUIAutomationElement* element; explicit ElementReader(IUIAutomationElement* e):element(e){} HRESULT get(PROPERTYID id,VARIANT* out) override {return element->GetCachedPropertyValueEx(id,TRUE,out);} };
 bool integer(Reader& reader,PROPERTYID id,LONG& value) {VARIANT v;VariantInit(&v);HRESULT hr=reader.get(id,&v);bool ok=SUCCEEDED(hr)&&v.vt==VT_I4;if(ok)value=v.lVal;VariantClear(&v);return ok;}
@@ -30,9 +30,10 @@ struct State {
     std::atomic<unsigned> admission{0};std::atomic<bool> quality{true},recording{false};std::atomic<unsigned long long> sequence{0};
     std::mutex gate;LONG pid,product_pid;std::vector<LONG> bound;unsigned long long expected=1;size_t bytes=0;std::deque<Cached> queue;
     bool initial=false,equal=false,different=false,unavailable=false,returned=false,product=false,target=false,other=false,unknown=false;
-    State(LONG p,const LONG* ids,size_t n,LONG product=0):pid(p),product_pid(product),bound(ids,ids+n){}
+    const bool timing;
+    State(LONG p,const LONG* ids,size_t n,LONG product=0,bool timing_enabled=false):pid(p),product_pid(product),bound(ids,ids+n),timing(timing_enabled){}
     void invalidate(){unsigned old=admission.load();while(!(old&1)&&!admission.compare_exchange_weak(old,old|3)){} }
-    void callback(Reader& reader) {
+    void callback(Reader& reader, unsigned long long tick=0) {
         unsigned long long seq;
         {std::unique_lock<std::mutex> lock(gate,std::try_to_lock);if(!lock.owns_lock()){invalidate();return;}
         if((admission.load(std::memory_order_acquire)&1))return;
@@ -42,7 +43,7 @@ struct State {
         std::unique_lock<std::mutex> lock(gate,std::try_to_lock);if(!lock.owns_lock()){invalidate();return;}
         if((admission.load()&1))return;
         if(seq!=expected||queue.size()>=64||bytes+sizeof(Cached)+c.runtime.size()*sizeof(LONG)>32768){quality=false;admission.fetch_or(1);return;}
-        c.sequence=seq;++expected;bytes+=sizeof(Cached)+c.runtime.size()*sizeof(LONG);queue.push_back(std::move(c));
+        c.sequence=seq;c.tick=tick;++expected;bytes+=sizeof(Cached)+c.runtime.size()*sizeof(LONG);queue.push_back(std::move(c));
     }
     void seal(){std::lock_guard<std::mutex> lock(gate);admission.fetch_or(1);}
     bool arm(){std::lock_guard<std::mutex> lock(gate);if(admission.load(std::memory_order_acquire)!=0)return false;recording.store(true,std::memory_order_release);return admission.load(std::memory_order_acquire)==0;}
@@ -57,8 +58,14 @@ public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out) override {if(!out)return E_POINTER;*out=nullptr;if(iid==IID_IUnknown||iid==__uuidof(IUIAutomationFocusChangedEventHandler)){*out=this;AddRef();return S_OK;}return E_NOINTERFACE;}
     ULONG STDMETHODCALLTYPE AddRef() override{return ++refs;}
     ULONG STDMETHODCALLTYPE Release() override{ULONG n=--refs;if(!n)delete this;return n;}
-    void cached(Reader& reader){try{state->callback(reader);}catch(...){state->invalidate();}}
-    HRESULT STDMETHODCALLTYPE HandleFocusChangedEvent(IUIAutomationElement* sender) override {if(sender){ElementReader reader(sender);cached(reader);}else{state->invalidate();}return S_OK;}
+    void cached(Reader& reader,unsigned long long tick=0){try{state->callback(reader,tick);}catch(...){state->invalidate();}}
+    HRESULT STDMETHODCALLTYPE HandleFocusChangedEvent(IUIAutomationElement* sender) override {
+        LARGE_INTEGER tick{};
+        const bool measured=state->timing&&QueryPerformanceCounter(&tick)&&tick.QuadPart>0;
+        if(sender){ElementReader reader(sender);cached(reader,measured?static_cast<unsigned long long>(tick.QuadPart):0);}
+        else{state->invalidate();}
+        return S_OK;
+    }
 };
 struct Owner{IUIAutomation* uia=nullptr;IUIAutomationCacheRequest* cache=nullptr;Handler* handler=nullptr;std::shared_ptr<State> state;bool subscribed=false;};
 void release(Owner* o){if(o->handler)o->handler->Release();if(o->cache)o->cache->Release();if(o->uia)o->uia->Release();delete o;CoUninitialize();}
@@ -69,10 +76,12 @@ struct RawTrace {Raw facts;unsigned schema,row_count;unsigned long long callback
 static_assert(sizeof(Raw)==40&&sizeof(TraceRow)==24&&alignof(TraceRow)==8&&sizeof(RawTrace)==1592&&alignof(RawTrace)==8,"trace ABI size");
 static_assert(offsetof(RawTrace,schema)==40&&offsetof(RawTrace,row_count)==44&&offsetof(RawTrace,callback_count)==48&&offsetof(RawTrace,rows)==56&&offsetof(TraceRow,source)==8&&offsetof(TraceRow,reserved)==20,"trace ABI offsets");
 unsigned control_type(LONG type){switch(type){case UIA_EditControlTypeId:return 2;case UIA_DocumentControlTypeId:return 3;case UIA_PaneControlTypeId:return 4;case UIA_GroupControlTypeId:return 5;case UIA_WindowControlTypeId:return 6;default:return 7;}}
-void snapshot(State& s,bool unsubscribed,RawTrace* out){
+void snapshot(State& s,bool unsubscribed,RawTrace* out,unsigned long long* ticks=nullptr){
     // seal and summarize precede this snapshot; admitted in-flight readers cannot append.
     std::lock_guard<std::mutex> lock(s.gate);*out={};out->facts={s.initial,s.equal,s.different,s.unavailable,s.returned,s.product,s.other,s.unknown,s.quality.load(),unsubscribed};out->schema=1;out->callback_count=s.sequence.load();
-    for(const auto& c:s.queue){auto& row=out->rows[out->row_count++];row.sequence=c.sequence;row.source=c.kind==3?2:c.kind;
+    for(const auto& c:s.queue){
+        if(ticks)ticks[out->row_count]=c.tick;
+        auto& row=out->rows[out->row_count++];row.sequence=c.sequence;row.source=c.kind==3?2:c.kind;
         if(c.kind==1||c.kind==4){row.relation=1;row.control_type=1;}
         else if(c.kind==2){row.relation=c.runtime==s.bound?2:3;row.control_type=control_type(c.type);}
     }
@@ -90,12 +99,12 @@ HRESULT start_observation(State& s,unsigned& failure,Subscribe subscribe,Initial
     if(SUCCEEDED(hr)){failure=ready_status(s);if(failure)hr=E_FAIL;}
     return hr;
 }
-extern "C" void* pf_focus_start_v2(unsigned pid,unsigned product_pid,const int* runtime,unsigned count,unsigned* failure) {
+static void* start_focus(unsigned pid,unsigned product_pid,const int* runtime,unsigned count,unsigned* failure,bool timing) {
     if(!failure)return nullptr;*failure=1;
     if(!pid||!runtime||count<1||count>64)return nullptr;
     *failure=2;
     if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)))return nullptr;
-    Owner* o=new Owner;o->state=std::make_shared<State>((LONG)pid,(const LONG*)runtime,count,(LONG)product_pid);
+    Owner* o=new Owner;o->state=std::make_shared<State>((LONG)pid,(const LONG*)runtime,count,(LONG)product_pid,timing);
     *failure=3;
     HRESULT hr=CoCreateInstance(CLSID_CUIAutomation,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&o->uia));
     if(SUCCEEDED(hr)){*failure=4;hr=o->uia->CreateCacheRequest(&o->cache);}
@@ -114,9 +123,21 @@ extern "C" void* pf_focus_start_v2(unsigned pid,unsigned product_pid,const int* 
     });
     if(FAILED(hr)){o->state->seal();if(o->subscribed)o->uia->RemoveFocusChangedEventHandler(o->handler);release(o);return nullptr;}return o;
 }
-extern "C" void pf_focus_stop_v2(void* ptr,RawTrace* out){
+extern "C" void* pf_focus_start_v2(unsigned pid,unsigned product_pid,const int* runtime,unsigned count,unsigned* failure) {
+    return start_focus(pid,product_pid,runtime,count,failure,false);
+}
+
+extern "C" void* pf_focus_start_timed(unsigned pid,unsigned product_pid,const int* runtime,unsigned count,unsigned* failure) {
+    return start_focus(pid,product_pid,runtime,count,failure,true);
+}
+
+extern "C" void pf_focus_stop_timed(void* ptr,RawTrace* out,unsigned long long* ticks){
     Owner* o=(Owner*)ptr;if(!o||!out)return;o->state->seal();HRESULT hr=o->uia->RemoveFocusChangedEventHandler(o->handler);o->state->summarize();auto& s=*o->state;
-    snapshot(s,SUCCEEDED(hr),out);release(o);
+    snapshot(s,SUCCEEDED(hr),out,ticks);release(o);
+}
+
+extern "C" void pf_focus_stop_v2(void* ptr,RawTrace* out){
+    pf_focus_stop_timed(ptr,out,nullptr);
 }
 #ifdef PF_TEST_FIXTURES
 namespace {
@@ -167,6 +188,22 @@ extern "C" void pf_focus_fake_trace(unsigned which,RawTrace* out){
         else if(which==5){s.callback(r);r.pid=8;s.callback(r);r.pid=10;s.callback(r);r.shape=1;s.callback(r);}
     }
     s.seal();s.summarize();snapshot(s,true,out);
+}
+extern "C" void pf_focus_fake_timed_snapshot(RawTrace* out,unsigned long long* ticks){
+    LONG id=9;
+    State s(7,&id,1,8,true);
+    s.initial=true;
+    s.arm();
+    FakeReader r;
+    s.callback(r,90);
+    r.runtime=10;
+    s.callback(r,150);
+    r.runtime=9;
+    s.callback(r,210);
+    s.seal();
+    s.callback(r,300);
+    s.summarize();
+    snapshot(s,true,out,ticks);
 }
 extern "C" unsigned pf_focus_fake_start(unsigned which){
     LONG id=9;State s(7,&id,1,8);FakeReader r;

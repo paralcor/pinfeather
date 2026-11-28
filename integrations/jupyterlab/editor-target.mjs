@@ -150,5 +150,5 @@ export function captureEditorTarget(widget, grant) {
       sameSelection([end, end], selectionOffsets(doc))
       ? "committed" : "unknown";
   }
-  return Object.freeze({commit, readResult, dispose});
+  return Object.freeze({verifyReturn: () => ready("return"), commit, readResult, dispose});
 }

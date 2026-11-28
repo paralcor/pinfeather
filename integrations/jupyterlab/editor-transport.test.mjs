@@ -8,12 +8,13 @@ const operation_id = "3".repeat(32);
 const frame = (kind, extra = {}) => ({version:1, kind, binding, session, operation_id, ...extra});
 const result = (value) => frame("result", {result:value});
 
-function fixture(commit = () => ({operation_id, result:"committed"})) {
+function fixture(commit = () => ({operation_id, result:"committed"}), canReturn = true) {
   const effects = [];
   let live = true;
   const receiver = createEditorReceiver({
     binding, session, connected: () => live,
     target: {
+      verifyReturn() { effects.push("verified return"); return canReturn; },
       commit(request) { effects.push(request); return commit(request); },
       dispose() { effects.push("disposed"); },
     },
@@ -32,6 +33,30 @@ test("collects the full Unicode body before an explicit finish and remembers its
   assert.equal(receiver.accept(frame("finish")), null);
   assert.deepEqual(effects.filter(value => value !== "disposed"),
     [{session, operation_id, text:"中\n🪶"}]);
+});
+
+test("return verification reports the original target without calling commit", () => {
+  for (const canReturn of [true, false]) {
+    const {receiver, effects} = fixture(undefined, canReturn);
+    const request = {version:1,kind:"verify_return",binding,session};
+    assert.deepEqual(receiver.accept(request), {...request,kind:"return_result",result:canReturn ? "ready" : "refused"});
+    assert.deepEqual(effects, canReturn ? ["verified return"] : ["verified return", "disposed"]);
+    assert.equal(receiver.accept(request), null);
+    assert.equal(receiver.accept(frame("start", {byte_length:3})), null);
+    assert.equal(receiver.accept(frame("chunk", {index:0, text:"abc"})), null);
+    assert.equal(receiver.accept(frame("finish")), null);
+    assert.deepEqual(effects, ["verified return", "disposed"]);
+  }
+});
+
+test("return verification with an extra field or during assembly closes without reading the editor", () => {
+  const request = {version:1,kind:"verify_return",binding,session};
+  for (const afterStart of [true, false]) {
+    const {receiver, effects} = fixture();
+    if (afterStart) receiver.accept(frame("start", {byte_length:3}));
+    assert.equal(receiver.accept(afterStart ? request : {...request, text:"abc"}), null);
+    assert.deepEqual(effects, ["disposed"]);
+  }
 });
 
 test("wrong binding, operation, ordering, or declared size prevent all writes", () => {

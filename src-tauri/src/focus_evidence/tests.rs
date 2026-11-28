@@ -42,7 +42,7 @@ fn target()->crate::auto_paste::Target{crate::auto_paste::Target{window:1,focus:
     let s=start();let b=encode(&s,1536).unwrap();assert!(admit_start(&b,false).is_err());assert!(admit_start_with(&b,true,|_|Ok(())).is_ok());
     let mut old=s.clone();old.schema=1;assert!(admit_start_with(&encode(&old,1536).unwrap(),true,|_|Ok(())).is_err());
     let mut no_auth=s.clone();no_auth.global_cache=false;assert!(admit_start(&encode(&no_auth,1536).unwrap(),true).is_err());
-    let mut stop=Stop{schema:2,kind:"focus_evidence_stop".into(),generation:s.generation.clone(),nonce:s.nonce.clone()};let b=encode(&stop,256).unwrap();assert!(admit_stop(&mut &b[..],&s).is_ok());let mut duplicate=b.clone();duplicate.extend(&b);assert!(admit_stop(&mut &duplicate[..],&s).is_err());assert!(admit_stop(&mut &b""[..],&s).is_err());stop.schema=1;assert!(admit_stop(&mut &encode(&stop,256).unwrap()[..],&s).is_err());
+    let mut stop=Stop{schema:2,kind:"focus_evidence_stop".into(),generation:s.generation.clone(),nonce:s.nonce.clone(),return_timing:None};let b=encode(&stop,256).unwrap();assert!(admit_stop(&mut &b[..],&s).is_ok());let mut duplicate=b.clone();duplicate.extend(&b);assert!(admit_stop(&mut &duplicate[..],&s).is_err());assert!(admit_stop(&mut &b""[..],&s).is_err());stop.schema=1;assert!(admit_stop(&mut &encode(&stop,256).unwrap()[..],&s).is_err());
 }
 #[test]fn focus_real_job_pipes_normal_and_faulted_child_cleanup(){
     for mode in ["normal","zero","fragmented","coalesced","max_final","old_schema","old_final","old_nonce","stale_final","conflict","duplicate_ready","early_final","duplicate_final","trailing","no_close","hang","overflow","final_overflow","stdout_full","stderr","stderr_full","eof","final_eof"]{
@@ -68,6 +68,74 @@ fn trace_final()->serde_json::Value{serde_json::json!({"schema":2,"kind":"focus_
         {"sequence":"2","source":"target","runtime_relation":"different","control_type":"other"},
         {"sequence":"3","source":"target","runtime_relation":"equal","control_type":"edit"}],"coverage":"not_proven","pairing":"unpaired","authorizes_paste":false}})}
 fn valid_final(value:&serde_json::Value)->bool{let mut b=serde_json::to_vec(value).unwrap();b.push(b'\n');decode::<Final>(&b,16384).is_ok_and(|f|f.valid())}
+#[test]
+fn focus_return_phase_addition_preserves_base_frames_and_checks_phase_counts() {
+    use trace::Marker;
+
+    let s = start();
+    let timing = RestoreTiming {
+        activation: Marker::Tick(i64::MAX as u64 - 10),
+        confirmed: Marker::Tick(i64::MAX as u64),
+    };
+    let mut stop = Stop {
+        schema: 2,
+        kind: "focus_evidence_stop".into(),
+        generation: s.generation.clone(),
+        nonce: s.nonce.clone(),
+        return_timing: Some(serde_json::to_value(timing).unwrap()),
+    };
+    let admitted = admit_stop(&mut &encode(&stop, 256).unwrap()[..], &s).unwrap();
+    assert!(serde_json::from_value::<RestoreTiming>(admitted.return_timing.unwrap()).is_ok());
+    stop.return_timing = Some(serde_json::json!("invalid supplemental measurement"));
+    let admitted = admit_stop(&mut &encode(&stop, 256).unwrap()[..], &s).unwrap();
+    assert!(serde_json::from_value::<RestoreTiming>(admitted.return_timing.unwrap()).is_err());
+
+    let base = trace_final();
+    let mut frame: Final = serde_json::from_value(base.clone()).unwrap();
+    assert!(frame.valid());
+    assert!(frame.return_phase(timing).is_none());
+    let mut ticks = [0; 64];
+    ticks[..3].copy_from_slice(&[100, i64::MAX as u64 - 5, i64::MAX as u64]);
+    let phase = trace::PhaseEvidence::classify(&frame.trace, timing, &ticks, true);
+    frame.return_phase = Some(serde_json::to_value(phase).unwrap());
+    assert_eq!(frame.return_phase(timing), Some(phase));
+    frame.unsubscribed = false;
+    assert!(frame.return_phase(timing).is_none());
+    frame.unsubscribed = true;
+    frame.return_phase.as_mut().unwrap()["original"]["before_activation"] = serde_json::json!(3);
+    assert!(frame.return_phase(timing).is_none());
+    frame.return_phase = Some(serde_json::json!(["malformed"]));
+    let frame: Final = decode(&encode(&frame, FINAL_LIMIT).unwrap(), FINAL_LIMIT).unwrap();
+    assert!(frame.valid());
+    assert!(frame.return_phase(timing).is_none());
+    assert_eq!(serde_json::to_value(frame.evidence).unwrap(), base["evidence"]);
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn focus_timed_native_snapshot_pairs_ticks_with_sealed_rows() {
+    use trace::Marker;
+
+    unsafe extern "C" {
+        fn pf_focus_fake_timed_snapshot(out: *mut Raw, ticks: *mut u64);
+    }
+    let mut raw = Raw::default();
+    let mut ticks = [0; 64];
+    unsafe { pf_focus_fake_timed_snapshot(&mut raw, ticks.as_mut_ptr()) };
+    assert_eq!(raw.row_count, 3);
+    assert_eq!(raw.callback_count, 3);
+    assert_eq!(&ticks[..4], &[90, 150, 210, 0]);
+
+    let trace = trace::Trace::from_raw(&raw).unwrap();
+    assert!(trace.valid(&raw_evidence(&raw.facts)));
+    let timing = RestoreTiming { activation: Marker::Tick(100), confirmed: Marker::Tick(200) };
+    let phase = trace::PhaseEvidence::classify(&trace, timing, &ticks, raw.facts.unsubscribed == 1);
+    assert_eq!(serde_json::to_value(phase).unwrap(), serde_json::json!({
+        "status": "classified",
+        "original": {"before_activation": 1, "during_restore": 0, "after_restore": 1, "ambiguous": 0},
+        "other_target": {"before_activation": 0, "during_restore": 1, "after_restore": 0, "ambiguous": 0},
+    }));
+}
 #[test]fn focus_trace_codec_accepts_order_and_unknown_partial_without_authority(){
     let good=trace_final();assert!(valid_final(&good));
     let mut partial=good.clone();partial["trace"]["quality"]=serde_json::json!("unknown");partial["trace"]["callback_count"]=serde_json::json!("18446744073709551615");partial["evidence"]["quality"]=serde_json::json!("unknown");partial["evidence"]["result"]=serde_json::json!("unknown");assert!(valid_final(&partial));

@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind, Read};
 
 pub(super) const VERSION: u8 = 1;
-const MAX_TEXT_BYTES: usize = MAX_TEXT_FORMAT_BYTES / 2 * 3;
+pub(super) const MAX_TEXT_BYTES: usize = MAX_TEXT_FORMAT_BYTES / 2 * 3;
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_OPERATION_FRAME: usize = MAX_MESSAGE_BYTES + 4;
+pub(super) const MAX_OPERATION_CHUNKS: u64 = MAX_TEXT_BYTES.div_ceil(MAX_TEXT_FRAME_BYTES - 3) as u64;
 const MAX_REPLY_BYTES: usize = 1024;
 pub(super) const MAX_CONTROL_FRAME: usize = MAX_REPLY_BYTES + 4;
 

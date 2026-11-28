@@ -2,6 +2,8 @@ use super::{AwaitHello, CaptureExpectation, EditorPairing, ForegroundWitness, Wi
 use std::{
     io,
     os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -20,30 +22,133 @@ use windows_sys::Win32::{
 };
 
 pub(crate) mod handoff;
+mod foreground;
+
+use foreground::ForegroundWatch;
+
+#[derive(Debug)]
+pub(crate) struct ReturnFailure {
+    stage: &'static str,
+    kind: io::ErrorKind,
+}
+
+impl ReturnFailure {
+    pub(crate) fn new(stage: &'static str, kind: io::ErrorKind) -> Self {
+        Self { stage, kind }
+    }
+
+    fn refused(stage: &'static str) -> Self {
+        Self::new(stage, io::ErrorKind::PermissionDenied)
+    }
+
+    pub(crate) fn report(result: Result<(), Self>) {
+        let status = match result {
+            Ok(()) => "ready",
+            Err(failure) => {
+                eprintln!("pinfeather editor return detail v1: {} {:?}", failure.stage, failure.kind);
+                if failure.kind == io::ErrorKind::TimedOut { "timed_out" } else { "refused" }
+            }
+        };
+        eprintln!("pinfeather editor return v1: {status}");
+    }
+}
 
 pub(crate) struct ObservedEditor {
     window: WindowIdentity,
     deadline: Instant,
+    watch: ForegroundWatch,
+    browser: Arc<Mutex<Option<handoff::BrowserObservation>>>,
+}
+
+impl Drop for ObservedEditor {
+    fn drop(&mut self) {
+        self.browser.lock().unwrap_or_else(|error| error.into_inner()).take();
+    }
 }
 
 impl ObservedEditor {
+    #[cfg(test)]
+    pub(crate) fn expired_fixture() -> Self {
+        Self {
+            window: WindowIdentity { hwnd: 1, pid: 1, thread_id: 1, process_created: 1 },
+            deadline: Instant::now(),
+            watch: ForegroundWatch::fixture(1, 2),
+            browser: Arc::new(Mutex::new(None)),
+        }
+    }
+
     pub(crate) fn still_foreground(&self) -> bool {
-        Instant::now() < self.deadline && foreground_edge() == Some(self.window)
+        Instant::now() < self.deadline && self.watch.before_panel() && foreground_edge() == Some(self.window)
+    }
+
+    pub(crate) fn begin_hide(&self) -> Result<(), ReturnFailure> {
+        if Instant::now() >= self.deadline {
+            return Err(ReturnFailure::refused("hide_lease_expired"));
+        }
+        self.watch.begin_hide(unsafe { GetForegroundWindow() } as usize)
+            .map_err(ReturnFailure::refused)
+    }
+
+    pub(crate) fn verify_return(self, live: &impl Fn() -> bool) -> Result<(), ReturnFailure> {
+        let deadline = self.deadline.min(Instant::now() + Duration::from_secs(2));
+        while !self.watch.returned() || !matches_foreground(self.window) {
+            if !live() {
+                return Err(ReturnFailure::new("panel_session_changed", io::ErrorKind::Interrupted));
+            }
+            if let Some(reason) = self.watch.rejection() {
+                return Err(ReturnFailure::new(reason, io::ErrorKind::Interrupted));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ReturnFailure::new("foreground_return_wait", io::ErrorKind::TimedOut));
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+        if !self.watch.drain_return(deadline) {
+            return Err(ReturnFailure::refused(self.watch.rejection().unwrap_or("before_request_foreground_unconfirmed")));
+        }
+        if !live() { return Err(ReturnFailure::refused("panel_session_changed")); }
+        if foreground_edge() != Some(self.window) {
+            return Err(ReturnFailure::refused("before_request_window_identity"));
+        }
+        let browser = self.browser.lock().unwrap_or_else(|error| error.into_inner()).take()
+            .ok_or_else(|| ReturnFailure::new("browser_connection_unavailable", io::ErrorKind::Interrupted))?;
+        browser.verify_return(deadline, &|| live() && self.watch.returned() && matches_foreground(self.window))?;
+        if !self.watch.drain_return(deadline) {
+            return Err(ReturnFailure::refused(self.watch.rejection().unwrap_or("after_reply_foreground_unconfirmed")));
+        }
+        if !live() { return Err(ReturnFailure::refused("panel_session_changed")); }
+        if foreground_edge() != Some(self.window) {
+            return Err(ReturnFailure::refused("after_reply_window_identity"));
+        }
+        if Instant::now() >= deadline {
+            return Err(ReturnFailure::refused("after_reply_deadline_expired"));
+        }
+        Ok(())
     }
 }
 
 pub(crate) fn observe_editor(
-    pairing: &EditorPairing, live: &impl Fn() -> bool,
+    pairing: &EditorPairing, panel: usize, live: &impl Fn() -> bool,
 ) -> io::Result<ObservedEditor> {
     let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let started = Instant::now();
+    let capture_deadline = started + Duration::from_secs(2);
+    let deadline = started + handoff::OBSERVATION_LEASE;
     let window = foreground_edge().ok_or_else(denied)?;
     let attempt = pairing.expect(window, uuid::Uuid::new_v4().simple().to_string(), deadline)
         .ok_or_else(denied)?;
-    let still_live = || live() && matches_foreground(window);
+    let browser = Arc::new(Mutex::new(None));
+    let owned = browser.clone();
+    let watch = ForegroundWatch::start(window.hwnd, panel, deadline, move || {
+        owned.lock().unwrap_or_else(|error| error.into_inner()).take();
+    })?;
+    let still_live = || live() && watch.before_panel() && matches_foreground(window) && Instant::now() < capture_deadline;
     let connection = handoff::Rendezvous::listen(attempt)?.accept_while(&still_live)?;
-    connection.observe(&still_live)?;
-    Ok(ObservedEditor { window, deadline })
+    let observed = connection.observe(capture_deadline, &still_live)?;
+    *browser.lock().unwrap_or_else(|error| error.into_inner()) = Some(observed);
+    let editor = ObservedEditor { window, deadline, watch, browser };
+    editor.still_foreground().then_some(editor).ok_or_else(denied)
 }
 
 fn open_window_process(pid: u32) -> Option<OwnedHandle> {

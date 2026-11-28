@@ -1,6 +1,6 @@
-use super::{arm, browser_pipe_pid, creation_time, pipe_server_pid, process_image, EdgeWindow};
+use super::{arm, browser_pipe_pid, creation_time, pipe_server_pid, process_image, EdgeWindow, ReturnFailure};
 use crate::auto_paste::editor::broker::{browser_launch, AwaitHello, CaptureExpectation};
-use crate::auto_paste::editor::transport::MAX_CONTROL_FRAME;
+use crate::auto_paste::editor::transport::{MAX_CONTROL_FRAME, MAX_OPERATION_FRAME};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
@@ -43,10 +43,12 @@ mod observation;
 const VERSION: u8 = 1;
 const OFFER_ACCEPTED: u8 = 1;
 const OBSERVE_EDITOR: u8 = 2;
+const OBSERVE_EDITOR_COMMIT: u8 = 3;
 const MAX_OFFER: usize = 512;
 const STARTUP: Duration = Duration::from_secs(2);
 const STANDBY: Duration = Duration::from_secs(60);
 const MAX_LIFETIME: Duration = Duration::from_secs(30);
+pub(super) const OBSERVATION_LEASE: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(10);
 const STANDBY_POLL: Duration = Duration::from_millis(100);
 const PIPE_CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
@@ -181,9 +183,11 @@ pub(crate) fn run(args: [String; 2]) -> io::Result<()> {
         let mut byte = 0;
         let mut received = 0;
         if unsafe { ReadFile(raw, &mut byte, 1, &mut received, null_mut()) } != 0 {
-            if accepted && received == 1 && byte == OBSERVE_EDITOR {
+            if accepted && received == 1 && matches!(byte, OBSERVE_EDITOR | OBSERVE_EDITOR_COMMIT) {
                 require_time(startup)?;
-                return observation::relay(pipe, input, output, startup, standby);
+                return observation::relay(
+                    pipe, input, output, startup, connected + OBSERVATION_LEASE, standby, byte == OBSERVE_EDITOR_COMMIT,
+                );
             }
             if accepted || received != 1 || byte != OFFER_ACCEPTED {
                 return Err(denied());
@@ -343,11 +347,22 @@ impl BrowserConnection {
         (self.input.as_handle(), self.output.as_handle())
     }
 
-    pub(crate) fn observe(mut self, live: &impl Fn() -> bool) -> io::Result<()> {
-        let deadline = self.expected.as_ref().ok_or_else(denied)?.deadline;
+    pub(super) fn observe(mut self, capture_deadline: Instant, live: &impl Fn() -> bool) -> io::Result<BrowserObservation> {
         let pipe = self.pipe.as_raw_handle();
         let armed = self.arm().ok_or_else(denied)?;
-        observation::observe(pipe, armed, deadline, live)
+        let check = observation::observe(pipe, armed, capture_deadline, live)?;
+        Ok(BrowserObservation { pipe: self.pipe, check })
+    }
+}
+
+pub(super) struct BrowserObservation {
+    pipe: OwnedHandle,
+    check: observation::ReturnCheck,
+}
+
+impl BrowserObservation {
+    pub(super) fn verify_return(self, deadline: Instant, live: &impl Fn() -> bool) -> Result<(), ReturnFailure> {
+        self.check.verify(self.pipe.as_raw_handle(), deadline, live)
     }
 }
 
@@ -428,9 +443,9 @@ fn create_local_pipe(name: &[u16]) -> io::Result<OwnedHandle> {
     owned(unsafe {
         CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1, MAX_CONTROL_FRAME as u32, MAX_CONTROL_FRAME as u32, 0, &security)
+            1, MAX_OPERATION_FRAME as u32, MAX_CONTROL_FRAME as u32, 0, &security)
     })
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

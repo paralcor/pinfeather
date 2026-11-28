@@ -91,7 +91,14 @@ pub async fn ready_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'
     let panel=panel.inner().clone();tauri::async_runtime::spawn_blocking(move||panel.ready_auto(session)).await.map_err(|_|join_failed())?
 }
 #[tauri::command]
-pub fn hide_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,request:serde_json::Value)->ContractResult<crate::manual_panel::PanelSnapshot>{authorize_panel(&window)?;let session=parse_panel_session(&request)?;{panel.auto_paste.cancel_session(&session);panel.sessions.hide(&session,&panel.window)}}
+pub async fn hide_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,request:serde_json::Value)->ContractResult<crate::manual_panel::PanelSnapshot>{
+    use crate::manual_panel::EditorPanelEvent;
+    panel.sessions.trace_editor(EditorPanelEvent::HideCommandReceived);
+    authorize_panel(&window).inspect_err(|_| panel.sessions.trace_editor(EditorPanelEvent::HideCommandUnauthorized))?;
+    let session = parse_panel_session(&request)
+        .inspect_err(|_| panel.sessions.trace_editor(EditorPanelEvent::HideCommandInvalid))?;
+    panel.hide_panel(&session).await
+}
 #[derive(serde::Serialize)]
 pub struct PanelCopyResult {session_id:String,result:CopyClipTextResult}
 #[tauri::command]

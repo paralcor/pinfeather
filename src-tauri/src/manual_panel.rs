@@ -1,15 +1,17 @@
 //! Session decisions shared by the real adapter and synthetic tests.
-use std::sync::{Mutex,Arc,Condvar,atomic::{AtomicBool,Ordering}};
+#[cfg(not(test))]
+use std::io::Write;
+use std::sync::{Mutex,Arc,Condvar,atomic::{AtomicBool,AtomicU8,Ordering}};
 use crate::contracts::{ContractError,ContractResult,ErrorCode};
 use crate::native_ime_gate::{Presentation,PresentPermit};
-use crate::auto_paste::editor::broker::{EditorPairing, windows::{observe_editor, ObservedEditor}};
+use crate::auto_paste::editor::broker::{EditorPairing, windows::{observe_editor, ObservedEditor, ReturnFailure}};
 use serde::Serialize;
 use std::time::Instant;
 #[derive(Debug,Clone,Serialize)]
 pub struct PanelSnapshot { pub revision:String,pub session_id:Option<String>,pub phase:String,pub hotkey:String,pub error:Option<String> }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Phase { Hidden,Waiting,Presenting,Ready,Stopping,Unavailable }
-struct State { revision:u64,session:Option<String>,phase:Phase,hotkey:String,error:Option<String>,live:Arc<AtomicBool>,auto:Option<Arc<Presentation>> }
+struct State { revision:u64,session:Option<String>,phase:Phase,hotkey:String,error:Option<String>,live:Arc<AtomicBool>,auto:Option<Arc<Presentation>>,editor:Option<ObservedEditor> }
 pub trait PanelWindow:Send+Sync {
     fn hide(&self)->Result<(),String>;
     fn show(&self)->Result<(),String>;
@@ -17,19 +19,69 @@ pub trait PanelWindow:Send+Sync {
     fn focus_guarded(&self,live:&dyn Fn()->bool)->Result<(),String>{if !live(){return Err("presentation revoked".into());}self.focus()}
     fn publish(&self,snapshot:&PanelSnapshot)->Result<(),String>;
 }
-pub struct PanelSessions { state:Mutex<State>,changed:Condvar }
+pub struct PanelSessions { state:Mutex<State>,changed:Condvar,editor_trace:Option<EditorPanelTrace> }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditorPanelEvent {
+    Bound,
+    Ready,
+    HideCommandReceived,
+    HideCommandUnauthorized,
+    HideCommandInvalid,
+    HideSessionRejected,
+    HidePanelNotReady,
+    HideObservationMissing,
+    HideObservationClaimed,
+    ReturnVerificationScheduled,
+    DismissedOnFocusLoss,
+    DismissedOnWindowClose,
+    DismissedProgrammatically,
+    Replaced,
+    PresentationFailed,
+    Stopping,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HideCause { Command, FocusLoss, WindowClose, Programmatic }
+
+#[derive(Default)]
+struct EditorPanelTrace {
+    emitted: AtomicU8,
+    #[cfg(test)]
+    recorded: Mutex<Vec<EditorPanelEvent>>,
+}
+
+impl EditorPanelTrace {
+    fn record(&self, event: EditorPanelEvent) {
+        const EVENT_LIMIT: u8 = 64;
+        if self.emitted.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            (count < EVENT_LIMIT).then(|| count + 1)
+        }).is_err() { return; }
+        #[cfg(test)]
+        self.recorded.lock().unwrap_or_else(|error| error.into_inner()).push(event);
+        #[cfg(not(test))]
+        let _ = writeln!(std::io::stderr().lock(), "pinfeather editor panel v1: {event:?}");
+    }
+}
+
 fn denied()->ContractError { ContractError::new(ErrorCode::PermissionUnknown,"panel session is not current and ready") }
 impl PanelSessions {
-    pub fn new(available:bool)->Self{Self{state:Mutex::new(State{revision:0,session:None,phase:if available{Phase::Hidden}else{Phase::Unavailable},hotkey:"not_started".into(),error:if available{None}else{Some("快捷面板创建失败，主窗口仍可使用。".into())},live:Arc::new(AtomicBool::new(false)),auto:None}),changed:Condvar::new()}}
+    pub fn new(available:bool)->Self{Self{state:Mutex::new(State{revision:0,session:None,phase:if available{Phase::Hidden}else{Phase::Unavailable},hotkey:"not_started".into(),error:if available{None}else{Some("快捷面板创建失败，主窗口仍可使用。".into())},live:Arc::new(AtomicBool::new(false)),auto:None,editor:None}),changed:Condvar::new(),editor_trace:None}}
+    pub(crate) fn trace_editor(&self, event: EditorPanelEvent) {
+        if let Some(trace) = &self.editor_trace { trace.record(event); }
+    }
     pub fn snapshot(&self)->PanelSnapshot{self.state.lock().unwrap_or_else(|e|e.into_inner()).snapshot()}
     pub fn hotkey(&self,status:&str,error:Option<String>,window:&dyn PanelWindow){let snapshot={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.hotkey=status.into();s.error=error;s.revision+=1;s.snapshot()};let _=window.publish(&snapshot);}
-    pub fn open(&self,window:&dyn PanelWindow)->ContractResult<PanelSnapshot>{self.open_with(window,None,None)}
-    pub(crate) fn open_auto(&self,window:&dyn PanelWindow,auto:Arc<Presentation>)->ContractResult<PanelSnapshot>{self.open_with(window,Some(auto),None)}
-    fn open_with(&self,window:&dyn PanelWindow,auto:Option<Arc<Presentation>>,expected_revision:Option<u64>)->ContractResult<PanelSnapshot>{
+    pub fn open(&self,window:&dyn PanelWindow)->ContractResult<PanelSnapshot>{self.open_with(window,None,None,None)}
+    pub(crate) fn open_auto(&self,window:&dyn PanelWindow,auto:Arc<Presentation>)->ContractResult<PanelSnapshot>{self.open_with(window,Some(auto),None,None)}
+    fn open_with(&self,window:&dyn PanelWindow,auto:Option<Arc<Presentation>>,expected_revision:Option<u64>,editor:Option<ObservedEditor>)->ContractResult<PanelSnapshot>{
         let(snapshot,live,retired)={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
             if matches!(s.phase,Phase::Stopping|Phase::Unavailable)||expected_revision.is_some_and(|r|r!=s.revision){return Err(denied());}
             let id=uuid::Uuid::new_v4().simple().to_string();if auto.as_ref().is_some_and(|p|!p.bind_panel(&id)){return Err(denied());}
-            s.revoke();let retired=s.auto.take();s.auto=auto;s.live=Arc::new(AtomicBool::new(true));s.session=Some(id);s.phase=Phase::Waiting;s.error=None;s.revision+=1;(s.snapshot(),s.live.clone(),retired)};
+            if s.editor.is_some() { self.trace_editor(EditorPanelEvent::Replaced); }
+            s.revoke();let retired=s.auto.take();s.auto=auto;s.editor=editor;s.live=Arc::new(AtomicBool::new(true));s.session=Some(id);s.phase=Phase::Waiting;s.error=None;s.revision+=1;
+            if s.editor.is_some() { self.trace_editor(EditorPanelEvent::Bound); }
+            (s.snapshot(),s.live.clone(),retired)};
         drop(retired);self.changed.notify_all();let id=snapshot.session_id.as_deref().unwrap();
         if let Err(error)=window.hide(){return Err(self.fail_current(id,&live,error,window));}
         if !self.current(id,&live){return Err(denied());}
@@ -43,23 +95,27 @@ impl PanelSessions {
     pub fn ready(&self,session:&str,window:&dyn PanelWindow)->ContractResult<PanelSnapshot>{self.present(session,window,None)}
     pub(crate) fn present_auto(&self,session:&str,window:&dyn PanelWindow,permit:&PresentPermit)->ContractResult<PanelSnapshot>{self.present(session,window,Some(permit))}
     fn present(&self,session:&str,window:&dyn PanelWindow,permit:Option<&PresentPermit>)->ContractResult<PanelSnapshot>{
-        let live={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        let (live,editor_valid)={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
             if s.session.as_deref()!=Some(session){return Err(denied());}
             match (&s.auto,permit){(None,None)=>{},(Some(p),Some(token)) if token.belongs_to(p)=>{},_=>return Err(denied())}
             if s.phase==Phase::Ready{return Ok(s.snapshot());}if s.phase!=Phase::Waiting{return Err(denied());}
-            s.phase=Phase::Presenting;s.revision+=1;s.live.clone()};
+            s.phase=Phase::Presenting;s.revision+=1;(s.live.clone(),s.editor.as_ref().is_none_or(ObservedEditor::still_foreground))};
         let live_effect=||self.current(session,&live)&&permit.is_none_or(|p|p.effects_valid());
-        if !live_effect()||permit.is_some_and(|p|!p.consume()){return Err(self.fail_current(session,&live,"presentation revoked".into(),window));}
+        if !editor_valid||!live_effect()||permit.is_some_and(|p|!p.consume()){return Err(self.fail_current(session,&live,"presentation revoked".into(),window));}
         if let Err(error)=window.show(){return Err(self.fail_current(session,&live,error,window));}
         if !live_effect(){return Err(self.fail_current(session,&live,"presentation revoked".into(),window));}
         if let Err(error)=window.focus_guarded(&live_effect){return Err(self.fail_current(session,&live,error,window));}
         if !live_effect(){return Err(self.fail_current(session,&live,"presentation revoked".into(),window));}
-        let snapshot={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());if !s.matches(session,&live)||s.phase!=Phase::Presenting{return Err(denied());}s.phase=Phase::Ready;s.revision+=1;s.snapshot()};
+        let snapshot={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());if !s.matches(session,&live)||s.phase!=Phase::Presenting{return Err(denied());}s.phase=Phase::Ready;s.revision+=1;
+            if s.editor.is_some() { self.trace_editor(EditorPanelEvent::Ready); }
+            s.snapshot()};
         self.changed.notify_all();if let Err(error)=window.publish(&snapshot){return Err(self.fail_current(session,&live,error,window));}Ok(snapshot)
     }
     fn current(&self,session:&str,live:&Arc<AtomicBool>)->bool{self.state.lock().unwrap_or_else(|e|e.into_inner()).matches(session,live)}
     fn fail_current(&self,session:&str,live:&Arc<AtomicBool>,error:String,window:&dyn PanelWindow)->ContractError{
-        let failed={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());if s.session.as_deref()!=Some(session)||!Arc::ptr_eq(&s.live,live){None}else{s.fail(error);Some((s.snapshot(),s.auto.take()))}};
+        let failed={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());if s.session.as_deref()!=Some(session)||!Arc::ptr_eq(&s.live,live){None}else{
+            if s.editor.is_some() { self.trace_editor(EditorPanelEvent::PresentationFailed); }
+            s.fail(error);Some((s.snapshot(),s.auto.take()))}};
         if let Some((snapshot,retired))=failed{drop(retired);self.changed.notify_all();
             let owns=||Arc::ptr_eq(&self.state.lock().unwrap_or_else(|e|e.into_inner()).live,live);
             if owns(){let _=window.hide();}if owns(){let _=window.publish(&snapshot);}
@@ -74,12 +130,54 @@ impl PanelSessions {
     pub(crate) fn reject_waiting(&self,session:&str){let retired={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());if s.session.as_deref()!=Some(session)||s.phase!=Phase::Waiting{return;}s.fail("本次面板资格已失效。".into());s.auto.take()};drop(retired);self.changed.notify_all();}
     pub(crate) fn presentation_active(&self)->bool{matches!(self.state.lock().unwrap_or_else(|e|e.into_inner()).phase,Phase::Presenting|Phase::Ready)}
     pub fn hide(&self,session:&str,window:&dyn PanelWindow)->ContractResult<PanelSnapshot>{
-        let(snapshot,retired)={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());if s.session.as_deref()!=Some(session)||matches!(s.phase,Phase::Stopping|Phase::Unavailable){return Err(denied());}s.revoke();s.session=None;s.phase=Phase::Hidden;s.revision+=1;(s.snapshot(),s.auto.take())};
-        drop(retired);self.changed.notify_all();if let Err(error)=window.hide(){let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());if s.revision.to_string()==snapshot.revision{s.error=Some(error);}return Err(ContractError::new(ErrorCode::CleanupFailed,"panel hide failed"));}let _=window.publish(&snapshot);Ok(snapshot)
+        self.hide_with_return(session, window, HideCause::Programmatic).map(|(snapshot, _)| snapshot)
     }
-    pub fn dismiss(&self,window:&dyn PanelWindow){if let Some(session)=self.snapshot().session_id{let _=self.hide(&session,window);}}
+    fn hide_with_return(&self,session:&str,window:&dyn PanelWindow,cause:HideCause)->ContractResult<(PanelSnapshot,Option<ObservedEditor>)>{
+        let (snapshot,retired,editor)={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+            if s.session.as_deref()!=Some(session)||matches!(s.phase,Phase::Stopping|Phase::Unavailable){
+                if cause == HideCause::Command { self.trace_editor(EditorPanelEvent::HideSessionRejected); }
+                return Err(denied());
+            }
+            let editor = if cause == HideCause::Command {
+                let editor = if s.phase == Phase::Ready { s.editor.take() } else { None };
+                self.trace_editor(if s.phase != Phase::Ready { EditorPanelEvent::HidePanelNotReady }
+                    else if editor.is_some() { EditorPanelEvent::HideObservationClaimed }
+                    else { EditorPanelEvent::HideObservationMissing });
+                editor
+            } else {
+                if s.editor.is_some() {
+                    self.trace_editor(match cause {
+                        HideCause::FocusLoss => EditorPanelEvent::DismissedOnFocusLoss,
+                        HideCause::WindowClose => EditorPanelEvent::DismissedOnWindowClose,
+                        _ => EditorPanelEvent::DismissedProgrammatically,
+                    });
+                }
+                None
+            };
+            s.revoke();s.session=None;s.phase=Phase::Hidden;s.revision+=1;(s.snapshot(),s.auto.take(),editor)};
+        drop(retired);
+        let editor = editor.filter(|editor| match editor.begin_hide() {
+            Ok(()) => true,
+            Err(error) => { ReturnFailure::report(Err(error)); false }
+        });
+        self.changed.notify_all();
+        if let Err(error) = window.hide() {
+            if editor.is_some() {
+                ReturnFailure::report(Err(ReturnFailure::new("panel_hide_failed", std::io::ErrorKind::Other)));
+            }
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.revision.to_string() == snapshot.revision { state.error = Some(error); }
+            return Err(ContractError::new(ErrorCode::CleanupFailed, "panel hide failed"));
+        }
+        let _ = window.publish(&snapshot);
+        Ok((snapshot, editor))
+    }
+    pub fn dismiss(&self,window:&dyn PanelWindow){self.dismiss_from(window,HideCause::Programmatic);}
+    fn dismiss_from(&self,window:&dyn PanelWindow,cause:HideCause){if let Some(session)=self.snapshot().session_id{let _=self.hide_with_return(&session,window,cause);}}
     pub fn stop(&self,window:&dyn PanelWindow)->ContractResult<()>{self.seal();let snapshot=self.snapshot();let result=window.hide();let _=window.publish(&snapshot);result.map_err(|_|ContractError::new(ErrorCode::CleanupFailed,"panel hide incomplete"))}
-    pub fn seal(&self){let retired={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.revoke();s.session=None;s.phase=Phase::Stopping;s.revision+=1;s.auto.take()};drop(retired);self.changed.notify_all();}
+    pub fn seal(&self){let retired={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if s.editor.is_some() { self.trace_editor(EditorPanelEvent::Stopping); }
+        s.revoke();s.session=None;s.phase=Phase::Stopping;s.revision+=1;s.auto.take()};drop(retired);self.changed.notify_all();}
     pub fn admit<T>(&self,session:&str,admission:impl FnOnce()->T)->ContractResult<T>{let s=self.state.lock().unwrap_or_else(|e|e.into_inner());if s.phase!=Phase::Ready||s.session.as_deref()!=Some(session){return Err(denied());}Ok(admission())}
     fn bind_waiting<T>(&self,session:&str,bind:impl FnOnce()->T)->ContractResult<T>{let s=self.state.lock().unwrap_or_else(|e|e.into_inner());if s.phase!=Phase::Waiting||s.session.as_deref()!=Some(session){return Err(denied());}Ok(bind())}
 }
@@ -126,29 +224,54 @@ fn measured_hotkey_admission(host:&crate::measurement::MeasureHost,ticks:Vec<u64
 impl PanelHost {
     pub fn new(handle:tauri::AppHandle,available:bool,auto_paste:bool)->Self{Self{auto_paste:crate::auto_paste_host::Host::new(auto_paste),auto_hiding:std::sync::atomic::AtomicBool::new(false),sessions:PanelSessions::new(available),window:TauriPanelWindow(handle),hotkey:Mutex::new(None),dispatch_pending:std::sync::atomic::AtomicBool::new(false),editor_observation:None}}
     pub(crate) fn with_editor_observation(mut self, pairing: Option<EditorPairing>) -> Self {
+        if pairing.is_some() { self.sessions.editor_trace = Some(EditorPanelTrace::default()); }
         self.editor_observation = pairing;
         self
     }
-    pub fn open_manual(&self)->ContractResult<PanelSnapshot>{self.auto_paste.cancel();self.open_copy_panel(None)}
+    pub fn open_manual(&self)->ContractResult<PanelSnapshot>{self.auto_paste.cancel();self.open_copy_panel(None,None)}
 
-    fn open_copy_panel(&self, expected_revision: Option<u64>) -> ContractResult<PanelSnapshot> {
+    fn open_copy_panel(&self, expected_revision: Option<u64>, editor: Option<ObservedEditor>) -> ContractResult<PanelSnapshot> {
         self.auto_hiding.store(false, Ordering::Release);
-        let snapshot = self.sessions.open_with(&self.window, None, expected_revision)?;
+        let snapshot = self.sessions.open_with(&self.window, None, expected_revision, editor)?;
         if let Some(id) = &snapshot.session_id {
             let retired = self.sessions.bind_waiting(id, || self.auto_paste.coordinator.bind_deferred(id, None))?;
             drop(retired);
         }
         Ok(snapshot)
     }
-    pub fn dismiss(&self){self.auto_paste.cancel();self.sessions.dismiss(&self.window);}
-    fn capture_target(&self)->Option<crate::auto_paste::Observation>{use tauri::Manager;let deadline=Instant::now()+std::time::Duration::from_secs(2);let hwnd=self.window.0.get_webview_window("quick-panel").and_then(|w|w.hwnd().ok()).map(|h|h.0 as usize)?;self.auto_paste.capture(hwnd,deadline)}
+    pub fn dismiss(&self){self.dismiss_from(HideCause::Programmatic);}
+    pub(crate) fn dismiss_from(&self, cause: HideCause) {
+        self.auto_paste.cancel();
+        self.sessions.dismiss_from(&self.window, cause);
+    }
+    pub(crate) async fn hide_panel(self: &Arc<Self>, session: &str) -> ContractResult<PanelSnapshot> {
+        self.auto_paste.cancel_session(session);
+        let (snapshot, editor) = self.sessions.hide_with_return(session, &self.window, HideCause::Command)?;
+        if let Some(editor) = editor {
+            let revision = snapshot.revision.parse().expect("panel revision is a u64");
+            let owner = self.clone();
+            self.sessions.trace_editor(EditorPanelEvent::ReturnVerificationScheduled);
+            let outcome = tauri::async_runtime::spawn_blocking(move || {
+                editor.verify_return(&|| owner.sessions.observation_revision() == Some(revision))
+            }).await;
+            ReturnFailure::report(outcome.unwrap_or_else(|_| {
+                Err(ReturnFailure::new("return_worker_failed", std::io::ErrorKind::Other))
+            }));
+        }
+        Ok(snapshot)
+    }
+    fn panel_hwnd(&self) -> Option<usize> {
+        use tauri::Manager;
+        self.window.0.get_webview_window("quick-panel")?.hwnd().ok().map(|handle| handle.0 as usize)
+    }
+    fn capture_target(&self)->Option<crate::auto_paste::Observation>{let deadline=Instant::now()+std::time::Duration::from_secs(2);self.auto_paste.capture(self.panel_hwnd()?,deadline)}
     fn capture_hotkey(&self) -> HotkeyCapture {
         let Some(pairing) = &self.editor_observation else {
             return HotkeyCapture::Desktop(self.capture_target());
         };
         let captured = self.sessions.observation_revision().and_then(|revision| {
             let live = || self.sessions.observation_revision() == Some(revision);
-            observe_editor(pairing, &live).ok().map(|editor| (revision, editor))
+            observe_editor(pairing, self.panel_hwnd()?, &live).ok().map(|editor| (revision, editor))
         });
         HotkeyCapture::Editor(captured)
     }
@@ -161,8 +284,7 @@ impl PanelHost {
                 if !editor.still_foreground() {
                     return Err(denied());
                 }
-                // The handshake is closed. This session exposes the copy-only panel.
-                self.open_copy_panel(Some(revision))
+                self.open_copy_panel(Some(revision), Some(editor))
             }
         }
     }
@@ -220,7 +342,7 @@ impl PanelHost {
     }
 }
 impl State {
-    fn revoke(&self){self.live.store(false,Ordering::Release);if let Some(p)=&self.auto{p.cancel();}}
+    fn revoke(&mut self){self.live.store(false,Ordering::Release);if let Some(p)=&self.auto{p.cancel();}self.editor.take();}
     fn matches(&self,session:&str,live:&Arc<AtomicBool>)->bool{self.session.as_deref()==Some(session)&&Arc::ptr_eq(&self.live,live)&&live.load(Ordering::Acquire)}
     fn fail(&mut self,error:String){self.revoke();self.session=None;self.phase=Phase::Hidden;self.error=Some(error);self.revision+=1;}
     fn snapshot(&self)->PanelSnapshot {PanelSnapshot{revision:self.revision.to_string(),session_id:self.session.clone(),phase:match self.phase{Phase::Hidden=>"hidden",Phase::Waiting|Phase::Presenting=>"waiting",Phase::Ready=>"ready",Phase::Stopping=>"stopping",Phase::Unavailable=>"unavailable"}.into(),hotkey:self.hotkey.clone(),error:self.error.clone()}}
@@ -230,6 +352,59 @@ impl State {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize,Ordering};
+
+    fn observed_panel_fixture() -> (PanelSessions, Window, String) {
+        let mut panel = PanelSessions::new(true);
+        panel.editor_trace = Some(EditorPanelTrace::default());
+        let window = Window::default();
+        let snapshot = panel.open_with(&window, None, None, Some(ObservedEditor::expired_fixture())).unwrap();
+        panel.state.lock().unwrap().phase = Phase::Ready;
+        (panel, window, snapshot.session_id.unwrap())
+    }
+
+    fn editor_events(panel: &PanelSessions) -> Vec<EditorPanelEvent> {
+        panel.editor_trace.as_ref().unwrap().recorded.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn manual_panel_observation_records_which_hide_claimed_the_session() {
+        use EditorPanelEvent::*;
+        for (cause, expected) in [
+            (HideCause::FocusLoss, DismissedOnFocusLoss),
+            (HideCause::WindowClose, DismissedOnWindowClose),
+        ] {
+            let (panel, window, session) = observed_panel_fixture();
+            panel.dismiss_from(&window, cause);
+            assert!(panel.hide_with_return(&session, &window, HideCause::Command).is_err());
+            assert_eq!(editor_events(&panel), [Bound, expected, HideSessionRejected]);
+        }
+
+        let (panel, window, session) = observed_panel_fixture();
+        let (hidden, editor) = panel.hide_with_return(&session, &window, HideCause::Command).unwrap();
+        assert_eq!(hidden.phase, "hidden");
+        assert!(editor.is_none(), "the expired fixture must still refuse return");
+        panel.dismiss_from(&window, HideCause::FocusLoss);
+        assert_eq!(editor_events(&panel), [Bound, HideObservationClaimed]);
+    }
+
+    #[test]
+    fn manual_panel_observation_records_stopping_before_late_hide() {
+        use EditorPanelEvent::*;
+        let (panel, window, session) = observed_panel_fixture();
+        panel.seal();
+        assert!(panel.hide_with_return(&session, &window, HideCause::Command).is_err());
+        assert_eq!(editor_events(&panel), [Bound, Stopping, HideSessionRejected]);
+    }
+
+    #[test]
+    fn manual_panel_observation_trace_is_bounded_and_explicit() {
+        let mut panel = PanelSessions::new(true);
+        panel.trace_editor(EditorPanelEvent::HideCommandReceived);
+        assert!(panel.editor_trace.is_none());
+        panel.editor_trace = Some(EditorPanelTrace::default());
+        for _ in 0..70 { panel.trace_editor(EditorPanelEvent::HideCommandReceived); }
+        assert_eq!(editor_events(&panel).len(), 64);
+    }
     #[test]fn native_ime_presentation_effects_can_cancel_without_holding_the_state_lock(){
         struct Reenter<'a>{panel:&'a PanelSessions,locked:AtomicUsize,focused:AtomicUsize}
         impl PanelWindow for Reenter<'_>{
@@ -265,8 +440,8 @@ mod tests {
         let panel = PanelSessions::new(true);
         let window = Window::default();
         let attempt = panel.observation_revision().unwrap();
-        let first = panel.open_with(&window, None, Some(attempt)).unwrap();
-        assert!(panel.open_with(&window, None, Some(attempt)).is_err());
+        let first = panel.open_with(&window, None, Some(attempt), None).unwrap();
+        assert!(panel.open_with(&window, None, Some(attempt), None).is_err());
         assert_eq!(panel.snapshot().session_id, first.session_id);
         assert!(panel.auto_presentation(first.session_id.as_deref().unwrap()).unwrap().is_none());
         assert_eq!(window.shown.load(Ordering::SeqCst), 0);
@@ -274,7 +449,7 @@ mod tests {
         let pending = panel.observation_revision().unwrap();
         panel.seal();
         assert_eq!(panel.observation_revision(), None);
-        assert!(panel.open_with(&window, None, Some(pending)).is_err());
+        assert!(panel.open_with(&window, None, Some(pending), None).is_err());
         assert_eq!(window.shown.load(Ordering::SeqCst), 1);
     }
     fn native_ime_auto()->(crate::native_ime_gate::Source,Arc<Presentation>){

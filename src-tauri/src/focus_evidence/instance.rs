@@ -4,7 +4,20 @@ use std::os::windows::io::{OwnedHandle,FromRawHandle,AsRawHandle};
 use windows_sys::Win32::{Foundation::*,System::Threading::*,UI::WindowsAndMessaging::*};
 #[derive(Clone)]
 struct Facts {alive:bool,created:u64,window_live:bool,focus_live:bool,pid:u32,tid:u32,focus_pid:u32,focus_tid:u32,root:usize}
-impl Facts {fn matches(&self,t:&Target)->bool{self.alive&&self.created==t.created&&self.window_live&&self.focus_live&&self.pid==t.pid&&self.tid==t.tid&&self.focus_pid==t.pid&&self.focus_tid!=0&&self.root==t.window}}
+impl Facts {
+    fn matches(&self, target: &Target) -> bool {
+        self.alive
+            && self.created == target.created
+            && self.window_live
+            && self.focus_live
+            && self.pid == target.pid
+            && self.tid == target.tid
+            && self.focus_pid == target.pid
+            && self.focus_tid != 0
+            && self.focus_tid == target.tid
+            && self.root == target.window
+    }
+}
 pub(crate) struct Instance {target:Target,process:OwnedHandle}
 impl Instance {
     pub(crate) fn capture(target:&Target)->Option<Self>{
@@ -27,5 +40,7 @@ impl Instance {
         let t=Target{window:1,focus:2,pid:3,tid:4,created:5,control:vec![6]};let good=Facts{alive:true,created:5,window_live:true,focus_live:true,pid:3,tid:4,focus_pid:3,focus_tid:4,root:1};
         assert!(good.matches(&t));
         for field in 0..9{let mut f=good.clone();match field{0=>f.alive=false,1=>f.created=99,2=>f.window_live=false,3=>f.focus_live=false,4=>f.pid=99,5=>f.tid=99,6=>f.focus_pid=99,7=>f.focus_tid=0,_=>f.root=99};assert!(!f.matches(&t),"{field}");}
+        let wrong_focus_thread = Facts { focus_tid: 99, ..good };
+        assert!(!wrong_focus_thread.matches(&t), "a live focus window must still have the captured thread");
     }
 }

@@ -127,6 +127,7 @@ impl Controller {
         let mut evidence=EvidenceLease{controller:&self,value:None};
         let mut instance=None;
         let mut hotkey=None;let mut native:Option<Arc<crate::platform::auto_paste::NativeSession>>=None;
+        let win_event_timing = self.permission.as_ref().map(|_| Arc::new(std::sync::OnceLock::new()));
         while self.alive(){
             if evidence.is_some()&&!instance.as_ref().is_some_and(crate::focus_evidence::instance::Instance::valid){if let Some(owner)=evidence.as_mut(){owner.invalidate();}self.finish("refused");break;}
             let remaining=self.grant.expires_at.saturating_sub(grant::now().unwrap_or(u64::MAX));
@@ -144,7 +145,14 @@ impl Controller {
                 Command::Capture=>{
                     if self.ready().is_err(){self.finish("protocol_error");break;}
                     let panel=self.app.get_webview_window("quick-panel").and_then(|w|w.hwnd().ok()).map(|w|w.0 as usize);
-                    native=panel.and_then(crate::platform::auto_paste::NativeSession::capture);
+                    native = panel.and_then(|hwnd| {
+                        use crate::platform::auto_paste::NativeSession;
+                        if let Some(timing) = &win_event_timing {
+                            NativeSession::capture_evidence(hwnd, Arc::clone(timing))
+                        } else {
+                            NativeSession::capture_target(hwnd, Instant::now() + Duration::from_secs(2))
+                        }
+                    });
                     let shown=diagnostic::prepare_panel(native.as_ref(),|session|{
                         if let Some(permission)=&self.permission {
                             if !session.binding_valid()||!self.alive(){return false;}
@@ -192,6 +200,14 @@ impl Controller {
         }
         self.phase(terminal);
         self.record_terminal();
+        if let Some(owner) = evidence.as_ref() {
+            owner.emit_return_phase();
+            if clean && receipt_closed {
+                if let Some(timing) = win_event_timing.as_ref().and_then(|timing| timing.get()) {
+                    owner.emit_win_event_phase(*timing);
+                }
+            }
+        }
         if self.exit_requested.load(Ordering::Acquire)&&self.snapshot().resources_closed{self.app.exit(0);}
     }
 }
@@ -200,12 +216,16 @@ fn check_evidence_binding(owner:Option<&mut crate::focus_evidence::Owner>,valid:
 fn invalidate_monitor_evidence(evidence:&mut crate::focus_evidence::Evidence,healthy:bool){if !healthy{evidence.result="unknown".into();evidence.quality="unknown".into();}}
 fn close_evidence(owner:&mut crate::focus_evidence::Owner,deadline:Instant,mut valid:impl FnMut()->bool){check_evidence_binding(Some(owner),&mut valid);owner.close(deadline);check_evidence_binding(Some(owner),valid);}
 fn evidence_return(session:&dyn ReadOnlySession,target:&Target,cancel:&Cancellation,owner:&mut crate::focus_evidence::Owner,binding:impl FnOnce()->bool,hide:impl FnOnce()->bool)->Result<Observation,&'static str>{
-    check_evidence_binding(Some(owner),binding);observe_return(session,target,cancel,hide)
+    check_evidence_binding(Some(owner),binding);
+    observe_return_reporting(session, target, cancel, Observation::eligible, owner.restore_timing(), hide, |event| write_return_diagnostic(session, event))
 }
 
 trait ReadOnlySession {
     fn begin_return(&self)->bool;
     fn restore(&self,target:&Target,cancel:&Cancellation)->bool;
+    fn restore_with_timing(&self, target: &Target, cancel: &Cancellation, _timing: Option<&mut crate::focus_evidence::RestoreTiming>) -> bool {
+        self.restore(target, cancel)
+    }
     fn released(&self,cancel:&Cancellation)->bool;
     fn observe(&self,target:&Target,cancel:&Cancellation)->Option<Observation>;
     fn cached_watch_snapshot(&self)->Option<crate::platform::auto_paste::WatchEventSnapshot>{None}
@@ -213,6 +233,9 @@ trait ReadOnlySession {
 impl ReadOnlySession for crate::platform::auto_paste::NativeSession {
     fn begin_return(&self)->bool{self.begin_return()}
     fn restore(&self,t:&Target,c:&Cancellation)->bool{self.restore(t,c)}
+    fn restore_with_timing(&self, target: &Target, cancel: &Cancellation, timing: Option<&mut crate::focus_evidence::RestoreTiming>) -> bool {
+        crate::platform::auto_paste::NativeSession::restore_with_timing(self, target, cancel, timing)
+    }
     fn released(&self,c:&Cancellation)->bool{crate::platform::auto_paste::released(c)}
     fn observe(&self,t:&Target,c:&Cancellation)->Option<Observation>{self.observe(t,c)}
     fn cached_watch_snapshot(&self)->Option<crate::platform::auto_paste::WatchEventSnapshot>{self.cached_watch_event_snapshot()}
@@ -260,7 +283,15 @@ fn return_diagnostic_output_with_snapshot(event:&ReturnDiagnostic,snapshot:impl 
     }
     Some(bytes)
 }
-fn observe_return_reporting(session:&dyn ReadOnlySession,target:&Target,cancel:&Cancellation,hide:impl FnOnce()->bool,report:impl FnOnce(&ReturnDiagnostic)->Result<(),()>)->Result<Observation,&'static str>{
+fn observe_return_reporting(
+    session: &dyn ReadOnlySession,
+    target: &Target,
+    cancel: &Cancellation,
+    eligible: fn(&Observation) -> bool,
+    timing: Option<&mut crate::focus_evidence::RestoreTiming>,
+    hide: impl FnOnce() -> bool,
+    report: impl FnOnce(&ReturnDiagnostic) -> Result<(), ()>,
+) -> Result<Observation, &'static str> {
     let mut stage=ReturnStage::EntryCancel;
     let mut validity_failure=None;let mut watch_reason=None;
     let result=(||{
@@ -269,12 +300,12 @@ fn observe_return_reporting(session:&dyn ReadOnlySession,target:&Target,cancel:&
         stage=ReturnStage::PreHideCancel;if !return_validity(cancel,&mut validity_failure,&mut watch_reason){return Err("gui_failed");}
         stage=ReturnStage::Hide;if !hide(){return Err("gui_failed");}
         stage=ReturnStage::PreRestoreCancel;if !return_validity(cancel,&mut validity_failure,&mut watch_reason){return Err("refused");}
-        stage=ReturnStage::Restore;if !session.restore(target,cancel){return Err("refused");}
+        stage=ReturnStage::Restore;if !session.restore_with_timing(target,cancel,timing){return Err("refused");}
         stage=ReturnStage::Released;if !session.released(cancel){return Err("refused");}
         stage=ReturnStage::PreObserveCancel;if !return_validity(cancel,&mut validity_failure,&mut watch_reason){return Err("cancelled");}
         stage=ReturnStage::Observe;let value=session.observe(target,cancel).ok_or("refused")?;
         stage=ReturnStage::PostObserveCancel;if !return_validity(cancel,&mut validity_failure,&mut watch_reason){return Err("cancelled");}
-        stage=ReturnStage::Eligibility;if !value.eligible(){return Err("refused");}
+        stage=ReturnStage::Eligibility;if !eligible(&value){return Err("refused");}
         stage=ReturnStage::Identity;if value.target!=*target{return Err("refused");}
         stage=ReturnStage::ObservedNoSend;Ok(value)
     })();
@@ -285,7 +316,7 @@ fn return_validity(cancel:&Cancellation,failure:&mut Option<crate::auto_paste::V
     match cancel.check_cached_validity(){Ok(())=>true,Err(value)=>{*failure=Some(value.check);*watch_reason=value.watch_reason;false}}
 }
 fn observe_return(session:&dyn ReadOnlySession,target:&Target,cancel:&Cancellation,hide:impl FnOnce()->bool)->Result<Observation,&'static str>{
-    observe_return_reporting(session,target,cancel,hide,|event|write_return_diagnostic(session,event))
+    observe_return_reporting(session, target, cancel, Observation::target_eligible, None, hide, |event| write_return_diagnostic(session, event))
 }
 
 struct Request {action:String,generation:Option<String>,session:Option<String>}
@@ -385,6 +416,36 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
     #[test]fn session_check_return_pipeline_preserves_order_and_refusals(){
         for stop in ["","begin","hide","restore","released","observe"]{let token=Arc::new(Cancellation::new(Instant::now()+Duration::from_secs(1)));let f=Fake{calls:Mutex::new(Vec::new()),refuse:stop,changed:false,ineligible:false,cancel_at:"",token:token.clone()};let r=observe_return(&f,&target(),&token,||{f.calls.lock().unwrap().push("hide");stop!="hide"});assert_eq!(r.is_ok(),stop.is_empty());if stop.is_empty(){assert_eq!(*f.calls.lock().unwrap(),vec!["begin","hide","restore","released","observe"]);}}
     }
+    #[test]
+    fn session_check_target_return_does_not_require_legacy_ime_idle() {
+        struct Returned(Observation);
+        impl ReadOnlySession for Returned {
+            fn begin_return(&self) -> bool { true }
+            fn restore(&self, _: &Target, _: &Cancellation) -> bool { true }
+            fn released(&self, _: &Cancellation) -> bool { true }
+            fn observe(&self, _: &Target, _: &Cancellation) -> Option<Observation> { Some(self.0.clone()) }
+        }
+        use crate::auto_paste::Ime;
+        for ime in [Ime::Idle, Ime::Unknown, Ime::Composing] {
+            let bound = target();
+            let session = Returned(Observation {
+                target: bound.clone(), normal: true, same_desktop: true,
+                editable_edge: true, ime, watch_valid: true,
+            });
+            let cancel = Cancellation::new(Instant::now() + Duration::from_secs(1));
+            let observed = observe_return(&session, &bound, &cancel, || true)
+                .unwrap_or_else(|reason| panic!("same valid target with {ime:?}: {reason}"));
+            assert_eq!(observed.ime, ime);
+
+            let mut owner = crate::focus_evidence::tests::synthetic_owner();
+            let focus = evidence_return(&session, &bound, &cancel, &mut owner, || true, || true);
+            assert_eq!(focus.is_ok(), ime == Ime::Idle);
+
+            let mut invalid = session;
+            invalid.0.watch_valid = false;
+            assert_eq!(observe_return(&invalid, &bound, &cancel, || true).unwrap_err(), "refused");
+        }
+    }
     #[test]fn focus_monitor_stop_at_each_return_boundary_is_a_request_and_never_revives(){
         struct Session{monitor:Arc<crate::focus_evidence::monitor::Monitor>,at:&'static str,calls:Mutex<Vec<&'static str>>}
         impl Session{fn step(&self,at:&'static str)->bool{self.calls.lock().unwrap().push(at);if self.at==at{self.monitor.fail();}true}}
@@ -397,7 +458,7 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
         for (at,stage,calls) in [("entry",ReturnStage::EntryCancel,0),("begin",ReturnStage::PreHideCancel,1),("hide",ReturnStage::PreRestoreCancel,2),("restore",ReturnStage::PreObserveCancel,4),("released",ReturnStage::PreObserveCancel,4),("observe",ReturnStage::PostObserveCancel,5)]{
             let monitor=Arc::new(crate::focus_evidence::monitor::Monitor::synthetic());let cancel=Cancellation::new(Instant::now()+Duration::from_secs(3));assert!(cancel.bind_request(monitor.clone()));
             let session=Session{monitor:monitor.clone(),at,calls:Mutex::new(Vec::new())};if at=="entry"{monitor.fail();}
-            let mut reported=None;let result=observe_return_reporting(&session,&target(),&cancel,||session.step("hide"),|event|{reported=Some((event.stage,event.validity_failure));Ok(())});
+            let mut reported=None;let result=observe_return_reporting(&session,&target(),&cancel,Observation::eligible,None,||session.step("hide"),|event|{reported=Some((event.stage,event.validity_failure));Ok(())});
             assert!(result.is_err(),"{at}");assert_eq!(reported,Some((stage,Some(crate::auto_paste::ValidityFailure::CancelRequested))));assert_eq!(session.calls.lock().unwrap().len(),calls);assert!(!cancel.valid());
         }
     }
@@ -429,7 +490,7 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
             let token=Arc::new(Cancellation::new(deadline));if cancel_at=="entry"{token.cancel();}
             let f=Fake{calls:Mutex::new(Vec::new()),refuse:stop,changed,ineligible,cancel_at,token:token.clone()};
             let mut reports=Vec::new();
-            let result=observe_return_reporting(&f,&target(),&token,||{f.call("hide")},|event|{
+            let result=observe_return_reporting(&f,&target(),&token,Observation::eligible,None,||{f.call("hide")},|event|{
                 assert_eq!(*f.calls.lock().unwrap(),calls,"report precedes terminal decision");
                 let bytes=return_diagnostic_line(event).unwrap();assert!(bytes.len()<=256&&bytes.ends_with(b"\n"));
                 let value:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
@@ -447,7 +508,7 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
         for stop in ["","restore"]{
             let token=Arc::new(Cancellation::new(Instant::now()+Duration::from_secs(5)));
             let f=Fake{calls:Mutex::new(Vec::new()),refuse:stop,changed:false,ineligible:false,cancel_at:"",token:token.clone()};
-            let mut reports=0;let result=observe_return_reporting(&f,&target(),&token,||f.call("hide"),|_|{reports+=1;Err(())});
+            let mut reports=0;let result=observe_return_reporting(&f,&target(),&token,Observation::eligible,None,||f.call("hide"),|_|{reports+=1;Err(())});
             assert_eq!(result.as_ref().map(|_|"observed_no_send").unwrap_or_else(|e|*e),if stop.is_empty(){"observed_no_send"}else{"refused"});
             assert_eq!(reports,1);let expected=if stop.is_empty(){vec!["begin","hide","restore","released","observe"]}else{vec!["begin","hide","restore"]};assert_eq!(*f.calls.lock().unwrap(),expected);
         }
@@ -464,7 +525,7 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
             let token=Arc::new(Cancellation::with_test_clock(at+Duration::from_secs(1),Arc::new(Clock{at:sampled,reads:clock_reads.clone()})));
             assert!(token.bind_target(Arc::new(Validity{reads:target_reads.clone(),invalid_on:if case=="target"{3}else{1}})));if case=="cancel"{token.cancel();}
             let f=Fake{calls:Mutex::new(Vec::new()),refuse:"",changed:false,ineligible:false,cancel_at:"",token:token.clone()};let mut records=Vec::new();
-            let result=observe_return_reporting(&f,&target(),&token,||f.call("hide"),|event|{
+            let result=observe_return_reporting(&f,&target(),&token,Observation::eligible,None,||f.call("hide"),|event|{
                 // A later cancellation must not replace the failure observed by the check.
                 token.cancel();records=return_diagnostic_output(event).unwrap().split(|b|*b==b'\n').filter(|b|!b.is_empty()).map(|b|serde_json::from_slice::<serde_json::Value>(b).unwrap()).collect();Ok(())
             });
@@ -503,7 +564,7 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
                     let reads=Arc::new(AtomicUsize::new(0));let cached=Arc::new(Cached{reads:reads.clone(),fail_on,later:AtomicBool::new(false),reason});
                     let token=Arc::new(Cancellation::new(Instant::now()+Duration::from_secs(5)));assert!(token.bind_target(cached.clone()));
                     let f=Fake{calls:Mutex::new(Vec::new()),refuse:"",changed:false,ineligible:false,cancel_at:"",token:token.clone()};let mut reports=0;
-                    let result=observe_return_reporting(&f,&target(),&token,||f.call("hide"),|event|{
+                    let result=observe_return_reporting(&f,&target(),&token,Observation::eligible,None,||f.call("hide"),|event|{
                         reports+=1;cached.later.store(true,Ordering::SeqCst);token.cancel();
                         let bytes=return_diagnostic_output(event).unwrap();let records:Vec<serde_json::Value>=bytes.split(|b|*b==b'\n').filter(|b|!b.is_empty()).map(|b|serde_json::from_slice(b).unwrap()).collect();
                         assert_eq!(records.len(),3,"missing same-evaluation watch reason at {stage:?}");
@@ -554,7 +615,7 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
             let token=Arc::new(Cancellation::with_test_clock(at+Duration::from_secs(1),Arc::new(ProbeClock{at:if case=="deadline"{at+Duration::from_secs(2)}else{at},reads:clocks.clone()})));
             assert!(token.bind_target(Arc::new(Cached(reads.clone()))));if case=="flag"{token.cancel();}if case=="request"{assert!(token.bind_request(Arc::new(Request)));}
             let f=Fake{calls:Mutex::new(Vec::new()),refuse:stop,changed:false,ineligible:false,cancel_at:"",token:token.clone()};
-            let result=observe_return_reporting(&f,&target(),&token,||f.call("hide"),|event|{
+            let result=observe_return_reporting(&f,&target(),&token,Observation::eligible,None,||f.call("hide"),|event|{
                 let bytes=return_diagnostic_output(event).unwrap();let lines:Vec<_>=bytes.split(|b|*b==b'\n').filter(|b|!b.is_empty()).collect();assert_eq!(lines.len(),expected_lines,"{case}");
                 assert!(!String::from_utf8(bytes).unwrap().contains("session_check_return_watch_reason"));Ok(())
             });
@@ -618,7 +679,7 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
             let token=Arc::new(Cancellation::with_test_clock(at+Duration::from_secs(5),Arc::new(Clock{at,reads:clock_reads.clone()})));
             assert!(token.bind_target(Arc::new(Validity{invalid_on,reads:target_reads.clone()})));
             let f=Fake{calls:Mutex::new(Vec::new()),refuse:"",changed:false,ineligible:false,cancel_at:"",token:token.clone()};
-            let mut reports=Vec::new();let result=observe_return_reporting(&f,&target(),&token,||f.call("hide"),|event|{reports.push((event.stage,event.outcome));Ok(())});
+            let mut reports=Vec::new();let result=observe_return_reporting(&f,&target(),&token,Observation::eligible,None,||f.call("hide"),|event|{reports.push((event.stage,event.outcome));Ok(())});
             assert_eq!(reports,vec![(stage,outcome)]);assert_eq!(result.as_ref().map(|_|"observed_no_send").unwrap_or_else(|e|*e),outcome);
             assert_eq!(f.calls.lock().unwrap().len(),calls);assert_eq!(clock_reads.load(Ordering::SeqCst),probes);assert_eq!(target_reads.load(Ordering::SeqCst),probes);
         }

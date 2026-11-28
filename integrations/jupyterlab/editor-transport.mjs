@@ -6,6 +6,7 @@ const maxChunks = Math.ceil(maxTextBytes / (maxChunkBytes - 3));
 const encoder = new TextEncoder();
 const resultValues = new Set(["committed", "refused", "unknown"]);
 const keys = {
+  verify_return: "binding,kind,session,version",
   start: "binding,byte_length,kind,operation_id,session,version",
   chunk: "binding,index,kind,operation_id,session,text,version",
   finish: "binding,kind,operation_id,session,version",
@@ -22,6 +23,7 @@ export function createEditorReceiver({binding, session, connected, target}) {
   if (!validId(binding) || !validId(session)) throw new TypeError("Invalid editor binding");
   let closed = false;
   let disposed = false;
+  let returnChecked = false;
   let assembly;
   let receipt;
 
@@ -62,12 +64,21 @@ export function createEditorReceiver({binding, session, connected, target}) {
   }
   function accept(frame) {
     if (!live() || !frame || frame.version !== version || frame.binding !== binding ||
-        frame.session !== session || !validId(frame.operation_id) ||
+        frame.session !== session ||
         typeof frame.kind !== "string" ||
         !Object.hasOwn(keys, frame.kind) ||
         Object.keys(frame).sort().join(",") !== keys[frame.kind]) return close();
 
     const {kind, operation_id} = frame;
+    if (kind === "verify_return") {
+      if (returnChecked || assembly || receipt) return close();
+      returnChecked = true;
+      const ready = target.verifyReturn() === true;
+      if (!live()) return close();
+      if (!ready) close();
+      return Object.freeze({version, kind:"return_result", binding, session, result:ready ? "ready" : "refused"});
+    }
+    if (!validId(operation_id)) return close();
     if (receipt) {
       return kind === "query" && receipt.operation_id === operation_id ? receipt : null;
     }

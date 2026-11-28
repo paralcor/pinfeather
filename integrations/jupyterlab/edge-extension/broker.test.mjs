@@ -216,3 +216,216 @@ test("leaving Edge and returning before capture confirmation revokes the connect
     } finally { f.stop(); }
   }
 });
+
+async function capture(f, leaseMs = 2000) {
+  const page = f.open();
+  await drain();
+  const bind = {...proof(f.native), lease_ms:leaseMs};
+  f.native.onMessage.emit(bind);
+  await drain();
+  page.onMessage.emit(captureResult(bind.binding));
+  await drain();
+  assert.equal(f.native.messages.at(-1).result, "ready");
+  return {page, request:{version:1,kind:"verify_return",binding:bind.binding,session}};
+}
+
+function windowRoundTrip(f) {
+  f.api.windows.onFocusChanged.emit(f.api.windows.WINDOW_ID_NONE);
+  f.api.windows.onFocusChanged.emit(f.window.id);
+}
+
+test("the returned editor is checked on the original binding before streaming", async () => {
+  const f = fixture();
+  try {
+    const {page, request} = await capture(f);
+    windowRoundTrip(f);
+    f.native.onMessage.emit(request);
+    await drain();
+    assert.deepEqual(page.messages.slice(1), [request]);
+
+    const reply = {...request, kind:"return_result", result:"ready"};
+    page.onMessage.emit(reply);
+    await drain();
+    assert.deepEqual(f.native.messages.at(-1), reply);
+    f.native.onMessage.emit(start(request.binding));
+    await drain();
+    assert.equal(page.messages[2]?.kind, "start");
+  } finally { f.stop(); }
+});
+
+test("an early return request waits for the original window event", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const f = fixture();
+  try {
+    const {page, request} = await capture(f);
+    f.api.windows.onFocusChanged.emit(f.api.windows.WINDOW_ID_NONE);
+    f.native.onMessage.emit(request);
+    await drain();
+    t.mock.timers.tick(199);
+    await drain();
+    assert.equal(page.closed, false);
+    assert.deepEqual(page.messages.slice(1), []);
+
+    f.api.windows.onFocusChanged.emit(f.window.id);
+    await drain();
+    assert.deepEqual(page.messages.slice(1), [request]);
+    const reply = {...request, kind:"return_result", result:"ready"};
+    page.onMessage.emit(reply);
+    await drain();
+    t.mock.timers.tick(1);
+    await drain();
+    assert.deepEqual(f.native.messages.at(-1), reply);
+    assert.equal(page.closed, false);
+  } finally { f.stop(); }
+});
+
+test("a missing return event times out and a late event cannot revive the binding", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const f = fixture();
+  try {
+    const {page, request} = await capture(f);
+    f.api.windows.onFocusChanged.emit(f.api.windows.WINDOW_ID_NONE);
+    f.native.onMessage.emit(request);
+    await drain();
+    assert.equal(page.closed, false);
+    t.mock.timers.tick(200);
+    await drain();
+    assert.equal(page.closed, true);
+    f.api.windows.onFocusChanged.emit(f.window.id);
+    await drain();
+    assert.deepEqual(page.messages.slice(1), []);
+    assert.equal(f.native.messages.some(message => message.kind === "return_result"), false);
+  } finally { f.stop(); }
+});
+
+test("revocation and lease expiration cancel a pending return without forwarding it", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  for (const revoke of [
+    f => f.api.windows.onFocusChanged.emit(6),
+    f => f.api.tabs.onActivated.emit({tabId:6,windowId:5}),
+    f => f.api.tabs.onUpdated.emit(f.tab.id, {status:"loading"}),
+    (f, page) => page.disconnect(),
+    f => f.native.disconnect(),
+    () => t.mock.timers.tick(100),
+  ]) {
+    const f = fixture();
+    try {
+      const {page, request} = await capture(f, 100);
+      f.api.windows.onFocusChanged.emit(f.api.windows.WINDOW_ID_NONE);
+      f.native.onMessage.emit(request);
+      await drain();
+      assert.equal(page.closed, false);
+      revoke(f, page);
+      f.api.windows.onFocusChanged.emit(f.window.id);
+      await drain();
+      assert.equal(page.closed, true);
+      assert.equal(f.native.closed, true);
+      assert.deepEqual(page.messages.slice(1), []);
+    } finally { f.stop(); }
+  }
+});
+
+test("a return without fresh verification or with another focus excursion forwards no body", async () => {
+  for (const action of [
+    (f, request) => f.native.onMessage.emit(start(request.binding)),
+    (f, request) => { windowRoundTrip(f); f.native.onMessage.emit(request); },
+    (f, request) => {
+      f.api.tabs.onActivated.emit({tabId:6,windowId:5});
+      f.api.tabs.onActivated.emit({tabId:4,windowId:5});
+      f.native.onMessage.emit(request);
+    },
+  ]) {
+    const f = fixture();
+    try {
+      const {page, request} = await capture(f);
+      windowRoundTrip(f);
+      action(f, request);
+      await drain();
+      assert.equal(page.closed, true);
+      assert.deepEqual(page.messages.slice(1), []);
+    } finally { f.stop(); }
+  }
+});
+
+test("return refusal is reported and a forged or stale return cannot authorize transfer", async () => {
+  for (const scenario of ["refused", "different-session", "unfocused", "left-during-check"]) {
+    const f = fixture();
+    try {
+      const {page, request} = await capture(f);
+      if (scenario === "unfocused") f.window.focused = false; else windowRoundTrip(f);
+      f.native.onMessage.emit(request);
+      await drain();
+      if (scenario !== "unfocused") {
+        assert.deepEqual(page.messages.slice(1), [request]);
+        if (scenario === "left-during-check") windowRoundTrip(f);
+        page.onMessage.emit({...request, kind:"return_result",
+          session:scenario === "different-session" ? "4".repeat(32) : session,
+          result:scenario === "refused" ? "refused" : "ready"});
+      }
+      await drain();
+      f.native.onMessage.emit(start(request.binding));
+      await drain();
+      assert.equal(page.closed, true, scenario);
+      assert.equal(page.messages.some(message => message.kind === "start"), false, scenario);
+      assert.equal(f.native.messages.find(message => message.kind === "return_result")?.result,
+        scenario === "refused" ? "refused" : undefined, scenario);
+    } finally { f.stop(); }
+  }
+});
+
+test("a native return reaches the bound editor when Edge emits neither window event", async () => {
+  const f = fixture();
+  try {
+    const {page, request} = await capture(f);
+    f.native.onMessage.emit(request);
+    await drain();
+    assert.equal(page.closed, false);
+    assert.deepEqual(page.messages.slice(1), [request]);
+    page.onMessage.emit({...request, kind:"return_result", result:"ready"});
+    await drain();
+    assert.deepEqual(f.native.messages.slice(2), [{...request, kind:"return_result", result:"ready"}]);
+    assert.equal(page.messages.some(message => message.kind === "start"), false);
+  } finally { f.stop(); }
+});
+
+test("without window events the original tab, window and native source still gate the request", async () => {
+  for (const invalid of [
+    (f, _, request) => { f.tab.active = false; f.native.onMessage.emit(request); },
+    (f, _, request) => { f.window.focused = false; f.native.onMessage.emit(request); },
+    (f, page, request) => page.onMessage.emit(request),
+    (f, _, request) => f.native.onMessage.emit({...request, session:"4".repeat(32)}),
+    (f, _, request) => {
+      f.api.tabs.onActivated.emit({tabId:6, windowId:f.window.id});
+      f.api.tabs.onActivated.emit({tabId:f.tab.id, windowId:f.window.id});
+      f.native.onMessage.emit(request);
+    },
+    (f, _, request) => {
+      f.api.tabs.onUpdated.emit(f.tab.id, {status:"loading"});
+      f.native.onMessage.emit(request);
+    },
+  ]) {
+    const f = fixture();
+    try {
+      const {page, request} = await capture(f);
+      invalid(f, page, request);
+      await drain();
+      assert.equal(page.closed, true);
+      assert.deepEqual(page.messages.slice(1), []);
+      assert.equal(f.native.messages.some(message => message.kind === "return_result"), false);
+    } finally { f.stop(); }
+  }
+});
+
+test("without window events an editor refusal cannot be promoted to ready", async () => {
+  const f = fixture();
+  try {
+    const {page, request} = await capture(f);
+    f.native.onMessage.emit(request);
+    await drain();
+    assert.deepEqual(page.messages.slice(1), [request]);
+    page.onMessage.emit({...request, kind:"return_result", result:"refused"});
+    await drain();
+    assert.equal(page.closed, true);
+    assert.deepEqual(f.native.messages.slice(2), [{...request, kind:"return_result", result:"refused"}]);
+  } finally { f.stop(); }
+});

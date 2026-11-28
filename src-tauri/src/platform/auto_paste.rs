@@ -1,6 +1,7 @@
 //! Native adapters. Only isolated observer/diagnostic modes invoke UIA; neither touches storage or input.
 use crate::auto_paste::*;
-use std::{sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+use crate::focus_evidence::WinEventTiming;
+use std::{sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use std::os::windows::process::CommandExt;
 use std::os::windows::io::AsRawHandle;
 use windows_sys::Win32::{Foundation::WAIT_OBJECT_0,System::Threading::WaitForSingleObject};
@@ -42,7 +43,7 @@ fn watch_diagnostic_line(raw:&RawWatchDiagnostic,cancel_requested:bool,deadline_
 unsafe extern "C" {
     fn pf_target(out:*mut Raw)->bool;
     fn pf_uia(out:*mut Raw,rejection:*mut RawRejection)->bool;
-    fn pf_watch_start(top:u64,focus:u64,panel:u64,pid:u32)->*mut std::ffi::c_void;
+    fn pf_watch_start(top:u64,focus:u64,panel:u64,pid:u32,timing:bool)->*mut std::ffi::c_void;
     fn pf_watch_valid(watch:*mut std::ffi::c_void)->bool;
     fn pf_watch_valid_ex(watch:*mut std::ffi::c_void,out:*mut RawWatchDiagnostic)->bool;
     fn pf_watch_diagnostic(watch:*mut std::ffi::c_void,out:*mut RawWatchDiagnostic);
@@ -52,6 +53,7 @@ unsafe extern "C" {
     #[cfg(all(test,feature="test-fixtures"))]fn pf_watch_test_cached_snapshot(out:*mut RawWatchDiagnostic)->bool;
     fn pf_watch_return(watch:*mut std::ffi::c_void)->bool;
     fn pf_watch_stop(watch:*mut std::ffi::c_void,timeout:u32)->bool;
+    fn pf_watch_stop_with_timing(watch:*mut std::ffi::c_void,timeout:u32,timing:*mut WinEventTiming)->bool;
     #[cfg(test)]fn pf_policy_step(state:u32,kind:u32,relation:u32)->u32;
     #[cfg(all(test,feature="test-fixtures"))]fn pf_watch_test_drain_gap()->bool;
     #[cfg(all(test,feature="test-fixtures"))]fn pf_watch_test_request_path()->bool;
@@ -355,8 +357,19 @@ fn read_rejection(reader:impl std::io::Read)->Option<Vec<u8>>{
 static OBSERVER:Mutex<Option<ObserverSupervisor>>=Mutex::new(Some(ObserverSupervisor::new()));
 static WATCH_FAILED:AtomicBool=AtomicBool::new(false);
 static RETAINED_WATCHES:Mutex<Vec<usize>>=Mutex::new(Vec::new());
-fn stop_watch(watch:usize,timeout:u32) {
-    if watch!=0&&!unsafe{pf_watch_stop(watch as _,timeout)}{RETAINED_WATCHES.lock().unwrap_or_else(|e|e.into_inner()).push(watch);WATCH_FAILED.store(true,Ordering::Release);}
+fn stop_watch(watch: usize, timeout: u32, timing: Option<&mut WinEventTiming>) -> bool {
+    if watch == 0 {
+        return true;
+    }
+    let closed = match timing {
+        Some(out) => unsafe { pf_watch_stop_with_timing(watch as _, timeout, out) },
+        None => unsafe { pf_watch_stop(watch as _, timeout) },
+    };
+    if !closed {
+        RETAINED_WATCHES.lock().unwrap_or_else(|e| e.into_inner()).push(watch);
+        WATCH_FAILED.store(true, Ordering::Release);
+    }
+    closed
 }
 pub fn cleanup(deadline:Instant)->crate::contracts::ContractResult<()> {
     let mut owner=OBSERVER.try_lock().map_err(|_|crate::contracts::ContractError::new(crate::contracts::ErrorCode::Timeout,"observer is still stopping"))?;
@@ -426,13 +439,35 @@ fn checked_observation(target:&Target,bound:&Observation,mut cancel:impl FnMut()
     if !cancel(){return (None,"return_cancel");}
     (Some(observed),"observed")
 }
-fn activate_for_restore(cancel:&Cancellation,watch:impl FnOnce()->bool,returning:impl FnOnce()->bool,activate:impl FnOnce())->bool{
-    if !cancel.valid()||!watch()||!returning(){return false;}
+#[derive(Debug, PartialEq, Eq)]
+enum RestoreAction { AlreadyFocused, ExplicitActivation }
+
+fn activate_for_restore(
+    cancel: &Cancellation,
+    watch: impl FnOnce() -> bool,
+    returning: impl FnOnce() -> bool,
+    already_focused: Option<&dyn Fn() -> bool>,
+    activate: impl FnOnce(),
+) -> Option<RestoreAction> {
+    if !cancel.valid() || !watch() || !returning() { return None; }
     // Watch validation can wait; do not activate on authority that expired during it.
-    if !cancel.valid(){return false;}
-    activate();true
+    if !cancel.valid() { return None; }
+    if let Some(probe) = already_focused {
+        let matched = probe();
+        if !cancel.valid() {
+            return None;
+        }
+        if matched {
+            return Some(RestoreAction::AlreadyFocused);
+        }
+    }
+    activate();
+    Some(RestoreAction::ExplicitActivation)
 }
-pub struct NativeSession {watch:usize,pub bound:Observation,returning:AtomicBool}
+pub struct NativeSession {
+    watch:usize,pub bound:Observation,returning:AtomicBool,
+    win_event_timing: Option<Arc<OnceLock<WinEventTiming>>>,
+}
 // The queued writer may hold locks: read only already-processed sticky state.
 fn cached_watch_result(valid:bool,code:u32)->TargetValidityResult{
     use CachedWatchReason::*;
@@ -449,18 +484,21 @@ unsafe impl Send for NativeSession {}
 unsafe impl Sync for NativeSession {}
 impl NativeSession {
     pub fn capture(panel:usize)->Option<Arc<Self>> {
-        Self::capture_with(panel,None,false)
+        Self::capture_with(panel,None,false,None)
     }
-    pub(crate) fn capture_target(panel:usize,deadline:Instant)->Option<Arc<Self>>{Self::capture_with(panel,Some(deadline),true)}
-    fn capture_with(panel:usize,deadline:Option<Instant>,target_only:bool)->Option<Arc<Self>> {
+    pub(crate) fn capture_target(panel:usize,deadline:Instant)->Option<Arc<Self>>{Self::capture_with(panel,Some(deadline),true,None)}
+    pub(crate) fn capture_evidence(panel: usize, timing: Arc<OnceLock<WinEventTiming>>) -> Option<Arc<Self>> {
+        Self::capture_with(panel, None, false, Some(timing))
+    }
+    fn capture_with(panel:usize,deadline:Option<Instant>,target_only:bool,win_event_timing:Option<Arc<OnceLock<WinEventTiming>>>)->Option<Arc<Self>> {
         if OBSERVER.try_lock().ok()?.as_ref()?.disabled()||WATCH_FAILED.load(Ordering::Acquire){return None;}
         let mut raw=Raw::default();if !unsafe{pf_target(&mut raw)}||raw.normal!=1||raw.desktop!=1{return None;}
-        let watch=unsafe{pf_watch_start(raw.window,raw.focus,panel as u64,raw.pid)} as usize;
-        if !unsafe{pf_watch_valid(watch as _)}{stop_watch(watch,1000);return None;}
+        let watch=unsafe{pf_watch_start(raw.window,raw.focus,panel as u64,raw.pid,win_event_timing.is_some())} as usize;
+        if !unsafe{pf_watch_valid(watch as _)}{stop_watch(watch,1000,None);return None;}
         let observed=sample(deadline.unwrap_or_else(||Instant::now()+Duration::from_secs(2)));
         if let Some(bound)=observed.filter(|o|o.target.window==raw.window as usize&&o.target.focus==raw.focus as usize&&o.target.created==raw.created&&o.target.pid==raw.pid&&o.target.tid==raw.tid&&(if target_only{o.target_eligible()}else{o.eligible()})&&unsafe{pf_watch_valid(watch as _)}) {
-            Some(Arc::new(Self{watch,bound,returning:AtomicBool::new(false)}))
-        }else{stop_watch(watch,1000);None}
+            Some(Arc::new(Self{watch,bound,returning:AtomicBool::new(false),win_event_timing}))
+        }else{stop_watch(watch,1000,None);None}
     }
     pub fn valid(&self)->bool {unsafe{pf_watch_valid(self.watch as _)}}
     pub fn binding_valid(&self)->bool{let mut raw=Raw::default();self.valid()&&unsafe{pf_target(&mut raw)}&&raw.window as usize==self.bound.target.window&&raw.focus as usize==self.bound.target.focus&&raw.pid==self.bound.target.pid&&raw.tid==self.bound.target.tid&&raw.created==self.bound.target.created&&raw.normal==1&&raw.desktop==1}
@@ -484,12 +522,53 @@ impl NativeSession {
         checked_observation(target,&self.bound,||cancel.valid(),||self.valid(),||self.returning(),||sample(cancel.deadline())).0
     }
     pub fn restore(&self,target:&Target,cancel:&Cancellation)->bool {
+        self.restore_with_timing(target, cancel, None)
+    }
+    pub(crate) fn restore_with_timing(
+        &self,
+        target: &Target,
+        cancel: &Cancellation,
+        mut timing: Option<&mut crate::focus_evidence::RestoreTiming>,
+    ) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SetForegroundWindow,GetForegroundWindow,GetGUIThreadInfo,GUITHREADINFO};
-        if !activate_for_restore(cancel,||self.valid(),||self.returning(),||{unsafe{SetForegroundWindow(target.window as _);}}){return false;}
+        let focus_matches = || {
+            let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            (unsafe { GetForegroundWindow() }) as usize == target.window
+                && unsafe { GetGUIThreadInfo(target.tid, &mut gui) } != 0
+                && gui.hwndFocus as usize == target.focus
+        };
+        // This comparison is available only on the private no-send return path.
+        let probe = timing.is_some().then_some(&focus_matches as &dyn Fn() -> bool);
+        let action = activate_for_restore(
+            cancel,
+            || self.valid(),
+            || self.returning(),
+            probe,
+            || {
+                if let Some(timing) = timing.as_deref_mut() {
+                    timing.mark_activation();
+                }
+                unsafe { SetForegroundWindow(target.window as _); }
+            },
+        );
+        match action {
+            None => return false,
+            Some(RestoreAction::AlreadyFocused) => {
+                if let Some(timing) = timing {
+                    timing.mark_confirmed();
+                }
+                return true;
+            }
+            Some(RestoreAction::ExplicitActivation) => {}
+        }
         let deadline=cancel.deadline().min(Instant::now()+Duration::from_millis(300));
         while Instant::now()<deadline&&cancel.valid()&&self.valid() {
-            let mut gui=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,..Default::default()};
-            if unsafe{GetForegroundWindow()} as usize==target.window&&unsafe{GetGUIThreadInfo(target.tid,&mut gui)}!=0&&gui.hwndFocus as usize==target.focus{return true;}
+            if focus_matches() {
+                if let Some(timing) = timing {
+                    timing.mark_confirmed();
+                }
+                return true;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }false
     }
@@ -498,7 +577,18 @@ impl NativeSession {
         cancel.valid()&&self.valid()&&unsafe{pf_target(&mut raw)}&&raw.window as usize==target.window&&raw.focus as usize==target.focus&&raw.pid==target.pid&&raw.tid==target.tid&&raw.created==target.created&&raw.normal==1&&raw.desktop==1&&keys_released()
     }
 }
-impl Drop for NativeSession {fn drop(&mut self){stop_watch(self.watch,100);}}
+impl Drop for NativeSession {
+    fn drop(&mut self) {
+        if let Some(timing) = &self.win_event_timing {
+            let mut snapshot = WinEventTiming::default();
+            if stop_watch(self.watch, 100, Some(&mut snapshot)) {
+                let _ = timing.set(snapshot);
+            }
+        } else {
+            stop_watch(self.watch, 100, None);
+        }
+    }
+}
 fn keys_released()->bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     [0x10,0x11,0x12,0x5b,0x5c,0x56,0x0d,0x20,0x01].iter().all(|k|unsafe{GetAsyncKeyState(*k)}>=0)
@@ -549,30 +639,75 @@ pub fn send()->u32 {
     }
     #[test]fn auto_paste_restore_rechecks_cancellation_after_watch(){
         let(cancel,_)=restore_token();let activations=std::cell::Cell::new(0);
-        let result=activate_for_restore(&cancel,||{cancel.cancel();true},||true,||activations.set(activations.get()+1));
-        assert_eq!(activations.get(),0,"cancelled during watch wait must not request activation");assert!(!result);
+        let result=activate_for_restore(&cancel,||{cancel.cancel();true},||true,None,||activations.set(activations.get()+1));
+        assert_eq!(activations.get(),0,"cancelled during watch wait must not request activation");assert!(result.is_none());
     }
     #[test]fn auto_paste_restore_rechecks_deadline_after_watch(){
         for elapsed in [3000,3001]{
             let(cancel,clock)=restore_token();let activations=std::cell::Cell::new(0);
-            let result=activate_for_restore(&cancel,||{clock.ms.store(elapsed,Ordering::SeqCst);true},||true,||activations.set(activations.get()+1));
-            assert_eq!(activations.get(),0,"expired during watch wait must not request activation");assert!(!result);
+            let result=activate_for_restore(&cancel,||{clock.ms.store(elapsed,Ordering::SeqCst);true},||true,None,||activations.set(activations.get()+1));
+            assert_eq!(activations.get(),0,"expired during watch wait must not request activation");assert!(result.is_none());
         }
     }
     #[test]fn auto_paste_restore_rechecks_cached_target_after_watch(){
         struct Validity(AtomicBool);impl TargetValidity for Validity{fn valid(&self)->bool{self.0.load(Ordering::Acquire)}}
         let(cancel,_)=restore_token();let target=Arc::new(Validity(AtomicBool::new(true)));assert!(cancel.bind_target(target.clone()));
         let activations=std::cell::Cell::new(0);
-        let result=activate_for_restore(&cancel,||{target.0.store(false,Ordering::Release);true},||true,||activations.set(activations.get()+1));
-        assert_eq!(activations.get(),0,"target invalidated during watch wait must not request activation");assert!(!result);
+        let result=activate_for_restore(&cancel,||{target.0.store(false,Ordering::Release);true},||true,None,||activations.set(activations.get()+1));
+        assert_eq!(activations.get(),0,"target invalidated during watch wait must not request activation");assert!(result.is_none());
     }
     #[test]fn auto_paste_restore_preserves_admission_order_and_single_activation(){
         for stop in ["cancel","watch","returning","none"]{
             let(cancel,_)=restore_token();if stop=="cancel"{cancel.cancel();}
             let calls=std::cell::RefCell::new(Vec::new());
-            let result=activate_for_restore(&cancel,||{calls.borrow_mut().push("watch");stop!="watch"},||{calls.borrow_mut().push("returning");stop!="returning"},||calls.borrow_mut().push("activate"));
+            let result=activate_for_restore(&cancel,||{calls.borrow_mut().push("watch");stop!="watch"},||{calls.borrow_mut().push("returning");stop!="returning"},None,||calls.borrow_mut().push("activate"));
             let expected=match stop{"cancel"=>vec![],"watch"=>vec!["watch"],"returning"=>vec!["watch","returning"],_=>vec!["watch","returning","activate"]};
-            assert_eq!(*calls.borrow(),expected);assert_eq!(result,stop=="none");
+            assert_eq!(*calls.borrow(),expected);assert_eq!(result.is_some(),stop=="none");
+        }
+    }
+    #[test]
+    fn auto_paste_restore_probe_skips_only_when_already_focused() {
+        for matched in [true, false] {
+            let (cancel, _) = restore_token();
+            let calls = std::cell::RefCell::new(Vec::new());
+            let action = activate_for_restore(
+                &cancel,
+                || { calls.borrow_mut().push("watch"); true },
+                || { calls.borrow_mut().push("returning"); true },
+                Some(&|| { calls.borrow_mut().push("probe"); matched }),
+                || calls.borrow_mut().push("activate"),
+            );
+            if matched {
+                assert_eq!(action, Some(RestoreAction::AlreadyFocused));
+                assert_eq!(*calls.borrow(), ["watch", "returning", "probe"]);
+            } else {
+                assert_eq!(action, Some(RestoreAction::ExplicitActivation));
+                assert_eq!(*calls.borrow(), ["watch", "returning", "probe", "activate"]);
+            }
+        }
+    }
+
+    #[test]
+    fn auto_paste_restore_probe_rechecks_revocation_before_either_action() {
+        struct Validity(AtomicBool);
+        impl TargetValidity for Validity {
+            fn valid(&self) -> bool { self.0.load(Ordering::Acquire) }
+        }
+        for matched in [true, false] {
+            let (cancel, _) = restore_token();
+            let target = Arc::new(Validity(AtomicBool::new(true)));
+            assert!(cancel.bind_target(target.clone()));
+            let activated = std::cell::Cell::new(false);
+            let action = activate_for_restore(
+                &cancel, || true, || true,
+                Some(&|| {
+                    target.0.store(false, Ordering::Release);
+                    matched
+                }),
+                || activated.set(true),
+            );
+            assert!(action.is_none());
+            assert!(!activated.get());
         }
     }
     #[test]fn cached_watch_reason_native_mapping_is_finite_and_never_changes_boolean(){

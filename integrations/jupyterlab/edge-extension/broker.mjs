@@ -3,6 +3,7 @@ const standbyPortName = "pinfeather-jupyterlab-standby-v1";
 const nativeHost = "com.pinfeather.jupyterlab";
 const captureMs = 2000;
 const standbyMs = 60_000;
+const returnEventWaitMs = 200;
 const maxQueuedMessages = 54;
 const id = /^[0-9a-f]{32}$/;
 const documentId = /^[0-9a-f]{32}$/i;
@@ -47,6 +48,7 @@ export function startEditorBroker(api, approvedOrigin) {
     if (!scope || scope !== active) return;
     active = null;
     clearTimeout(scope.timer);
+    scope.resolveReturnEvent?.(false);
     for (const unsubscribe of scope.subscriptions) unsubscribe();
     disconnect(scope.page);
     disconnect(scope.native);
@@ -58,6 +60,22 @@ export function startEditorBroker(api, approvedOrigin) {
       tab.active === true && tab.incognito === false && tab.status === "complete" &&
       window.id === window_id && window.type === "normal" &&
       window.focused === true && window.incognito === false;
+  }
+  function canVerifyNativeReturn(scope) {
+    // The native host checks the original Windows window and the complete
+    // panel round trip before sending verify_return. Edge may omit both
+    // window events when focus moves to or from a different application.
+    if (scope.state === "ready" || scope.state === "returned") return true;
+    if (scope.state !== "away") return false;
+    return new Promise(resolve => {
+      const timer = setTimeout(() => settle(false), returnEventWaitMs);
+      function settle(returned) {
+        clearTimeout(timer);
+        scope.resolveReturnEvent = null;
+        resolve(returned);
+      }
+      scope.resolveReturnEvent = settle;
+    });
   }
   function enqueue(scope, task) {
     if (scope !== active) return;
@@ -107,7 +125,15 @@ export function startEditorBroker(api, approvedOrigin) {
       });
       return;
     }
-    if (!envelope(scope, message) || !isId(message.operation_id)) return close(scope);
+    if (!envelope(scope, message)) return close(scope);
+    if (message.kind === "verify_return") {
+      if (!hasFields(message, "binding,kind,session,version") ||
+          !await canVerifyNativeReturn(scope) || !await focused(scope)) return close(scope);
+      scope.state = "verifying_return";
+      scope.page.postMessage(message);
+      return;
+    }
+    if (!isId(message.operation_id)) return close(scope);
     const {kind, operation_id} = message;
     if (kind === "query" && scope.state === "finished" && operation_id === scope.operation &&
         hasFields(message, "binding,kind,operation_id,session,version")) {
@@ -115,7 +141,7 @@ export function startEditorBroker(api, approvedOrigin) {
       else scope.page.postMessage(message);
       return;
     }
-    if (scope.state === "ready" && kind === "start" &&
+    if (["ready", "verified_return"].includes(scope.state) && kind === "start" &&
         hasFields(message, "binding,byte_length,kind,operation_id,session,version") &&
         Number.isSafeInteger(message.byte_length) && message.byte_length > 0) {
       scope.operation = operation_id;
@@ -149,6 +175,17 @@ export function startEditorBroker(api, approvedOrigin) {
       }
       if (message.result !== "ready" || !await focused(scope)) return close(scope);
       scope.state = "ready";
+      scope.native.postMessage(message);
+      return;
+    }
+    if (scope.state === "verifying_return" && message.kind === "return_result" &&
+        hasFields(message, "binding,kind,result,session,version")) {
+      if (message.result === "refused") {
+        scope.native.postMessage(message);
+        return close(scope);
+      }
+      if (message.result !== "ready" || !await focused(scope)) return close(scope);
+      scope.state = "verified_return";
       scope.native.postMessage(message);
       return;
     }
@@ -203,8 +240,21 @@ export function startEditorBroker(api, approvedOrigin) {
   listen(api.tabs.onReplaced, (_, removed) => revokeTab(removed));
   listen(api.windows.onRemoved, windowId => { if (active?.document.window_id === windowId) close(active); });
   listen(api.windows.onFocusChanged, windowId => {
-    if (!active || windowId === active.document.window_id) return;
-    if (windowId !== api.windows.WINDOW_ID_NONE || !["ready", "finished"].includes(active.state)) close(active);
+    if (!active) return;
+    if (windowId === active.document.window_id) {
+      if (active.state === "away") {
+        active.state = "returned";
+        active.resolveReturnEvent?.(true);
+      }
+      return;
+    }
+    if (windowId === api.windows.WINDOW_ID_NONE) {
+      // Edge can report that it lost focus, but only the host can identify
+      // the window that took focus. Wait for the host's return request.
+      if (active.state === "ready") active.state = "away";
+      if (["away", "finished"].includes(active.state)) return;
+    }
+    close(active);
   });
 
   return () => {

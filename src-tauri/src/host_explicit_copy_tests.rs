@@ -156,6 +156,43 @@ mod editor_paste {
     }
 
     #[test]
+    #[ignore = "requires the isolated headless JupyterLab browser harness"]
+    fn editor_paste_offline_panel_to_jupyterlab() {
+        let expected = match std::env::var("PINFEATHER_OFFLINE_BROWSER_CASE").as_deref() {
+            Ok("insertion") => EditorResult::Committed,
+            Ok("selection-aba") => EditorResult::Refused,
+            _ => panic!("explicit offline browser case required"),
+        };
+        let full = "前缀\n🪶".repeat(7000) + "结尾";
+        let data = fixture(vec![text(&full)]);
+        let host = Host::new(true);
+        let panel = PanelSessions::new(true);
+        let window = TestWindow;
+        let session_id = panel.open(&window).unwrap().session_id.unwrap();
+        crate::auto_paste::editor::broker::windows::handoff::tests::with_offline_browser_editor(&session_id, |target| {
+            host.bind_editor_fixture(&session_id, target);
+            panel.ready(&session_id, &window).unwrap();
+            let request = Request { session_id: session_id.clone(), request_id: "editor-1".into(), clip_id: "1".into() };
+            let repeat = Request { session_id: session_id.clone(), request_id: "repeat".into(), clip_id: "1".into() };
+            let result = host.request_editor_fixture::<AutoPorts>(&panel, &data.runtime, &request, |_| {
+                let duplicate = host.request_editor_fixture::<AutoPorts>(&panel, &data.runtime, &repeat, |_| {
+                    panic!("a duplicate must not hide the panel")
+                }).unwrap();
+                assert_eq!(duplicate.phase, "running");
+                panel.hide(&session_id, &window).is_ok()
+            }).unwrap();
+            assert_eq!(result.editor_result, Some(expected));
+            assert_eq!(result.input, InputFact::NotSent);
+            assert_eq!(result.clipboard, ClipboardFact::NotWritten);
+            let duplicate = host.request_editor_fixture::<AutoPorts>(&panel, &data.runtime, &repeat, |_| {
+                panic!("a completed operation must not hide the panel again")
+            }).unwrap();
+            assert_eq!(duplicate.operation_id, result.operation_id);
+        });
+        assert_eq!(data.control.written.lock().unwrap().created, 0);
+    }
+
+    #[test]
     fn editor_paste_reads_full_history_and_commits_once_without_native_write() {
         let full = "前缀\n🪶".repeat(crate::contracts::MAX_TEXT_FRAME_BYTES / 3) + "结尾";
         let data = fixture(vec![text(&full)]);

@@ -20,6 +20,10 @@ struct PfObservation {
 static_assert(sizeof(PfObservation)==312,"metadata ABI size");
 static_assert(alignof(PfObservation)==8,"metadata ABI alignment");
 struct PfFocusEvent {unsigned long long window;LONG object,child;};
+struct PfWinEventSample {unsigned long long qpc;DWORD generated_ms,sequence;};
+struct PfWinEventTiming {PfWinEventSample accepted,rejected;};
+static_assert(sizeof(PfWinEventSample)==16&&alignof(PfWinEventSample)==8&&
+              sizeof(PfWinEventTiming)==32&&alignof(PfWinEventTiming)==8);
 static_assert(sizeof(PfFocusEvent)==16&&alignof(PfFocusEvent)==8);
 struct PfRejection {
     unsigned long phase;
@@ -278,12 +282,16 @@ struct Watch {
     std::atomic<unsigned long> first_event{0},invalid_source{0};
     PfFocusEvent focus_event{};
     std::atomic<bool> focus_event_ready{false};
+    const bool timing_enabled;
+    // Written only by the hook thread and read only after that thread joins.
+    DWORD focus_sequence=0;
+    PfWinEventTiming return_timing{};
     std::atomic<unsigned long> ticket{0},ack{0};
     std::atomic<DWORD> thread_id{0};
     std::mutex validation;
     bool cleanup_ok=true;
     std::thread thread;
-    Watch(HWND t,HWND f,HWND p,DWORD id):top(t),focus(f),panel(p),pid(id){}
+    Watch(HWND t,HWND f,HWND p,DWORD id,bool timing=false):top(t),focus(f),panel(p),pid(id),timing_enabled(timing){}
 };
 static void invalidate(Watch* w,InvalidSource reason){unsigned long expected=0;w->invalid_source.compare_exchange_strong(expected,reason);w->invalid=true;}
 static bool watch_result(Watch* w,WatchReason reason,PfWatchDiagnostic* out,bool result){
@@ -293,10 +301,15 @@ static bool watch_result(Watch* w,WatchReason reason,PfWatchDiagnostic* out,bool
     }}return result;
 }
 static unsigned long object_class(LONG object){return object==OBJID_WINDOW?1:object==OBJID_CLIENT?2:object==OBJID_CARET?3:4;}
-static void apply_policy(Watch* w,unsigned long action,unsigned long relation,unsigned long diagnostic_relation,unsigned long object,unsigned long child,const PfFocusEvent* focus=nullptr){
+static void apply_policy(Watch* w,unsigned long action,unsigned long relation,unsigned long diagnostic_relation,unsigned long object,unsigned long child,const PfFocusEvent* focus=nullptr,const PfWinEventSample* timing=nullptr){
     auto state=w->policy.load();
     for(;;){auto next=pf_policy_step(state,action,relation);if(w->policy.compare_exchange_weak(state,next)){
-        if(!(state&4)&&(next&4)){unsigned long expected=0;auto packed=(action&3)|((diagnostic_relation&7)<<2)|((object&7)<<5)|((child&3)<<8)|((state&15)<<10)|((next&15)<<14);if(w->first_event.compare_exchange_strong(expected,packed)&&focus){w->focus_event=*focus;w->focus_event_ready.store(true,std::memory_order_release);}}
+        if(timing&&state==2&&next==10)w->return_timing.accepted=*timing;
+        if(!(state&4)&&(next&4)){unsigned long expected=0;auto packed=(action&3)|((diagnostic_relation&7)<<2)|((object&7)<<5)|((child&3)<<8)|((state&15)<<10)|((next&15)<<14);if(w->first_event.compare_exchange_strong(expected,packed)&&focus){
+            w->focus_event=*focus;
+            if(timing)w->return_timing.rejected=*timing;
+            w->focus_event_ready.store(true,std::memory_order_release);
+        }}
         return;
     }}
 }
@@ -354,8 +367,15 @@ extern "C" bool pf_watch_test_drain_gap() {
     return unacknowledged&&w.ack.load()==1&&(w.policy.load()&4);
 }
 #endif
-static void CALLBACK event(HWINEVENTHOOK,DWORD kind,HWND window,LONG object,LONG child,DWORD,DWORD) {
+static void CALLBACK event(HWINEVENTHOOK,DWORD kind,HWND window,LONG object,LONG child,DWORD,DWORD generated_ms) {
     Watch* w=current_watch;if(!w||w->stop) return;
+    PfWinEventSample timing{};
+    if(w->timing_enabled&&kind==EVENT_OBJECT_FOCUS&&w->focus_sequence!=MAXDWORD){
+        LARGE_INTEGER tick{};
+        if(QueryPerformanceCounter(&tick)&&tick.QuadPart>0)timing.qpc=static_cast<unsigned long long>(tick.QuadPart);
+        timing.generated_ms=generated_ms;
+        timing.sequence=++w->focus_sequence;
+    }
     unsigned long action=0,relation=3,diagnostic_relation=3;
     if(kind==EVENT_OBJECT_DESTROY) {
         DWORD pid=0;GetWindowThreadProcessId(window,&pid);
@@ -370,10 +390,10 @@ static void CALLBACK event(HWINEVENTHOOK,DWORD kind,HWND window,LONG object,LONG
         diagnostic_relation=relation==3&&root==w->top?4:relation;
     }
     PfFocusEvent focus{reinterpret_cast<unsigned long long>(window),object,child};
-    if(action)apply_policy(w,action,relation,diagnostic_relation,object_class(object),child==CHILDID_SELF?1:2,action==2?&focus:nullptr);
+    if(action)apply_policy(w,action,relation,diagnostic_relation,object_class(object),child==CHILDID_SELF?1:2,action==2?&focus:nullptr,timing.sequence?&timing:nullptr);
 }
-extern "C" void* pf_watch_start(unsigned long long top,unsigned long long focus,unsigned long long panel,DWORD pid) {
-    auto w=new(std::nothrow) Watch(reinterpret_cast<HWND>(top),reinterpret_cast<HWND>(focus),reinterpret_cast<HWND>(panel),pid);
+extern "C" void* pf_watch_start(unsigned long long top,unsigned long long focus,unsigned long long panel,DWORD pid,bool timing) {
+    auto w=new(std::nothrow) Watch(reinterpret_cast<HWND>(top),reinterpret_cast<HWND>(focus),reinterpret_cast<HWND>(panel),pid,timing);
     if(!w)return nullptr;
     try {w->thread=std::thread([w] {
         current_watch=w;w->thread_id=GetCurrentThreadId();MSG message{};PeekMessageW(&message,nullptr,0,0,PM_NOREMOVE);
@@ -425,13 +445,28 @@ extern "C" bool pf_watch_valid_ex(void* pointer,PfWatchDiagnostic* out) {
 extern "C" bool pf_watch_valid(void* pointer){return pf_watch_valid_ex(pointer,nullptr);}
 extern "C" void pf_watch_diagnostic(void* pointer,PfWatchDiagnostic* out){watch_result(static_cast<Watch*>(pointer),SnapshotOnly,out,false);}
 extern "C" bool pf_watch_return(void* pointer) {auto w=static_cast<Watch*>(pointer);if(!pf_watch_valid(w))return false;unsigned long expected=1;return w->policy.compare_exchange_strong(expected,2);}
-extern "C" bool pf_watch_stop(void* pointer,DWORD timeout) {
+extern "C" bool pf_watch_stop_with_timing(void* pointer,DWORD timeout,PfWinEventTiming* timing) {
     auto w=static_cast<Watch*>(pointer);if(!w)return true;w->stop=true;
     if(w->thread_id)PostThreadMessageW(w->thread_id,WM_QUIT,0,0);
     if(!w->thread.joinable()||WaitForSingleObject(w->thread.native_handle(),timeout)!=WAIT_OBJECT_0)return false;
-    w->thread.join();if(!w->cleanup_ok)return false;delete w;return true;
+    w->thread.join();if(!w->cleanup_ok)return false;
+    if(timing&&w->timing_enabled)*timing=w->return_timing;
+    delete w;return true;
 }
+extern "C" bool pf_watch_stop(void* pointer,DWORD timeout) {return pf_watch_stop_with_timing(pointer,timeout,nullptr);}
 #ifdef PF_TEST_FIXTURES
+extern "C" bool pf_watch_test_win_event_timing(PfWinEventTiming* out){
+    auto w=new Watch(nullptr,nullptr,nullptr,0,true);
+    w->thread=std::thread([w]{
+        w->policy=2;
+        const PfFocusEvent event{100,OBJID_CLIENT,-1};
+        const PfWinEventSample accepted{150,11,2},rejected{250,13,4},later{300,14,5};
+        apply_policy(w,2,2,2,2,2,&event,&accepted);
+        apply_policy(w,2,3,4,2,2,&event,&rejected);
+        apply_policy(w,2,2,2,2,2,&event,&later);
+    });
+    return pf_watch_stop_with_timing(w,1000,out);
+}
 extern "C" bool pf_watch_test_cached_snapshot(PfWatchDiagnostic* out){
     Watch w(nullptr,nullptr,nullptr,0);w.ready=true;w.policy=2;
     apply_policy(&w,2,2,2,2,2);apply_policy(&w,2,2,2,2,2);

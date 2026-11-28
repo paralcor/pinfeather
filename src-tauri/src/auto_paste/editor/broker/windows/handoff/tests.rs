@@ -2,7 +2,9 @@ use super::*;
 use crate::auto_paste::editor::{
     broker::{ForegroundWitness, WindowIdentity},
     transport::control_body,
+    EditorCommit, EditorReply, EditorResult, EditorTarget,
 };
+use crate::auto_paste::{Cancellation, Coordinator};
 use serde_json::{json, Value};
 use std::{
     os::windows::process::CommandExt,
@@ -162,14 +164,139 @@ fn frame(message: Value) -> Vec<u8> {
     frame
 }
 
+fn read_fixture_frame(pipe: HANDLE, deadline: Instant) -> Value {
+    let fill = |mut bytes: &mut [u8]| {
+        while !bytes.is_empty() {
+            let count = read_message(pipe, bytes, deadline, &|| true).unwrap().len();
+            assert_ne!(count, 0);
+            bytes = &mut bytes[count..];
+        }
+    };
+    let mut header = [0; 4];
+    fill(&mut header);
+    let length = u32::from_le_bytes(header) as usize;
+    assert!((1..MAX_OPERATION_FRAME).contains(&length));
+    let mut body = vec![0; length];
+    fill(&mut body);
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn with_offline_browser_editor(
+    panel_session: &str,
+    run_panel: impl FnOnce(std::sync::Arc<dyn EditorTarget>),
+) {
+    use std::{io::BufRead, sync::{mpsc, Arc}};
+
+    struct LinkedEditor {
+        pipe: OwnedHandle,
+        check: Mutex<Option<observation::ReturnCheck>>,
+        panel_session: String,
+    }
+
+    impl EditorTarget for LinkedEditor {
+        fn restore(&self, cancel: &Cancellation) -> bool { cancel.valid() }
+
+        fn commit(&self, request: EditorCommit<'_>) -> Option<EditorReply> {
+            if request.session != self.panel_session { return None; }
+            let check = self.check.lock().unwrap().take()?;
+            let request = EditorCommit { session: SESSION, ..request };
+            Some(check.verify_and_commit(self.pipe.as_raw_handle(), request.cancellation.deadline(), &|| true, request))
+        }
+    }
+
+    let extension = std::env::var("PINFEATHER_OFFLINE_BROWSER_EXTENSION").unwrap();
+    let site = std::env::var("PINFEATHER_OFFLINE_BROWSER_SITE").unwrap();
+    let (send, receive) = mpsc::channel::<Value>();
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { break; };
+            let message = serde_json::from_str(&line).expect("offline browser frame");
+            if send.send(message).is_err() { break; }
+        }
+    });
+    let pid = std::process::id();
+    let lease_deadline = Instant::now() + OBSERVATION_LEASE;
+    let expectation = || CaptureExpectation::new(
+        &extension, &site, WindowIdentity { hwnd: 42, pid, thread_id: 1, process_created: 2 },
+        SESSION.into(), lease_deadline,
+    ).unwrap();
+    let listener = Rendezvous::listen(expectation()).unwrap();
+    let mut child = RelayChild::start(&extension, true);
+    let connection = listener.accept().unwrap();
+    let [to_relay, from_relay] = &child.browser_pipes;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    thread::scope(|scope| {
+        let browser = scope.spawn(move || {
+            let inbound = to_relay.as_raw_handle();
+            let outbound = from_relay.as_raw_handle();
+            let mut harness = [0; 1024];
+            read_message(outbound, &mut harness, deadline, &|| true).unwrap();
+            let forward = || {
+                let reply = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("headless browser reply");
+                let ready = reply["result"] == "ready";
+                write_message(inbound, &frame(reply)).unwrap();
+                ready
+            };
+            forward(); // Browser standby announcement.
+            loop {
+                let message = read_fixture_frame(outbound, deadline);
+                println!("PINFEATHER_OFFLINE_FRAME {message}");
+                match message["kind"].as_str() {
+                    Some("capture_requested" | "bind") => { forward(); }
+                    Some("verify_return") if !forward() => break,
+                    Some("verify_return") => {}
+                    Some("start" | "chunk") => {}
+                    Some("finish") => { forward(); break; }
+                    _ => panic!("unexpected offline frame kind"),
+                }
+            }
+        });
+        let armed = AwaitHello { expected: expectation(), witness: FixtureForeground };
+        let check = observation::observe_for_commit(connection.pipe.as_raw_handle(), armed, deadline, &|| true).unwrap();
+        run_panel(Arc::new(LinkedEditor {
+            pipe: connection.pipe,
+            check: Mutex::new(Some(check)),
+            panel_session: panel_session.to_owned(),
+        }));
+        browser.join().unwrap();
+    });
+    child.assert_reaped();
+}
+
 #[test]
 fn windows_relays_a_read_only_capture_over_the_browser_pipes() {
-    browser_capture(false);
+    browser_capture(false, ReturnCase::NoCheck);
 }
 
 #[test]
 fn windows_standby_attaches_after_the_original_startup_deadline() {
-    browser_capture(true);
+    browser_capture(true, ReturnCase::NoCheck);
+}
+
+#[test]
+fn windows_relays_a_return_check_over_the_same_read_only_connection() {
+    browser_capture(false, ReturnCase::ReadyAfterStartup);
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn windows_relays_at_most_one_commit_after_a_verified_return() {
+    browser_capture(true, ReturnCase::Commit);
+    browser_capture(true, ReturnCase::CommitReceiptLost);
+    browser_capture(true, ReturnCase::CommitReturnRefused);
+}
+
+#[test]
+fn windows_rejects_a_return_denial_or_uncorrelated_receipt() {
+    browser_capture(false, ReturnCase::Refused);
+    browser_capture(false, ReturnCase::WrongSession);
+}
+
+#[test]
+fn windows_return_timeout_releases_a_relay_with_a_partial_browser_reply() {
+    browser_capture(false, ReturnCase::Partial);
 }
 
 #[test]
@@ -187,11 +314,32 @@ fn windows_standby_releases_on_browser_disconnect_without_a_receiver() {
     child.assert_reaped();
 }
 
-fn browser_capture(standby: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReturnCase { NoCheck, ReadyAfterStartup, Refused, WrongSession, Partial, Commit, CommitReceiptLost, CommitReturnRefused }
+
+#[cfg(feature = "test-fixtures")]
+struct FixtureEditor<'a> {
+    pipe: &'a OwnedHandle,
+    check: Mutex<Option<observation::ReturnCheck>>,
+    deadline: Instant,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl EditorTarget for FixtureEditor<'_> {
+    fn restore(&self, cancel: &Cancellation) -> bool { cancel.valid() }
+
+    fn commit(&self, request: EditorCommit<'_>) -> Option<EditorReply> {
+        let check = self.check.lock().unwrap().take()?;
+        Some(check.verify_and_commit(self.pipe.as_raw_handle(), self.deadline, &|| true, request))
+    }
+}
+
+fn browser_capture(standby: bool, return_case: ReturnCase) {
     let _fixture = FIXTURE.lock().unwrap_or_else(|error| error.into_inner());
     let pid = std::process::id();
+    let expect_relay_success = return_case != ReturnCase::CommitReceiptLost;
     let mut child = if standby {
-        let mut child = RelayChild::start(EXTENSION, true);
+        let mut child = RelayChild::start(EXTENSION, expect_relay_success);
         let mut harness = [0; 1024];
         read_message(child.browser_pipes[1].as_raw_handle(), &mut harness, Instant::now() + STARTUP, &|| true).unwrap();
         let idle = frame(json!({"version":1,"kind":"standby"}));
@@ -202,16 +350,22 @@ fn browser_capture(standby: bool) {
     } else {
         None
     };
-    let expected = expectation(pid, STARTUP);
-    let deadline = expected.deadline;
+    let expected = expectation(pid, OBSERVATION_LEASE);
+    let deadline = Instant::now() + STARTUP;
+    let return_deadline = deadline + STARTUP;
     let listener = Rendezvous::listen(expectation(pid, STARTUP)).unwrap();
-    let mut child = child.take().unwrap_or_else(|| RelayChild::start(EXTENSION, true));
+    let mut child = child.take().unwrap_or_else(|| RelayChild::start(EXTENSION, expect_relay_success));
     let connection = listener.accept().unwrap();
     let [to_relay, from_relay] = &child.browser_pipes;
     if !standby {
         let mut harness = [0; 1024];
         read_message(from_relay.as_raw_handle(), &mut harness, deadline, &|| true).unwrap();
     }
+    let expected_text = if return_case == ReturnCase::Commit {
+        "前缀\n🪶".repeat(8000)
+    } else {
+        "前缀\n🪶".to_owned()
+    };
     thread::scope(|scope| {
         let browser = scope.spawn(|| {
             let mut bytes = [0; MAX_CONTROL_FRAME];
@@ -232,9 +386,96 @@ fn browser_capture(standby: bool) {
             let ready = frame(json!({"version":1,"kind":"capture_result","binding":BINDING,
                 "session":SESSION,"result":"ready"}));
             write_message(to_relay.as_raw_handle(), &ready).unwrap();
+            if return_case != ReturnCase::NoCheck {
+                let packet = read_message(from_relay.as_raw_handle(), &mut bytes, return_deadline, &|| true).unwrap();
+                let request: Value = serde_json::from_slice(control_body(packet).unwrap()).unwrap();
+                assert_eq!(request, json!({"version":1,"kind":"verify_return","binding":BINDING,"session":SESSION}));
+                let session = if return_case == ReturnCase::WrongSession { BINDING } else { SESSION };
+                let result = if matches!(return_case, ReturnCase::Refused | ReturnCase::CommitReturnRefused) { "refused" } else { "ready" };
+                let response = frame(json!({"version":1,"kind":"return_result","binding":BINDING,
+                    "session":session,"result":result}));
+                let length = if return_case == ReturnCase::Partial { 5 } else { response.len() };
+                write_message(to_relay.as_raw_handle(), &response[..length]).unwrap();
+                if matches!(return_case, ReturnCase::Commit | ReturnCase::CommitReceiptLost) {
+                    let pipe = from_relay.as_raw_handle();
+                    let start = read_fixture_frame(pipe, return_deadline);
+                    assert_eq!(start["kind"], "start");
+                    assert_eq!(start["byte_length"], expected_text.len());
+                    let operation = start["operation_id"].as_str().unwrap();
+                    let mut received = String::new();
+                    let chunks = if return_case == ReturnCase::Commit { 2 } else { 1 };
+                    for index in 0..chunks {
+                        let message = read_fixture_frame(pipe, return_deadline);
+                        assert_eq!(message["kind"], "chunk");
+                        assert_eq!(message["operation_id"], operation);
+                        assert_eq!(message["index"], index);
+                        received.push_str(message["text"].as_str().unwrap());
+                    }
+                    assert_eq!(received, expected_text);
+                    let finish = read_fixture_frame(pipe, return_deadline);
+                    assert_eq!(finish["kind"], "finish");
+                    assert_eq!(finish["operation_id"], operation);
+                    if return_case == ReturnCase::CommitReceiptLost {
+                        assert_ne!(unsafe { windows_sys::Win32::System::Pipes::DisconnectNamedPipe(to_relay.as_raw_handle()) }, 0);
+                    } else {
+                        let response = frame(json!({"version":1,"kind":"result","binding":BINDING,
+                            "session":SESSION,"operation_id":operation,"result":"committed"}));
+                        write_message(to_relay.as_raw_handle(), &response).unwrap();
+                    }
+                }
+            }
         });
         let armed = AwaitHello { expected, witness: FixtureForeground };
-        observation::observe(connection.pipe.as_raw_handle(), armed, deadline, &|| true).unwrap();
+        let commit_case = matches!(return_case, ReturnCase::Commit | ReturnCase::CommitReceiptLost | ReturnCase::CommitReturnRefused);
+        let pipe = connection.pipe.as_raw_handle();
+        let check = if commit_case {
+            observation::observe_for_commit(pipe, armed, deadline, &|| true)
+        } else {
+            observation::observe(pipe, armed, deadline, &|| true)
+        }.unwrap();
+        if return_case == ReturnCase::ReadyAfterStartup {
+            // Prove the helper no longer exits with the old capture deadline.
+            thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100));
+            assert!(check.verify(connection.pipe.as_raw_handle(), return_deadline, &|| true).is_ok());
+        } else if commit_case {
+            #[cfg(feature = "test-fixtures")]
+            {
+                let coordinator = Coordinator::new(true);
+                coordinator.bind_editor_fixture(SESSION);
+                let operation = coordinator.admit_editor(SESSION, "first", "1").unwrap();
+                let target = FixtureEditor { pipe: &connection.pipe, check: Mutex::new(Some(check)), deadline: return_deadline };
+                let result = coordinator.run_editor(operation, &target, |clip, _| {
+                    assert_eq!(clip, "1");
+                    Some(expected_text.clone())
+                }, |_| {
+                    assert!(coordinator.admit_editor(SESSION, "during", "1").is_none());
+                    true
+                });
+                let expected = match return_case {
+                    ReturnCase::Commit => EditorResult::Committed,
+                    ReturnCase::CommitReceiptLost => EditorResult::Unknown,
+                    ReturnCase::CommitReturnRefused => EditorResult::Refused,
+                    _ => unreachable!(),
+                };
+                assert_eq!(result.editor_result, Some(expected));
+                assert!(coordinator.admit_editor(SESSION, "after", "1").is_none());
+                if expected == EditorResult::Unknown {
+                    coordinator.bind_editor_fixture("next");
+                    assert!(coordinator.admit_editor("next", "retry", "1").is_none());
+                }
+            }
+        } else if return_case != ReturnCase::NoCheck {
+            let (kind, stage) = match return_case {
+                ReturnCase::Partial => (io::ErrorKind::TimedOut, "return_reply_read"),
+                ReturnCase::Refused => (io::ErrorKind::PermissionDenied, "editor_refused"),
+                ReturnCase::WrongSession => (io::ErrorKind::PermissionDenied, "return_reply_uncorrelated"),
+                _ => unreachable!(),
+            };
+            let timeout = if return_case == ReturnCase::Partial { Instant::now() + Duration::from_millis(250) } else { return_deadline };
+            let error = check.verify(connection.pipe.as_raw_handle(), timeout, &|| true).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(error.stage, stage);
+        }
         browser.join().unwrap();
     });
     drop(connection);
