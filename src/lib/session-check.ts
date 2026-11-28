@@ -29,7 +29,7 @@ const body = "PINFEATHER-READ-ONLY\n只读合成条目，不来自剪贴板或�
 const syntheticStatus: StatusResult = {
   revision: "1", state: "paused", services: { listener: "not_started", worker: "not_started", storage: "ready", hotkey: "not_started", target_observer: "not_started" },
   capture: { user_enabled: false, admission_open: false, policy_epoch: 1 }, counters: { observed: "0", captured: "0", persisted: "0", ignored: "0", superseded: "0", failed: "0", overloaded: "0", cancelled: "0" },
-  queue: { items: 0, bytes: 0 }, history: { items: 1, payload_bytes: body.length * 2 }, data_dir: "D:\\Synthetic\\ReadOnlyView", versions: { app: "0.1.0", schema: 1, worker_protocol: 1 }, last_paste: null,
+  queue: { items: 0, bytes: 0 }, history: { items: 1, payload_bytes: body.length * 2, favorites: 0, revision: "1" }, data_dir: "D:\\Synthetic\\ReadOnlyView", versions: { app: "0.1.0", schema: 2, worker_protocol: 1 }, last_paste: null,
 };
 function denied(): never { throw new Error("只读验收模式不允许此操作。"); }
 
@@ -55,8 +55,8 @@ export function createSessionCheckAdapters(transport: SessionCheckTransport) {
   const bridge: DesktopBridge = {
     available: true,
     async status() { return structuredClone(syntheticStatus); },
-    async list(request_id, cursor, query = "") {
-      return { request_id, normalized_query: query, summaries: cursor || !body.toLowerCase().includes(query.toLowerCase()) ? [] : [{ id: "1", captured_at_ms: 1, kind: "text", preview: "只读合成条目", format_names: ["CF_UNICODETEXT"], omitted_format_count: 0, payload_bytes: body.length * 2, source_process: null, source_confidence: "unknown" }], next_cursor: null };
+    async list(request_id, cursor, query = "", favoritesOnly = false) {
+      return { request_id, normalized_query: query, summaries: cursor || favoritesOnly || !body.toLowerCase().includes(query.toLowerCase()) ? [] : [{ favorited: false, id: "1", captured_at_ms: 1, kind: "text", preview: "只读合成条目", format_names: ["CF_UNICODETEXT"], omitted_format_count: 0, payload_bytes: body.length * 2, source_process: null, source_confidence: "unknown" }], next_cursor: null };
     },
     async getText(request_id, clip_id, offset) { if (clip_id !== "1" || offset !== 0) denied(); return { request_id, clip_id, text: body, next_offset: null }; },
     async setEnabled() { return denied(); },

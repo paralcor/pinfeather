@@ -22,7 +22,7 @@ import ${JSON.stringify(path.join(repo, 'src/styles/globals.css').replaceAll('\\
 const state=window.focusFixture={calls:[],forbidden:0,events:[],reject:null};
 const forbidden=()=>{state.forbidden++;throw new Error('native/write action forbidden in fixture');};
 const snapshot=(session='a'.repeat(32),phase='ready')=>({revision:session[0]==='a'?'1':'2',session_id:session,phase,hotkey:'ready',error:null});
-const bridge={available:true,status:async()=>({revision:'1',state:'paused',services:{listener:'ready',worker:'not_started',storage:'ready',hotkey:'ready',target_observer:'not_started'},capture:{user_enabled:false,admission_open:false,policy_epoch:1},counters:{observed:'0',captured:'0',persisted:'0',ignored:'0',superseded:'0',failed:'0',overloaded:'0',cancelled:'0'},queue:{items:0,bytes:0},history:{items:0,payload_bytes:0},data_dir:'synthetic',versions:{app:'0.1.0',schema:1,worker_protocol:1},last_paste:null}),list:async(request_id)=>({request_id,normalized_query:'',summaries:[],next_cursor:null}),getText:forbidden,copyText:forbidden,setEnabled:forbidden,subscribe:async()=>()=>{}};
+const bridge={available:true,status:async()=>({revision:'1',state:'paused',services:{listener:'ready',worker:'not_started',storage:'ready',hotkey:'ready',target_observer:'not_started'},capture:{user_enabled:false,admission_open:false,policy_epoch:1},counters:{observed:'0',captured:'0',persisted:'0',ignored:'0',superseded:'0',failed:'0',overloaded:'0',cancelled:'0'},queue:{items:0,bytes:0},history:{items:0,payload_bytes:0,favorites:0,revision:'1'},data_dir:'synthetic',versions:{app:'0.1.0',schema:2,worker_protocol:1},last_paste:null}),list:async(request_id)=>({request_id,normalized_query:'',summaries:[],next_cursor:null}),getText:forbidden,copyText:forbidden,setEnabled:forbidden,subscribe:async()=>()=>{}};
 let notify=()=>{};
 const control={available:true,snapshot:async()=>snapshot(),ready:async(session)=>snapshot(session),subscribe:async(callback)=>{notify=callback;return()=>{};},open:forbidden,hide:forbidden,history:()=>bridge};
 const readOnly={settings:{available:false,snapshot:forbidden,subscribe:forbidden,apply:forbidden},residency:{available:false,snapshot:forbidden,subscribe:forbidden,exit:forbidden,retrySaving:forbidden}};
@@ -37,6 +37,8 @@ const results = [], errors = [];
 try {
   server = await createServer({ configFile: path.join(repo, 'vite.config.ts'), configLoader: 'runner', root: repo,
     cacheDir: path.join(output, 'vite-cache'), resolve: { dedupe: ['react', 'react-dom'] },
+    // Bundle React and its renderer together before the fixture is first loaded.
+    optimizeDeps: { noDiscovery: true, include: ['react', 'react-dom/client', 'react/jsx-dev-runtime'] },
     server: { host: '127.0.0.1', port: 0, strictPort: true, open: false, hmr: false, fs: { allow: [repo, output] } } });
   await server.listen();
   const port = server.httpServer.address().port;
@@ -45,9 +47,13 @@ try {
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
   async function reset() {
-    await page.goto(`http://127.0.0.1:${port}/@fs/${html.replaceAll('\\', '/')}`);
+    await page.goto(`http://127.0.0.1:${port}/@fs/${html.replaceAll('\\', '/')}`, { waitUntil: 'commit' });
     const search = page.getByLabel('搜索历史正文');
-    await search.waitFor(); await search.focus();
+    const alerts = page.getByRole('alert');
+    const emptyHistory = page.getByText('暂无历史。开始收录后，在其他应用中复制内容。', { exact: true });
+    await emptyHistory.or(alerts).first().waitFor();
+    assert.deepEqual(await alerts.allTextContents(), [], 'history initialization must complete without errors');
+    await search.focus();
     await page.evaluate(() => { window.focusFixture.events = []; });
     return { search, button: page.getByRole('button', { name: '返回原目标并验证' }) };
   }
@@ -79,7 +85,10 @@ try {
   await check('failed return stays consumed without moving focus', async () => {
     const { button } = await reset(); await button.focus(); await page.keyboard.press('Enter');
     await page.evaluate(() => window.focusFixture.reject(new Error('synthetic refusal')));
-    await page.getByRole('alert').waitFor(); await page.keyboard.press('Enter');
+    await page.getByRole('alert').filter({
+      hasText: /^本轮验证未确认，请回到聊天，不要重试。$/,
+    }).waitFor();
+    await page.keyboard.press('Enter');
     assert.equal((await state()).calls.length, 1); assert(await button.evaluate(element => element === document.activeElement));
   });
   await check('new session has its own one-shot return latch', async () => {

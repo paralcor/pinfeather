@@ -111,7 +111,7 @@ impl Controller {
                 if hide {
                     if s.phase!="returning"{return None;}let id=s.session.clone()?;drop(s);
                     owner.panel.auto_hiding.store(true,Ordering::Release);
-                    owner.panel.sessions.hide(&id,&owner.panel.window).ok()?;
+                    owner.panel.sessions.hide(&id,&owner.panel.window,false).ok()?;
                 } else {
                     if s.phase!="capturing"{return None;}drop(s);
                     let view=owner.panel.sessions.open(&owner.panel.window).ok()?;

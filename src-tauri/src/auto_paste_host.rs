@@ -158,7 +158,7 @@ fn hide_panel(panel: &Arc<PanelHost>, session: &str, cancel: &Cancellation) -> b
     if panel.window.0.run_on_main_thread(move || {
         let valid = Instant::now() < deadline && owner.auto_paste.coordinator.running_valid(&session);
         if valid { owner.auto_hiding.store(true, std::sync::atomic::Ordering::Release); }
-        let result = valid && owner.sessions.hide(&session, &owner.window).is_ok();
+        let result = valid && owner.sessions.hide(&session, &owner.window, false).is_ok();
         let _ = tx.send(result);
     }).is_err() { return false; }
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or(false) && cancel.valid()

@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { parseStatusResult } from "./ipc";
 import { createSessionCheckAdapters, parseSessionCheckSnapshot } from "./session-check";
 
 const state = { schema: 1, kind: "session_check", generation: "a".repeat(32), revision: "1", phase: "waiting_ready", outcome: null, panel: { revision: "1", session_id: null, phase: "hidden", hotkey: "not_started", error: null }, observation: null, resources_closed: false, authorizes_paste: false };
@@ -11,6 +12,7 @@ it("provides only a synthetic read view and cannot expose copy, capture, or past
   expect(adapters.bridge.copyText).toBeUndefined();
   expect(adapters.settings.available).toBe(false);
   expect(adapters.residency.available).toBe(false);
+  expect(parseStatusResult(await adapters.bridge.status())).toMatchObject({ ok: true });
   const page = await adapters.bridge.list("read-only", null, "");
   expect(page.summaries).toHaveLength(1);
   await expect(adapters.bridge.setEnabled(true)).rejects.toThrow();

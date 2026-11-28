@@ -3,10 +3,10 @@ import { cleanup, render, screen, fireEvent,act } from "@testing-library/react";
 import { afterEach, expect, it,vi } from "vitest";
 import App from "./App";
 import type { DesktopBridge } from "./lib/desktop";
-import type { StatusResult } from "./lib/ipc";
+import { parseStatusResult, type StatusResult } from "./lib/ipc";
 import type { AutoPasteSnapshot } from "./lib/auto-paste";
 afterEach(cleanup);
-const status:StatusResult={revision:"1",state:"paused",services:{listener:"ready",worker:"not_started",storage:"ready",hotkey:"ready",target_observer:"not_started"},capture:{user_enabled:false,admission_open:false,policy_epoch:1},counters:{observed:"1",captured:"1",persisted:"1",ignored:"0",superseded:"0",failed:"0",overloaded:"0",cancelled:"0"},queue:{items:0,bytes:0},history:{items:1,payload_bytes:100},data_dir:"D:\\Synthetic",versions:{app:"0.1.0",schema:1,worker_protocol:1},last_paste:null};
+const status:StatusResult={revision:"1",state:"paused",services:{listener:"ready",worker:"not_started",storage:"ready",hotkey:"ready",target_observer:"not_started"},capture:{user_enabled:false,admission_open:false,policy_epoch:1},counters:{observed:"1",captured:"1",persisted:"1",ignored:"0",superseded:"0",failed:"0",overloaded:"0",cancelled:"0"},queue:{items:0,bytes:0},history:{items:1,payload_bytes:100,favorites:0,revision:"1"},data_dir:"D:\\Synthetic",versions:{app:"0.1.0",schema:2,worker_protocol:1},last_paste:null};
 const state:AutoPasteSnapshot={revision:"1",enabled:true,eligible:true,session_id:"a".repeat(32),request_id:null,clip_id:null,operation_id:null,phase:"bound",clipboard:"not_written",input:"not_sent",reason:null};
 function fixture(capability=true, editorResult?: AutoPasteSnapshot["editor_result"]){
   const paste=vi.fn(async (): Promise<AutoPasteSnapshot> => ({
@@ -17,11 +17,15 @@ function fixture(capability=true, editorResult?: AutoPasteSnapshot["editor_resul
       : {clipboard:"written", input:"complete"}),
   }));
   const copy=vi.fn(async(request_id:string,clip_id:string)=>({request_id,clip_id,outcome:"copied" as const,reason:null}));
-  const bridge:DesktopBridge={available:true,status:async()=>status,list:async request_id=>({request_id,normalized_query:"",summaries:[{id:"1",captured_at_ms:1,kind:"text",preview:"synthetic preview",format_names:["CF_UNICODETEXT"],omitted_format_count:0,payload_bytes:100,source_process:null,source_confidence:"unknown"}],next_cursor:null}),getText:async(request_id,clip_id)=>({request_id,clip_id,text:"partial body",next_offset:12}),copyText:copy,setEnabled:async()=>status,subscribe:async()=>()=>{},...(capability?{autoPaste:{snapshot:async()=>state,request:paste,subscribe:async()=>()=>{}}}:{})};
-  render(<App bridge={bridge} panel={{hide(){}}}/>);return{paste,copy};
+  const bridge:DesktopBridge={available:true,status:async()=>status,list:async request_id=>({request_id,normalized_query:"",summaries:[{favorited:false,id:"1",captured_at_ms:1,kind:"text",preview:"synthetic preview",format_names:["CF_UNICODETEXT"],omitted_format_count:0,payload_bytes:100,source_process:null,source_confidence:"unknown"}],next_cursor:null}),getText:async(request_id,clip_id)=>({request_id,clip_id,text:"partial body",next_offset:12}),copyText:copy,setEnabled:async()=>status,subscribe:async()=>()=>{},...(capability?{autoPaste:{snapshot:async()=>state,request:paste,subscribe:async()=>()=>{}}}:{})};
+  const hide = vi.fn();
+  render(<App bridge={bridge} panel={{hide}}/>);return{paste,copy,hide};
 }
 function pointer(target:HTMLElement){fireEvent.pointerDown(target,{button:0,pointerId:1,isPrimary:true});fireEvent.pointerUp(target,{button:0,pointerId:1,isPrimary:true});fireEvent.click(target,{detail:1});}
 async function browse(){await screen.findByText("synthetic preview");fireEvent.click(screen.getByRole("button",{name:"浏览结果"}));await screen.findByText("partial body");}
+it("uses a status fixture accepted by the desktop IPC parser", () => {
+  expect(parseStatusResult(status)).toMatchObject({ ok: true });
+});
 it("offers an independent disabled paste action when the host has no capability", async () => {
   fixture(false);await screen.findByText("synthetic preview");
   expect((screen.getByRole("button", {name:"回贴原应用"}) as HTMLButtonElement).disabled).toBe(true);
@@ -47,7 +51,10 @@ it.each([
 it("Enter in results still copies and never becomes paste",async()=>{
   const f=fixture();await browse();const list=screen.getByRole("list",{name:"历史条目"});
   fireEvent.keyDown(list,{key:"Enter",code:"Enter"});fireEvent.keyUp(list,{key:"Enter",code:"Enter"});
-  await screen.findByText("已复制，可手动粘贴。");expect(f.copy).toHaveBeenCalledTimes(1);expect(f.paste).toHaveBeenCalledTimes(0);
+  await screen.findByText("已复制，可手动粘贴。");
+  expect(f.copy).toHaveBeenCalledTimes(1);
+  expect(f.hide).toHaveBeenCalledExactlyOnceWith(true);
+  expect(f.paste).not.toHaveBeenCalled();
 });
 it("composition-ending click and key release cannot authorize paste",async()=>{
   const f=fixture();await browse();const button=screen.getByRole("button",{name:"回贴原应用"});

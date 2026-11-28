@@ -71,11 +71,36 @@ impl From<ContractError> for WriteFailure {
 }
 
 /// Registration remains pending while OS calls run without the capture-state lock.
-pub(crate) struct WriteAttempt { pub result:Result<u64,WriteFailure>,pub sequence:Option<u32>, pub receipt:Option<crate::auto_paste::Receipt> }
+pub(crate) struct WriteAttempt {
+    pub result: Result<u64, WriteFailure>,
+    pub sequence: Option<u32>,
+    pub receipt: Option<crate::auto_paste::Receipt>,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum WriteFormat { Text, Png }
+impl WriteFormat {
+    fn name(self) -> &'static str {
+        match self { Self::Text => "CF_UNICODETEXT", Self::Png => "PNG" }
+    }
+}
 pub(crate) fn write_registered_text(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],text:&[u8],before_empty:impl FnOnce()->ContractResult<()>)->WriteAttempt {
-    write_registered_text_checked(api,owner,counter,marker,text,|_|before_empty(),false)
+    write_registered_payload(api,owner,counter,marker,WriteFormat::Text,text,before_empty)
 }
 pub(crate) fn write_registered_text_checked(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],text:&[u8],before_empty:impl FnOnce(&mut dyn WriteApi)->ContractResult<()>,verify:bool)->WriteAttempt {
+    write_payload(api,owner,counter,marker,(WriteFormat::Text,text),before_empty,verify)
+}
+pub(crate) fn write_registered_payload(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],format:WriteFormat,data:&[u8],before_empty:impl FnOnce()->ContractResult<()>)->WriteAttempt {
+    write_payload(api,owner,counter,marker,(format,data),|_|before_empty(),false)
+}
+fn write_payload(
+    api: &mut dyn WriteApi,
+    owner: usize,
+    counter: u64,
+    marker: &[u8; 28],
+    (format, data): (WriteFormat, &[u8]),
+    before_empty: impl FnOnce(&mut dyn WriteApi) -> ContractResult<()>,
+    verify: bool,
+) -> WriteAttempt {
     let mut marker_set=false;
     let mut may_have_written=false;
     let mut receipt=None;
@@ -85,7 +110,7 @@ pub(crate) fn write_registered_text_checked(api:&mut dyn WriteApi,owner:usize,co
             before_empty(api)?;
             may_have_written=true;
             api.empty()?;
-            for (name,bytes) in [(super::capture::INTERNAL,marker.as_slice()),(super::capture::HISTORY,&[0u8;4]),(super::capture::CLOUD,&[0u8;4]),("CF_UNICODETEXT",text)] {
+            for (name,bytes) in [(super::capture::INTERNAL,marker.as_slice()),(super::capture::HISTORY,&[0u8;4]),(super::capture::CLOUD,&[0u8;4]),(format.name(),data)] {
                 let handle=api.allocate(bytes)?;
                 if let Err(error)=api.set(name,handle){api.free(handle);return Err(error);}
                 if name==super::capture::INTERNAL{marker_set=true;}
@@ -101,7 +126,7 @@ pub(crate) fn write_registered_text_checked(api:&mut dyn WriteApi,owner:usize,co
         if verify{
             // Finish attribution even for a late admitted writer. A receipt proves
             // clipboard state, never restores the coordinator's cancelled authority.
-            receipt=Some(confirm_completed_write(api,&PendingWrite{operation:counter,owner,marker:*marker},text)?);
+            receipt=Some(confirm_completed_write(api,&PendingWrite{operation:counter,owner,marker:*marker},data)?);
         }
         Ok(counter)
     })();
