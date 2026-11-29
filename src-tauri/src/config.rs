@@ -240,8 +240,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
     if editor_observation.is_some() && enable_auto_paste_p1 {
         return Err("editor observation and native auto paste cannot run together".into());
     }
-    if native_editor.is_some() && (enable_auto_paste_p1 || editor_observation.is_some()) {
-        return Err("native editor is exclusive with P1 and editor observation".into());
+    if native_editor.is_some() && (enable_auto_paste_p1 || editor_observation.is_some() || !measurement.is_empty()) {
+        return Err("native editor is exclusive with P1, editor observation, and measurement".into());
     }
     let measurement=if measurement.is_empty(){None}else{
         if measurement.len()!=4||!start_paused{return Err("measurement requires all four parameters and explicit start-paused".into());}
@@ -304,6 +304,13 @@ fn native_editor_pairing_requires_an_explicit_isolated_desktop_launch() {
         &["--auto-paste-observer-v1"],
         &["--auto-paste-event-diagnostic-v2"],
         &[crate::focus_evidence::CHILD_FLAG],
+        &[
+            "--start-paused",
+            "--measure-run-id", "0123456789abcdef0123456789abcdef",
+            "--measure-output", r"D:\Synthetic\stage3\measurement",
+            "--measure-cold-start-qpc", "100",
+            "--measure-qpc-frequency", "10000000",
+        ],
     ] {
         let native = [data[0], data[1], flag, exe];
         assert!(parse(&[native.as_slice(), incompatible].concat()).is_err());

@@ -1,11 +1,12 @@
 ﻿# 片羽开发启动：仅为本脚本的子进程补 .cargo/bin PATH，不修改永久环境、执行策略或审批设置。
 # 用法（沿用现有执行策略调用）：
-#   powershell -File tools\dev.ps1 [-DataDir <完整绝对路径>]
+#   powershell -File tools\dev.ps1 [-DataDir <完整绝对路径>] [-WithNativeEditor]
 # 默认每次在系统临时目录下创建独立数据目录；需要复用数据时显式传入 -DataDir。
 # 若当前执行策略阻止运行本脚本，会看到脚本被禁止运行的报错；请记录具体报错交回处理，
 # 不要使用 -ExecutionPolicy Bypass 或 Set-ExecutionPolicy 绕过。
 param(
-    [string]$DataDir = (Join-Path ([System.IO.Path]::GetTempPath()) ('Pinfeather\dev\' + [Guid]::NewGuid().ToString('N')))
+    [string]$DataDir = (Join-Path ([System.IO.Path]::GetTempPath()) ('Pinfeather\dev\' + [Guid]::NewGuid().ToString('N'))),
+    [switch]$WithNativeEditor
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,6 +46,26 @@ $resolved = [System.IO.Path]::GetFullPath($DataDir)
 New-Item -ItemType Directory -Force -Path $resolved | Out-Null
 Write-Host "数据目录：$resolved"
 Write-Host "启动参数：--data-dir $resolved --start-paused"
+
+if ($WithNativeEditor) {
+    $editorBuild = Join-Path ([IO.Path]::GetTempPath()) ('Pinfeather\native-editor-dev\' + [Guid]::NewGuid().ToString('N'))
+    $editorExe = Join-Path $editorBuild 'pinfeather-editor.exe'
+    $previousEditorOut = $env:PINFEATHER_EDITOR_OUT
+    try {
+        $env:PINFEATHER_EDITOR_OUT = $editorBuild
+        & (Join-Path $repoRoot 'native-editor\BUILD.cmd')
+        $editorBuildStatus = $LASTEXITCODE
+    } finally {
+        $env:PINFEATHER_EDITOR_OUT = $previousEditorOut
+    }
+    if ($editorBuildStatus -ne 0 -or -not (Test-Path -LiteralPath $editorExe -PathType Leaf)) {
+        Write-Host '配套编辑器构建失败，开发宿主未启动。'
+        exit 1
+    }
+    Write-Host "配套编辑器：$editorExe"
+    & npm run tauri -- dev -- -- --data-dir $resolved --start-paused --enable-native-editor-v1 $editorExe
+    exit $LASTEXITCODE
+}
 
 # tauri dev 参数语义：第一个 -- 之后是 runner(cargo) 参数，第二个 -- 之后才是应用参数
 & npm run tauri -- dev -- -- --data-dir $resolved --start-paused

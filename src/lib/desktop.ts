@@ -9,6 +9,21 @@ import { parseStatusResult, parseListClipsRequest, parseListClipsResult, parseGe
 import { parseSetExcludedAppsRequest, parseSetFavoriteRequest, parseSetFavoriteResult, parseFavoriteChange, type FavoriteChange, type SetFavoriteResult } from "./ipc";
 import { measurementEnabled, nativeMeasurement, type MeasurementTransport } from "./measurement";
 import { parseAutoPasteRequest,parseAutoPasteSnapshot,type AutoPasteControl } from "./auto-paste";
+import { parseNativeEditorOpenResult, parseNativeEditorState, type NativeEditorControl } from "./native-editor";
+
+export const nativeEditorControl: NativeEditorControl = {
+  available: isTauri(),
+  async snapshot() {
+    const state = parseNativeEditorState(await invoke("get_native_editor_state"));
+    if (!state) throw new Error("invalid native editor state");
+    return state;
+  },
+  async open() {
+    const result = parseNativeEditorOpenResult(await invoke("open_native_editor"));
+    if (!result) throw new Error("invalid native editor open result");
+    return result;
+  },
+};
 
 function settingsSnapshot(value: unknown) { const state = parseSettingsSnapshot(value); if (!state) throw new Error("invalid settings state"); return state; }
 export const nativeSettingsControl: SettingsControl = {

@@ -1,7 +1,6 @@
 #pragma once
 
-#include <windows.h>
-#include <bcrypt.h>
+#include "EditorPairing.hpp"
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -189,54 +188,23 @@ inline constexpr UINT WM_APP_IPC_WAKE = WM_APP + 1;
 inline constexpr UINT WM_APP_IPC_STOPPED = WM_APP + 2;
 inline constexpr DWORD pipe_client_access = FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
 
-class Handle {
-public:
-    explicit Handle(HANDLE value = nullptr) : value_(value == INVALID_HANDLE_VALUE ? nullptr : value) {}
-    ~Handle() { if (value_) CloseHandle(value_); }
-    Handle(const Handle&) = delete;
-    Handle& operator=(const Handle&) = delete;
-    Handle(Handle&& other) noexcept : value_(std::exchange(other.value_, nullptr)) {}
-    HANDLE get() const { return value_; }
-    explicit operator bool() const { return value_ != nullptr; }
-
-private:
-    HANDLE value_;
-};
-
 inline std::wstring pipe_name(DWORD pid) {
     return L"\\\\.\\pipe\\Pinfeather.NativeEditor.v1." + std::to_wstring(pid);
-}
-
-inline bool canonical_executable(std::wstring_view path, bool require_upper_drive = true) {
-    if (path.size() < 7 || path.size() > 1024 ||
-        (!(path[0] >= L'A' && path[0] <= L'Z') && (require_upper_drive || !(path[0] >= L'a' && path[0] <= L'z'))) ||
-        path[1] != L':' || path[2] != L'\\' ||
-        CompareStringOrdinal(path.data() + path.size() - 4, 4, L".exe", 4, TRUE) != CSTR_EQUAL)
-        return false;
-    for (size_t start = 3; start < path.size();) {
-        auto end = path.find(L'\\', start);
-        if (end == std::wstring_view::npos) end = path.size();
-        const auto part = path.substr(start, end - start);
-        if (part.empty() || part.back() == L'.' || part.back() == L' ') return false;
-        for (auto c : part) {
-            if (c < 0x20 || c == 0x7f || std::wstring_view(L"/<>:\"|?*").find(c) != std::wstring_view::npos) return false;
-        }
-        start = end + 1;
-    }
-    return true;
 }
 
 inline bool process_alive(HANDLE process) {
     return WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
 }
-inline bool process_matches(HANDLE process, const std::wstring& expected) {
+inline bool process_matches(HANDLE process, const std::wstring& expected, bool exact = false) {
     std::array<wchar_t, 32768> image{};
     DWORD length = static_cast<DWORD>(image.size());
-    return process_alive(process) && QueryFullProcessImageNameW(process, 0, image.data(), &length) &&
-           canonical_executable(std::wstring_view(image.data(), length), false) &&
-           CompareStringOrdinal(image.data(), static_cast<int>(length), expected.data(),
-                                static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL &&
-           process_alive(process);
+    if (!process_alive(process) || !QueryFullProcessImageNameW(process, 0, image.data(), &length) ||
+        !canonical_executable(std::wstring_view(image.data(), length), false)) return false;
+    if (image[0] >= L'a' && image[0] <= L'z') image[0] -= L'a' - L'A';
+    const bool matches = exact ? std::wstring_view(image.data(), length) == expected :
+        CompareStringOrdinal(image.data(), static_cast<int>(length), expected.data(),
+                             static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
+    return matches && process_alive(process);
 }
 
 inline std::string random_binding() {
@@ -336,8 +304,8 @@ inline OpState write_result(ApplicationWriteResult write, uint64_t before, uint6
 
 class IpcServer {
 public:
-    IpcServer(HWND main, std::wstring peer)
-        : main_(main), peer_(std::move(peer)), shutdown_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+    IpcServer(HWND main, std::wstring peer, bool exact_peer = false)
+        : main_(main), peer_(std::move(peer)), exact_peer_(exact_peer), shutdown_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
           stopped_(CreateEventW(nullptr, TRUE, FALSE, nullptr)), io_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
         if (!shutdown_ || !stopped_ || !io_) throw std::runtime_error("Could not create native IPC events");
     }
@@ -361,6 +329,7 @@ private:
     friend void pipe_self_test();
     HWND main_;
     std::wstring peer_;
+    bool exact_peer_;
     LocalPipe pipe_;
     Handle shutdown_, stopped_, io_;
     std::mutex queue_guard_;
@@ -471,7 +440,7 @@ private:
                 ULONG pid = 0;
                 if (GetNamedPipeClientProcessId(pipe_.get(), &pid) && pid != 0) {
                     auto client = std::make_shared<Handle>(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
-                    if (*client && process_matches(client->get(), peer_)) conversation(pid, client);
+                    if (*client && process_matches(client->get(), peer_, exact_peer_)) conversation(pid, client);
                 }
                 DisconnectNamedPipe(pipe_.get());
             }

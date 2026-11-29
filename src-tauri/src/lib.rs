@@ -136,6 +136,7 @@ pub(crate) fn build_quick_panel(app:&tauri::App,profile:std::path::PathBuf,scrip
 
 pub fn run(args: HostArgs) {
     use tauri::{Manager,Emitter};
+    let native_pairing = auto_paste::editor::pairing::discover(&args);
     let measurement=match args.measurement.as_ref().map(|m|m.open(&args.data_dir,&measurement::Qpc)).transpose(){Ok(host)=>measurement::Measurement(host.map(std::sync::Arc::new)),Err(error)=>{eprintln!("pinfeather measurement: {error:?}");std::process::exit(1);}};
     let prepared = match config::prepare_data_dir(&args.data_dir) {
         Ok(prepared) => prepared,
@@ -147,7 +148,7 @@ pub fn run(args: HostArgs) {
     let data_dir=prepared.data_dir;
     let webview_dir = prepared.webview_dir;
 
-    let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::request_auto_paste_v1,commands::get_auto_paste_state_v1,commands::manage_history,commands::get_status,commands::list_clips,commands::get_clip_text,commands::get_clip_png_preview,commands::set_clip_favorite,commands::copy_clip_text,commands::copy_clip_png,commands::get_manual_panel_state,commands::open_manual_panel,commands::ready_manual_panel,commands::hide_manual_panel,commands::copy_manual_panel_text,commands::copy_manual_panel_png,commands::copy_manual_panel_merged_text,commands::get_residency_state,commands::request_exit,commands::retry_exit_saving,commands::get_settings_state,commands::apply_excluded_apps,commands::get_startup_capture,commands::set_startup_capture,commands::measure_start_model,commands::measure_invalidate,commands::measure_stop_model,commands::measure_list_clips,commands::measure_ready];
+    let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::get_native_editor_state,commands::open_native_editor,commands::request_auto_paste_v1,commands::get_auto_paste_state_v1,commands::manage_history,commands::get_status,commands::list_clips,commands::get_clip_text,commands::get_clip_png_preview,commands::set_clip_favorite,commands::copy_clip_text,commands::copy_clip_png,commands::get_manual_panel_state,commands::open_manual_panel,commands::ready_manual_panel,commands::hide_manual_panel,commands::copy_manual_panel_text,commands::copy_manual_panel_png,commands::copy_manual_panel_merged_text,commands::get_residency_state,commands::request_exit,commands::retry_exit_saving,commands::get_settings_state,commands::apply_excluded_apps,commands::get_startup_capture,commands::set_startup_capture,commands::measure_start_model,commands::measure_invalidate,commands::measure_stop_model,commands::measure_list_clips,commands::measure_ready];
     tauri::Builder::default()
         .invoke_handler(move |request| {
             if request.message.command() == "set_capture_enabled" { commands::set_capture_enabled(request) }
@@ -185,10 +186,11 @@ pub fn run(args: HostArgs) {
             .build()?;
             let quick=build_quick_panel(app,webview_dir,measurement.script());
             let panel_hwnd = quick.as_ref().ok().and_then(|window| window.hwnd().ok()).map(|handle| handle.0 as usize);
-            let panel = manual_panel::PanelHost::new(app.handle().clone(), panel_hwnd.is_some(), args.enable_auto_paste_p1 || args.native_editor.is_some())
+            let (auto_paste, editor) = native_pairing.panel_settings(args.enable_auto_paste_p1);
+            let panel = manual_panel::PanelHost::new(app.handle().clone(), panel_hwnd.is_some(), auto_paste)
                 .with_panel_hwnd(panel_hwnd)
                 .with_editor_observation(args.editor_observation)
-                .with_native_editor(args.native_editor);
+                .with_native_editor(editor);
             let panel = std::sync::Arc::new(panel);
             app.manage(panel.clone());
             if let Ok(quick)=quick {
@@ -208,7 +210,8 @@ pub fn run(args: HostArgs) {
                 });
                 panel.start_hotkey();
             }
-            let residency=residency::DesktopResidency::new(app.handle().clone(),runtime,panel);
+            let launcher = auto_paste::editor::launcher::NativeEditorLauncher::new(native_pairing);
+            let residency=residency::DesktopResidency::new(app.handle().clone(),runtime,panel,launcher);
             app.manage(residency.clone());residency.install_tray();
             if let Some(host)=&measurement.0{let ready=residency.coordinator.snapshot().tray_available&&residency.effects.panel.sessions.snapshot().hotkey=="ready";let _=host.native_ready(ready,||measurement::native_state(&window));}
             let m=measurement.clone();

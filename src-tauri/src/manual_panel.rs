@@ -7,6 +7,7 @@ use crate::native_ime_gate::{Presentation,PresentPermit};
 use crate::auto_paste::editor::broker::{EditorPairing, windows::{observe_editor, ObservedEditor, ReturnFailure}};
 use crate::auto_paste::{
     editor::native::{self, ForegroundSample, NativeEditorTarget, CAPTURE_BUDGET},
+    editor::pairing::Pair,
     EditorTarget,
 };
 use serde::Serialize;
@@ -532,7 +533,7 @@ pub struct PanelHost {
     pub hotkey:Mutex<Option<crate::platform::hotkey::HotkeyOwner>>,
     dispatch_pending: DispatchGate,
     editor_observation: Option<EditorPairing>,
-    native_editor: Option<String>,
+    native_editor: Option<Pair>,
 }
 
 enum HotkeyCapture {
@@ -732,7 +733,7 @@ impl PanelHost {
     pub(crate) fn invalidate_panel_hwnd(&self) {
         self.window.1.invalidate();
     }
-    pub(crate) fn with_native_editor(mut self, native_editor: Option<String>) -> Self {
+    pub(crate) fn with_native_editor(mut self, native_editor: Option<Pair>) -> Self {
         self.native_editor = native_editor;
         self
     }
@@ -803,7 +804,7 @@ impl PanelHost {
         HotkeyCapture::Editor(captured)
     }
 
-    fn capture_native(&self, expected: &str, deadline: Instant) -> Option<NativeCapture> {
+    fn capture_native(&self, expected: &Pair, deadline: Instant) -> Option<NativeCapture> {
         let panel = self.window.hwnd()?;
         let revision = self.sessions.observation_revision()?;
         let sample = native::sample_foreground(expected, deadline);

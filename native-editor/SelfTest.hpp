@@ -174,8 +174,211 @@ inline void pipe_self_test() {
     }
 }
 
+class LayoutProbe final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, ITextStoreACPSink> {
+public:
+    TextStore* store = nullptr;
+    int calls = 0;
+    bool delivered_during_callback = false;
+    unsigned layout_reentries = 0;
+    STDMETHODIMP OnTextChange(DWORD, const TS_TEXTCHANGE*) override { return S_OK; }
+    STDMETHODIMP OnSelectionChange() override { dirty_twice(); return S_OK; }
+    STDMETHODIMP OnLayoutChange(TsLayoutCode, TsViewCookie) override {
+        ++calls;
+        if (layout_reentries) {
+            --layout_reentries;
+            HRESULT nested = E_FAIL;
+            const HRESULT result = store->RequestLock(TS_LF_READ, &nested);
+            if (FAILED(result) || FAILED(nested)) return E_FAIL;
+        }
+        return S_OK;
+    }
+    STDMETHODIMP OnStatusChange(DWORD) override { return S_OK; }
+    STDMETHODIMP OnAttrsChange(LONG, LONG, ULONG, const TS_ATTRID*) override { return S_OK; }
+    STDMETHODIMP OnLockGranted(DWORD) override { dirty_twice(); return S_OK; }
+    STDMETHODIMP OnStartEditTransaction() override { return S_OK; }
+    STDMETHODIMP OnEndEditTransaction() override { return S_OK; }
+private:
+    void dirty_twice() {
+        const int before = calls;
+        store->layout_changed();
+        store->layout_changed();
+        delivered_during_callback |= before != calls;
+    }
+};
+
+inline void product_editing_self_test() {
+    auto store = Microsoft::WRL::Make<TextStore>();
+    require(store, "Viewport store allocation");
+    const std::wstring text = std::wstring(180, L'W') + L"\U0001FAB6";
+    check(store->RuntimeClassInitialize(text), "Viewport store initialization");
+    const HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"",
+                                       WS_POPUP | WS_VISIBLE, 30000, 30000, 105, 40,
+                                       nullptr, nullptr, nullptr, nullptr);
+    require(window, "Viewport fixture creation");
+    const auto cleanup = std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)>(window, DestroyWindow);
+    store->attach(window);
+    const auto x_at = [&](LONG offset) {
+        HDC dc = GetDC(window);
+        require(dc, "Viewport fixture device context");
+        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+        const int x = store->x_at(dc, offset);
+        require(store->offset_at(dc, x) == offset, "Viewport paint and hit testing disagree");
+        ReleaseDC(window, dc);
+        return x;
+    };
+    const LONG end = store->length();
+    const auto initial_version = store->version();
+    store->resize_view();
+    require(x_at(0) < 0 && x_at(end) < 105 && store->version() == initial_version && !store->undo(),
+            "Viewport scroll did not reveal the caret without a write");
+    extend_drag(*store.Get(), -1);
+    require(store->selection().anchor == end && store->selection().active == end - 2,
+            "Reverse drag split a surrogate pair or moved the anchor");
+    extend_drag(*store.Get(), 1);
+    require(store->selection().anchor == end && store->selection().active == end, "Forward drag did not close the selection");
+    store->select({end, 0});
+    require(x_at(0) == TextStore::left, "Reverse selection did not reveal its active edge");
+    const RECT visible{0, 0, 105, 40};
+    const RECT left = TextStore::clip_layout({-50, 9, -20, 28}, visible);
+    const RECT right = TextStore::clip_layout({120, 9, 140, 28}, visible);
+    require(left.left == 0 && left.right == 1 && right.left == 104 && right.right == 105,
+            "Offscreen text extents did not pin to a visible edge");
+    check(store->replace_selection(L"x"), "Shrink scrolled text");
+    require(x_at(0) == TextStore::left && store->undo() && store->text() == text,
+            "Viewport shrink or undo did not restore the visible active edge");
+    store->select({end, end});
+    const int wide_offset = x_at(0);
+    require(SetWindowPos(window, nullptr, 0, 0, 72, 40, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+            "Shrink viewport fixture");
+    ValidateRect(window, nullptr);
+    store->resize_view();
+    require(x_at(0) < wide_offset && x_at(end) < 72 && GetUpdateRect(window, nullptr, FALSE),
+            "Viewport offset changed without invalidating the text control");
+    store->select({end, 0});
+
+    auto sink = Microsoft::WRL::Make<LayoutProbe>();
+    require(sink, "Layout notification probe allocation");
+    sink->store = store.Get();
+    check(store->AdviseSink(__uuidof(ITextStoreACPSink), sink.Get(), TS_AS_LAYOUT_CHANGE | TS_AS_SEL_CHANGE),
+          "Advise viewport probe");
+    HRESULT locked = E_FAIL;
+    check(store->RequestLock(TS_LF_READ, &locked), "Request viewport read lock");
+    check(locked, "Viewport read lock granted");
+    require(sink->calls == 1 && !sink->delivered_during_callback, "Layout notifications escaped the TSF lock");
+    store->select({end, end});
+    require(sink->calls == 2 && !sink->delivered_during_callback, "Layout notifications reentered the selection callback");
+    sink->layout_reentries = 2;
+    store->layout_changed();
+    require(sink->calls == 4 && !sink->delivered_during_callback, "The synchronous layout limit was not respected");
+    MSG pending{};
+    require(PeekMessageW(&pending, window, WM_APP_LAYOUT_FLUSH, WM_APP_LAYOUT_FLUSH, PM_REMOVE),
+            "Dirty layout was not posted after the second callback reentry");
+    store->dispatch_layout_flush();
+    require(sink->calls == 5 && !PeekMessageW(&pending, window, WM_APP_LAYOUT_FLUSH, WM_APP_LAYOUT_FLUSH, PM_REMOVE),
+            "The deferred layout notification was not coalesced");
+    sink->layout_reentries = 2;
+    store->layout_dirty_ = true;
+    store->flush_layout(+[](HWND, UINT, WPARAM, LPARAM) -> BOOL { return FALSE; });
+    require(sink->calls == 7 && store->has_pending_layout_flush() &&
+            !PeekMessageW(&pending, window, WM_APP_LAYOUT_FLUSH, WM_APP_LAYOUT_FLUSH, PM_REMOVE),
+            "Failed layout posting lost the pending notification");
+    store->retry_layout_flush();
+    require(sink->calls == 8 && !store->has_pending_layout_flush(),
+            "The GUI retry did not deliver the pending layout notification");
+    check(store->UnadviseSink(sink.Get()), "Unadvise viewport probe");
+
+    EditorWindow app(L"", nullptr);
+    auto& drag = app.a_view_;
+    app.main_ = window;
+    drag.window = window;
+    auto& dragged_store = *drag.editor->store.Get();
+    dragged_store.attach(window);
+    check(dragged_store.replace_selection(text), "Seed drag fixture");
+    dragged_store.select({0, 0});
+    drag.dragging = true;
+    auto capture = std::make_shared<Operation>(Action::Capture, GetTickCount64() + 500);
+    capture->hwnd = capture->focus = window;
+    app.queue_edit(capture);
+    drag.dragging = false;
+    require(capture->state.load() == OpState::Refused && std::string_view(capture->reason) == "busy" &&
+            !app.binding_, "A capture queued during drag was not refused before mouse release");
+
+    SetCapture(window);
+    require(GetCapture() == window, "Drag fixture capture");
+    drag.dragging = true;
+    EditorWindow::track_drag(drag, 100);
+    const auto edge = dragged_store.selection();
+    require(edge.anchor == 0 && edge.active > 0 && edge.active < end, "First outside move did not reach the visible edge");
+    EditorWindow::release_drag(drag, 100);
+    require(!drag.dragging && GetCapture() != window && dragged_store.selection().active == edge.active,
+            "Releasing before the timer lost the edge selection");
+
+    require(SetWindowPos(window, nullptr, 0, 0, 400, 40, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+            "Resize scrolled click fixture");
+    dragged_store.select({0, dragged_store.length()});
+    check(dragged_store.replace_selection(std::wstring(180, L'i')), "Seed scrolled click fixture");
+    const int edge_x = 1;
+    EditorWindow::begin_drag(drag, edge_x, false);
+    const auto pressed = dragged_store.selection();
+    HDC drag_dc = GetDC(window);
+    require(drag_dc, "Scrolled click fixture device context");
+    SelectObject(drag_dc, GetStockObject(DEFAULT_GUI_FONT));
+    const auto shifted = dragged_store.offset_at(drag_dc, edge_x);
+    ReleaseDC(window, drag_dc);
+    require(drag.dragging && pressed.anchor == pressed.active && pressed.active > 0 && shifted != pressed.active,
+            "The scrolled click fixture did not change hit testing after mouse down");
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&drag));
+    EditorWindow::field_proc(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(edge_x, 1));
+    SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+    EditorWindow::release_drag(drag, edge_x);
+    require(!drag.dragging && dragged_store.selection().anchor == pressed.active &&
+            dragged_store.selection().active == pressed.active, "A vertical edge move created a selection");
+    EditorWindow::begin_drag(drag, 150, false);
+    const auto anchor = dragged_store.selection().active;
+    require(drag.dragging, "Release-position fixture capture");
+    EditorWindow::release_drag(drag, 220);
+    require(dragged_store.selection().anchor == anchor && dragged_store.selection().active != anchor,
+            "Mouse up ignored the final changed position");
+
+    using namespace editor_pairing;
+    require(!directory_case_result(TRUE, FILE_CS_FLAG_CASE_SENSITIVE_DIR, ERROR_SUCCESS).allows_pairing() &&
+            directory_case_result(TRUE, 0, ERROR_SUCCESS).allows_pairing(),
+            "Known case sensitivity did not control directory pairing");
+    for (const DWORD error : {ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER})
+        require(directory_case_result(FALSE, 0, error).allows_pairing(), "Compatible volume rejected");
+    for (const DWORD error : {ERROR_ACCESS_DENIED, ERROR_READ_FAULT})
+        require(!directory_case_result(FALSE, 0, error).allows_pairing(), "Directory query failure accepted");
+    constexpr auto root_options = file_open_options(PathKind::DriveRoot);
+    constexpr auto ancestor_options = file_open_options(PathKind::AncestorDirectory);
+    static_assert(root_options.access == FILE_READ_ATTRIBUTES && !(root_options.access & FILE_LIST_DIRECTORY));
+    static_assert(root_options.share == (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE));
+    static_assert(ancestor_options.access == (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE));
+    static_assert(ancestor_options.share == (FILE_SHARE_READ | FILE_SHARE_WRITE));
+    static_assert(root_options.flags == (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) &&
+                  ancestor_options.flags == root_options.flags);
+    const auto executable = current_exe();
+    PathStatus failure{};
+    require(executable && open_checked(executable->substr(0, 3), PathKind::DriveRoot, failure),
+            "Drive-root attribute query failed");
+    const auto locked_executable = executable ? lock_exe(*executable, failure) : std::nullopt;
+    require(locked_executable && locked_executable->ancestors.size() ==
+            static_cast<size_t>(std::count(executable->begin(), executable->end(), L'\\') - 1),
+            "Paired executable did not lock exactly the ancestors below the drive root");
+    static_assert(handoff_exit_code == 3 && handoff_timeout_exit_code == 5);
+    const auto name = L"Local\\Pinfeather.Editor.SelfTest." + std::to_wstring(GetCurrentProcessId());
+    const MutexClaim primary(name);
+    require(primary.status() == MutexStatus::Acquired, "The first mutex claim did not acquire the instance");
+    MutexStatus status = MutexStatus::Failed;
+    std::thread contender([&] { status = MutexClaim(name).status(); });
+    contender.join();
+    require(status == MutexStatus::Occupied && mutex_status(WAIT_ABANDONED) == MutexStatus::Acquired,
+            "Instance contention or abandoned ownership was classified incorrectly");
+}
+
 inline int self_test() {
     phase_one_self_test();
+    product_editing_self_test();
     using F = wire::Field;
     const std::string capture = R"({"kind":"capture","version":1,"session":"0123456789abcdef0123456789abcdef","hwnd":123,"focus_hwnd":42,"lease_ms":15000})";
     const auto decoded = wire::decode(wire::frame(capture), wire::control_size);
@@ -314,7 +517,11 @@ inline int self_test() {
     require(activate_before(600, clock, [] { require(false, "Expired handoff tried to activate"); return false; },
                             is_foreground, [](UINT) { return false; }) == PanelActivation::NotStarted,
             "Expired activation was not classified as unstarted");
+    const auto key = editor_pairing::key(L"D:\\片 羽\\straße\\pinfeather-editor.exe",
+                                         L"D:\\片 羽\\İş\\pinfeather.exe");
+    require(key && key->mutex_name == L"Local\\Pinfeather.Editor.Pair.b0109ec1ea7be667d0cf02c979929e55" &&
+            key->ready_tag == 0x67e67beac19e10b1ULL, "Pairing key differs from the Windows golden vector");
     pipe_self_test();
-    std::puts(R"({"native_frames":true,"payload_boundaries":true,"reverse_selection_undo":true,"admit_before_clock":true,"set_text_zero_write":true,"application_composition_identity":true,"activation_rules":true,"handoff_activation_budget":true,"client_close_first":true,"shutdown":true})");
+    std::puts(R"({"native_frames":true,"payload_boundaries":true,"reverse_selection_undo":true,"admit_before_clock":true,"set_text_zero_write":true,"application_composition_identity":true,"activation_rules":true,"handoff_activation_budget":true,"pairing_key_golden":true,"horizontal_viewport":true,"drag_selection":true,"deferred_layout":true,"single_instance":true,"drag_capture_busy":true,"drag_release_at_edge":true,"resize_repaint":true,"layout_async_follow_up":true,"case_sensitive_paths":true,"drive_root_case_check":true,"stationary_scrolled_click":true,"layout_post_failure_retry":true,"handoff_exit_codes":true,"client_close_first":true,"shutdown":true})");
     return 0;
 }

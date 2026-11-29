@@ -2,6 +2,7 @@
 use std::sync::Arc;
 use crate::{contracts::*,host::HostRuntime};
 use crate::startup_capture::StartupCaptureSnapshot;
+use crate::{auto_paste::editor::launcher::{NativeEditorState, OpenResult}, residency::DesktopResidency};
 
 pub fn validate_caller(label:&str,url:&tauri::Url)->ContractResult<()> {
     if !matches!(label,"main"|"quick-panel")||!crate::navigation_allowed(url,cfg!(debug_assertions)) {
@@ -17,6 +18,32 @@ fn authorize_main(window:&tauri::WebviewWindow)->ContractResult<()>{validate_mai
 pub fn validate_panel_caller(label:&str,url:&tauri::Url)->ContractResult<()>{validate_caller(label,url)?;if label!="quick-panel"{return Err(ContractError::new(ErrorCode::PermissionUnknown,"panel window required"));}Ok(())}
 fn authorize_panel(window:&tauri::WebviewWindow)->ContractResult<()>{validate_panel_caller(window.label(),&window.url().map_err(|_|ContractError::new(ErrorCode::PermissionUnknown,"caller is not allowed"))?)}
 fn join_failed()->ContractError{ContractError::new(ErrorCode::CleanupFailed,"runtime request failed")}
+
+#[tauri::command]
+pub(crate) async fn get_native_editor_state(
+    window: tauri::WebviewWindow,
+    owner: tauri::State<'_, Arc<DesktopResidency>>,
+) -> ContractResult<NativeEditorState> {
+    authorize_main(&window)?;
+    let launcher = owner.effects.launcher.clone();
+    tauri::async_runtime::spawn_blocking(move || launcher.state()).await.map_err(|_| join_failed())
+}
+
+#[tauri::command]
+pub(crate) async fn open_native_editor(
+    window: tauri::WebviewWindow,
+    owner: tauri::State<'_, Arc<DesktopResidency>>,
+) -> ContractResult<OpenResult> {
+    authorize_main(&window)?;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    unsafe { AllowSetForegroundWindow(ASFW_ANY); }
+    let launcher = owner.effects.launcher.clone();
+    let residency = owner.coordinator.clone();
+    if !residency.running() || launcher.sealed() {
+        return Ok(OpenResult::Stopped);
+    }
+    tauri::async_runtime::spawn_blocking(move || launcher.open(&residency)).await.map_err(|_| join_failed())
+}
 
 fn measurement_caller(window:&tauri::WebviewWindow)->crate::measurement::Result<()> {authorize(window).map_err(|_|crate::measurement::MeasureError::WrongWindow)}
 fn measurement_request<T:serde::de::DeserializeOwned>(value:serde_json::Value)->crate::measurement::Result<T>{serde_json::from_value(value).map_err(|_|crate::measurement::MeasureError::InvalidContract)}

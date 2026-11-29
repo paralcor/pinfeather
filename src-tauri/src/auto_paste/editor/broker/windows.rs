@@ -288,6 +288,14 @@ pub(in crate::auto_paste::editor) fn process_image(process: HANDLE) -> Option<St
     String::from_utf16(&path[..len as usize]).ok()
 }
 
+pub(in crate::auto_paste::editor) fn process_matches_image(process: HANDLE, expected: &str) -> bool {
+    let live = || unsafe { WaitForSingleObject(process, 0) == WAIT_TIMEOUT };
+    live() && process_image(process).is_some_and(|path| {
+        let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+        super::super::pairing::uppercase_drive(path) == expected
+    }) && live()
+}
+
 fn approved_edge_image(process: HANDLE) -> bool {
     process_image(process).is_some_and(|path| {
         [

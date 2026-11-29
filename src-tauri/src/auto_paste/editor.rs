@@ -16,6 +16,8 @@ pub(crate) mod transport;
 #[allow(dead_code)] // The native host entry point will own this handshake.
 pub(crate) mod broker;
 pub(crate) mod native;
+pub(crate) mod pairing;
+pub(crate) mod launcher;
 
 // The transport is qualified separately. These fields stay inside the host
 // until there is a trusted editor binding.

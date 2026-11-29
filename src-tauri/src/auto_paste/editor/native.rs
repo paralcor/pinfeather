@@ -1,6 +1,7 @@
 //! The companion editor uses one authenticated message pipe per captured session.
 use super::{
     broker::{windows::{creation_time, foreground::ForegroundWatch, matches_copy_foreground, matches_foreground, open_window_process, process_image}, WindowIdentity},
+    pairing::{LaunchPathError, LockedExe, Pair, PairingStatus},
     transport::{control_body, valid_id, MAX_CONTROL_FRAME, VERSION},
     Cancellation, EditorCommit, EditorReply, EditorResult, EditorTarget,
 };
@@ -71,6 +72,7 @@ pub(crate) enum CaptureFailure { CaptureComposing, CaptureUnavailable, NotFocuse
 pub(crate) enum CaptureError {
     Io(io::Error),
     Editor(CaptureFailure),
+    ChangedSinceDiscovery,
 }
 impl From<io::Error> for CaptureError {
     fn from(value: io::Error) -> Self { Self::Io(value) }
@@ -78,6 +80,7 @@ impl From<io::Error> for CaptureError {
 impl CaptureError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
+            Self::ChangedSinceDiscovery => "changed_since_discovery",
             Self::Editor(CaptureFailure::CaptureComposing) => "capture_composing",
             Self::Editor(CaptureFailure::CaptureUnavailable) => "capture_unavailable",
             Self::Editor(CaptureFailure::NotFocused) => "not_focused",
@@ -164,7 +167,8 @@ fn focus_hwnd(window: WindowIdentity) -> Option<usize> {
     (tid == window.thread_id && pid == window.pid).then_some(info.hwndFocus as usize)
 }
 
-pub(crate) fn sample_foreground(expected: &str, deadline: Instant) -> io::Result<ForegroundSample> {
+pub(crate) fn sample_foreground(pair: &Pair, deadline: Instant) -> io::Result<ForegroundSample> {
+    let expected = pair.editor.as_str();
     remaining(deadline)?;
     let hwnd = unsafe { GetForegroundWindow() };
     let mut pid = 0;
@@ -175,7 +179,7 @@ pub(crate) fn sample_foreground(expected: &str, deadline: Instant) -> io::Result
     let window = WindowIdentity { hwnd: hwnd as usize, pid, thread_id, process_created };
     if !process_alive(raw) || !matches_copy_foreground(window) { return Err(denied()); }
     let path = process_path(raw)?;
-    if !same_path(&path, expected)? {
+    if path != expected {
         let leaf = |value: &str| Path::new(value).file_name().and_then(|name| name.to_str()).map(str::to_owned);
         let (Some(actual), Some(expected)) = (leaf(&path), leaf(expected)) else { return Err(denied()); };
         let origin = CopyOrigin { window, process };
@@ -238,8 +242,9 @@ pub fn connect_native_editor_fixture(pid: u32, expected: &str, deadline: Instant
 pub fn paste_native_editor_fixture(pid: u32, expected: &str, windows: (usize, usize),
     panel: usize, text: &str, delay: Duration) -> io::Result<EditorResult> {
     let sample = fixture_sample(pid, windows.0, windows.1)?;
+    if !same_path(&process_path(sample.process.as_raw_handle())?, expected)? { return Err(denied()); }
     let session = uuid::Uuid::new_v4().simple().to_string();
-    let target = NativeEditorTarget::capture_with_foreground(sample, expected, panel, session.clone(),
+    let target = NativeEditorTarget::capture_with_foreground(sample, panel, session.clone(),
         Instant::now() + CAPTURE_BUDGET, CaptureForeground::Fixture).map_err(|error| io::Error::other(error.code()))?;
     let cancel = Cancellation::new(Instant::now() + Duration::from_secs(3));
     if !target.handoff(panel) || !target.begin_hide(&cancel) || !target.restore(&cancel) {
@@ -377,14 +382,16 @@ impl NativeEditorTarget {
         })
     }
 
-    pub(crate) fn capture(original: WindowSample, expected: &str, panel: usize,
+    pub(crate) fn capture(original: WindowSample, pair: &Pair, panel: usize,
         session: String, deadline: Instant) -> Result<Arc<Self>, CaptureError> {
-        Self::capture_with_foreground(original, expected, panel, session, deadline, CaptureForeground::Desktop)
+        remaining(deadline)?;
+        let _image = lock_capture_image(pair, original.process.as_raw_handle())?;
+        Self::capture_with_foreground(original, panel, session, deadline, CaptureForeground::Desktop)
     }
 
-    fn capture_with_foreground(original: WindowSample, expected: &str, panel: usize,
+    fn capture_with_foreground(original: WindowSample, panel: usize,
         session: String, deadline: Instant, foreground: CaptureForeground) -> Result<Arc<Self>, CaptureError> {
-        if !valid_id(&session) || !same_path(&process_path(original.process.as_raw_handle())?, expected)? {
+        if !valid_id(&session) {
             return Err(denied().into());
         }
         let expiry = Instant::now() + LEASE;
@@ -506,6 +513,14 @@ impl NativeEditorTarget {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Done;
         result.and_then(reply)
     }
+}
+
+pub(super) fn lock_capture_image(pair: &Pair, process: HANDLE) -> Result<LockedExe, CaptureError> {
+    pair.lock_process_image(process).map_err(|error| match error {
+        LaunchPathError::ChangedSinceDiscovery => CaptureError::ChangedSinceDiscovery,
+        LaunchPathError::Unavailable(PairingStatus::Busy) => CaptureError::Editor(CaptureFailure::Busy),
+        LaunchPathError::Unavailable(_) => denied().into(),
+    })
 }
 
 impl WindowSample {

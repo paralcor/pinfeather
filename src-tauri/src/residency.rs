@@ -2,6 +2,7 @@
 use std::{sync::{Arc,Mutex,mpsc},thread::JoinHandle,time::{Duration,Instant}};
 use crate::{contracts::{ContractError,ContractResult,ErrorCode,StatusResult},host::HostRuntime,manual_panel::PanelHost};
 use tauri::{Emitter,Manager};
+use crate::auto_paste::editor::launcher::NativeEditorLauncher;
 
 #[derive(Debug,Clone,serde::Serialize)]
 pub struct ResidencySnapshot {pub revision:String,pub phase:String,pub tray_available:bool,pub error:Option<String>}
@@ -83,7 +84,7 @@ impl Residency {
     }
 }
 
-pub struct TauriEffects {pub handle:tauri::AppHandle,pub runtime:Arc<HostRuntime>,pub panel:Arc<PanelHost>}
+pub struct TauriEffects {pub handle:tauri::AppHandle,pub runtime:Arc<HostRuntime>,pub panel:Arc<PanelHost>,pub(crate) launcher:Arc<NativeEditorLauncher>}
 impl ResidencyEffects for TauriEffects {
     fn tray_available(&self)->Result<bool,String>{
         let Some(tray)=self.handle.tray_by_id("pinfeather-residency")else{return Ok(false);};
@@ -91,7 +92,7 @@ impl ResidencyEffects for TauriEffects {
     }
     fn show_main(&self)->Result<(),String>{let w=self.handle.get_webview_window("main").ok_or("主窗口不可用。")?;w.show().and_then(|_|w.set_focus()).map_err(|_|"主窗口显示失败，请保留现有入口并重试退出。".into())}
     fn hide_main(&self)->Result<(),String>{if let Some(m)=self.handle.try_state::<crate::measurement::Measurement>(){m.invalidate_window("main","hidden");}self.handle.get_webview_window("main").ok_or("主窗口不可用。")?.hide().map_err(|_|"主窗口隐藏失败，窗口将保留。".into())}
-    fn seal(&self,deadline:Instant){if let Some(m)=self.handle.try_state::<crate::measurement::Measurement>(){m.invalidate_window("main","stopping");m.invalidate_window("quick-panel","stopping");}self.panel.auto_paste.seal();self.panel.sessions.seal();self.runtime.begin_shutdown(deadline);}
+    fn seal(&self,deadline:Instant){self.launcher.seal();if let Some(m)=self.handle.try_state::<crate::measurement::Measurement>(){m.invalidate_window("main","stopping");m.invalidate_window("quick-panel","stopping");}self.panel.auto_paste.seal();self.panel.sessions.seal();self.runtime.begin_shutdown(deadline);}
     fn cleanup(&self,deadline:Instant)->Result<(),CleanupError>{
         cleanup_owners(deadline,|until|self.panel.stop_until(until),|until|self.runtime.shutdown_until(until),|until|crate::platform::auto_paste::cleanup(until))
     }
@@ -125,7 +126,7 @@ fn tray_capture_text(status: &StatusResult, settings_blocked: bool, running: boo
     if startup_warning { format!("{text} · 启动偏好未保存") } else { text.into() }
 }
 impl DesktopResidency {
-    pub fn new(handle:tauri::AppHandle,runtime:Arc<HostRuntime>,panel:Arc<PanelHost>)->Arc<Self>{Arc::new(Self{coordinator:Residency::new(),effects:Arc::new(TauriEffects{handle,runtime,panel}),tray:Mutex::new(None),menus:Mutex::new(None)})}
+    pub(crate) fn new(handle:tauri::AppHandle,runtime:Arc<HostRuntime>,panel:Arc<PanelHost>,launcher:NativeEditorLauncher)->Arc<Self>{Arc::new(Self{coordinator:Residency::new(),effects:Arc::new(TauriEffects{handle,runtime,panel,launcher:Arc::new(launcher)}),tray:Mutex::new(None),menus:Mutex::new(None)})}
     pub fn install_tray(self:&Arc<Self>){
         let result=(||->tauri::Result<()>{
             use tauri::{menu::{Menu,MenuItem},tray::TrayIconBuilder};let h=&self.effects.handle;

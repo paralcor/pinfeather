@@ -19,6 +19,7 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+inline constexpr UINT WM_APP_LAYOUT_FLUSH = WM_APP + 3;
 
 struct Selection {
     LONG anchor{};
@@ -66,14 +67,29 @@ public:
         });
     }
 
-    void attach(HWND window) { window_ = window; }
+    void attach(HWND window) {
+        window_ = window;
+        layout_posted_ = false;
+    }
+    void resize_view() {
+        const int before = scroll_x_;
+        update_viewport();
+        if (window_ && scroll_x_ != before) InvalidateRect(window_, nullptr, FALSE);
+        layout_changed();
+    }
     void layout_changed() {
-        if (sink_ && !lock_ && !notifying_ && (mask_ & TS_AS_LAYOUT_CHANGE)) {
-            notifying_ = true;
-            auto sink = sink_;
-            sink->OnLayoutChange(TS_LC_CHANGE, view);
-            notifying_ = false;
-        }
+        layout_dirty_ = true;
+        flush_layout();
+    }
+    void dispatch_layout_flush() {
+        layout_posted_ = false;
+        flush_layout();
+    }
+    bool has_pending_layout_flush() const {
+        return layout_dirty_ && !layout_posted_ && !lock_ && !notifying_ && window_ && IsWindow(window_);
+    }
+    void retry_layout_flush() {
+        if (has_pending_layout_flush()) flush_layout();
     }
 
     void select(Selection selection) {
@@ -86,6 +102,7 @@ public:
         TS_TEXTCHANGE change{};
         const HRESULT result = replace(selection_.start(), selection_.end(), text, &change);
         if (result == S_OK) notify(&change, true);
+        else flush_layout();
         return result;
     }
 
@@ -96,6 +113,7 @@ public:
         selection_ = undo_.back().selection;
         undo_.pop_back();
         ++version_;
+        update_viewport();
         notify(&change, true);
         return true;
     }
@@ -111,14 +129,12 @@ public:
     }
 
     int x_at(HDC dc, LONG offset) const {
-        SIZE size{};
-        GetTextExtentPoint32W(dc, text_.data(), offset, &size);
-        return left + size.cx;
+        return left + content_x(dc, offset) - scroll_x_;
     }
 
     LONG offset_at(HDC dc, int x) const {
         LONG start = 0;
-        int start_x = left;
+        int start_x = x_at(dc, 0);
         while (start < length()) {
             LONG end = next(start);
             int end_x = x_at(dc, end);
@@ -146,6 +162,7 @@ public:
         if (FAILED(unknown->QueryInterface(IID_PPV_ARGS(candidate.GetAddressOf()))) ||
             sink_.Get() != candidate.Get()) return CONNECT_E_NOCONNECTION;
         pending_upgrade_ = false;
+        layout_dirty_ = false;
         mask_ = 0;
         sink_.Reset();
         return S_OK;
@@ -177,6 +194,7 @@ public:
             lock_ = 0;
         }
         if (window_) InvalidateRect(window_, nullptr, FALSE);
+        flush_layout();
         return S_OK;
     }
 
@@ -349,10 +367,25 @@ public:
         ReleaseDC(window_, dc);
         RECT visible{};
         GetClientRect(window_, &visible);
-        IntersectRect(rect, &layout, &visible);
+        *rect = clip_layout(layout, visible);
         *clipped = !EqualRect(rect, &layout);
         if (!IsRectEmpty(rect)) MapWindowPoints(window_, nullptr, reinterpret_cast<POINT*>(rect), 2);
         return S_OK;
+    }
+
+    static RECT clip_layout(RECT layout, const RECT& visible) {
+        if (visible.right > visible.left) {
+            if (layout.right <= visible.left) {
+                layout.left = visible.left;
+                layout.right = visible.left + 1;
+            } else if (layout.left >= visible.right) {
+                layout.right = visible.right;
+                layout.left = visible.right - 1;
+            }
+        }
+        RECT clipped{};
+        IntersectRect(&clipped, &layout, &visible);
+        return clipped;
     }
 
     STDMETHODIMP OnStartComposition(ITfCompositionView* composition, BOOL* allowed) override {
@@ -440,9 +473,52 @@ private:
     std::optional<Snapshot> composition_before_;
     ComPtr<ITextStoreACPSink> sink_;
     DWORD mask_ = 0, lock_ = 0;
-    bool pending_upgrade_ = false, notifying_ = false;
+    bool pending_upgrade_ = false, notifying_ = false, layout_dirty_ = false, layout_posted_ = false;
     std::optional<ApplicationWrite> application_write_;
     HWND window_ = nullptr;
+    int scroll_x_ = 0;
+
+    int content_x(HDC dc, LONG offset) const {
+        SIZE size{};
+        GetTextExtentPoint32W(dc, text_.data(), offset, &size);
+        return size.cx;
+    }
+
+    void update_viewport() {
+        if (!window_) return;
+        RECT client{};
+        if (!GetClientRect(window_, &client)) return;
+        HDC dc = GetDC(window_);
+        if (!dc) return;
+        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+        constexpr int caret_width = 2;
+        const int content_w = content_x(dc, length()) + caret_width;
+        const int view_w = std::max(caret_width, static_cast<int>(client.right) - 2 * left);
+        const int active = content_x(dc, selection_.active);
+        ReleaseDC(window_, dc);
+        const int before = scroll_x_;
+        scroll_x_ = std::clamp(scroll_x_, active + caret_width - view_w, active);
+        scroll_x_ = std::clamp(scroll_x_, 0, std::max(0, content_w - view_w));
+        if (scroll_x_ != before) layout_dirty_ = true;
+    }
+
+    friend void product_editing_self_test();
+    void flush_layout(decltype(&PostMessageW) post = PostMessageW) {
+        if (lock_ || notifying_) return;
+        // A callback may request a lock and dirty layout again. Deliver one
+        // follow-up after the callback without recursing into the TSF sink.
+        for (int call = 0; layout_dirty_ && call < 2; ++call) {
+            layout_dirty_ = false;
+            if (!sink_ || !(mask_ & TS_AS_LAYOUT_CHANGE)) return;
+            notifying_ = true;
+            auto sink = sink_;
+            sink->OnLayoutChange(TS_LC_CHANGE, view);
+            notifying_ = false;
+        }
+        if (layout_dirty_ && window_ && !layout_posted_) {
+            layout_posted_ = post(window_, WM_APP_LAYOUT_FLUSH, 0, 0) != FALSE;
+        }
+    }
 
     static bool high(wchar_t ch) { return ch >= 0xD800 && ch <= 0xDBFF; }
     static bool low(wchar_t ch) { return ch >= 0xDC00 && ch <= 0xDFFF; }
@@ -468,6 +544,7 @@ private:
         if (selection_.anchor == position.anchor && selection_.active == position.active) return false;
         selection_ = position;
         ++version_;
+        update_viewport();
         return true;
     }
     void remember(Snapshot snapshot) {
@@ -490,6 +567,7 @@ private:
             text_.swap(next_value);
             selection_ = {after, after};
             ++version_;
+            update_viewport();
             return S_OK;
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
@@ -502,5 +580,6 @@ private:
         if (sink && selection && (mask_ & TS_AS_SEL_CHANGE)) sink->OnSelectionChange();
         notifying_ = false;
         if (window_) InvalidateRect(window_, nullptr, FALSE);
+        flush_layout();
     }
 };
