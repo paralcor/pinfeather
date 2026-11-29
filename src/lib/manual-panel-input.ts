@@ -5,7 +5,7 @@ type MergeAction = typeof mergeActions[number];
 export function isMergeAction(value: string | null | undefined): value is MergeAction {
   return mergeActions.some(action => action === value);
 }
-export type PanelAction = "copy" | "copy-png" | "favorite" | "hide" | MergeAction;
+export type PanelAction = "copy" | "copy-png" | "favorite" | "paste" | "hide" | MergeAction;
 export type PanelIntent = { action: PanelAction; target: EventTarget; context: string; clipId?: string };
 type Pointer = { button: number; pointerId: number; isPrimary?: boolean };
 type HeldKey = "key" | "ime-confirmation" | "ended-confirmation";

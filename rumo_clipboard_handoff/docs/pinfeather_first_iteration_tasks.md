@@ -170,7 +170,8 @@ M2 最小范围已[收口](pinfeather_acceptance_plan.md#m2-closeout)；M1 短�
 | E07 / T2 | 本机基础链路通过。Windows 11家庭版x64 build26200、Edge156.0.4314.42、WebView2 155.0.4283.62；Release主界面完成5条/7载荷及两轮重启核对，用户另行执行debug test-fixtures原生内部写回1项通过。记录见 archive/runs/20261024-095055-e07-user-acceptance，[操作指南](pinfeather_development.md)可复跑。退出两次出现WebView2窗口类注销错误1412，未发现数据/进程残留影响，根因待查 |
 | E08–E09 / T3 | 字面全文查询、稳定分页、UTF8分帧及迟到响应保护已有自动证据；普通Release真实WebView的6份合成文本搜索、预览、续读和重启通过，范围见[验收计划6.2节](pinfeather_acceptance_plan.md#62-e09-本机搜索与正文预览) |
 | 显式复制独立增量 | 实现、负责人独立离线验收及一次最小人工现场通过，见[阶段记录](pinfeather_explicit_copy_stage.md)及[验收计划6.4节](pinfeather_acceptance_plan.md#64-显式复制最小人工现场)；不计为T4或增加原4/7完成数，故障/兼容性矩阵未完成 |
-| T4–T6、A1–A11剩余矩阵 | 快捷面板手动子集见[有限证据](pinfeather_acceptance_plan.md#m1-manual-chain-20261104)，M2 最小范围见[收口](pinfeather_acceptance_plan.md#m2-closeout)；自动回贴延期，完整 T5/性能及跨应用、快速复制/交错/占用/隐私标记等扩展矩阵仍待办，R2/R3及R6规模测量保持未关闭 |
+| 配套 Windows 原生编辑器 | 产品接入自动化、Astra 4 轮零阻塞复审及真机 6 场景隔离验收通过（2026-11-29，`run-20261129-145924`，同目录无参自动配对、双击无黑框、单实例复用、多副本隔离、水平滚动与拖拽选区、微软拼音组词拒捕与原位回贴/单步撤销/剪贴板哨兵不变、退出宿主后便签存活与重启收养、清退出零残留）。接入范围为单行便签（512 UTF-16 码元）、同目录配对、主窗口打开入口及面板显式回贴；`Enter` 仍只复制纯文本，普通外部应用保持安全降级，不计入原跨应用 T4/A1 或增加 4/7 进度 |
+| T4–T6、A1–A11剩余矩阵 | 快捷面板手动子集见[有限证据](pinfeather_acceptance_plan.md#m1-manual-chain-20261104)，M2 最小范围见[收口](pinfeather_acceptance_plan.md#m2-closeout)；通用跨应用自动回贴延期，完整 T5/性能及跨应用、快速复制/交错/占用/隐私标记等扩展矩阵仍待办，R2/R3及R6规模测量保持未关闭 |
 
 执行细分见[完整方案](pinfeather_implementation_plan.md)、[E00–E15任务卡](pinfeather_execution_tasks.md)和[验收计划](pinfeather_acceptance_plan.md)。当前负责人为 Codex gpt-6-astra/high，负责协调、独立审查与验收；执行者为 Codex gpt-6.1-sol/high，仅在明确任务范围内写入，交回后停写。同一范围仅一个写者；带日期的历史角色与执行证据保持原样。W3仍受IME可行性阻塞，人工关卡保持。
 

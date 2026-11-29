@@ -45,6 +45,8 @@ impl OriginRegistry {
     pub fn len(&self)->usize{self.operations.len()}
 }
 
+/// Identity fixed before writing; it carries no completed clipboard sequence.
+pub struct PendingWrite {pub operation:u64,pub owner:usize,pub marker:[u8;28]}
 pub trait WriteApi {
     fn open(&mut self,owner:usize)->ContractResult<()>;
     fn empty(&mut self)->ContractResult<()>;
@@ -54,6 +56,12 @@ pub trait WriteApi {
     fn free(&mut self,handle:usize);
     fn close(&mut self)->ContractResult<()>;
     fn sequence(&mut self)->u32;
+    fn current_owner(&mut self)->usize{0}
+    /// Only marker/owner/sequence metadata, inside the currently held clipboard lock.
+    fn stamp(&mut self)->ContractResult<crate::auto_paste::Receipt>{Err(ContractError::new(ErrorCode::ClipboardChanged,"clipboard identity unavailable"))}
+    fn check_receipt(&mut self,_:&crate::auto_paste::Receipt)->crate::auto_paste::ReceiptCheck{crate::auto_paste::ReceiptCheck::Unknown}
+    /// With the confirmation lock held, attest the full stored bytes and origin.
+    fn attest_write(&mut self,_:&PendingWrite,_:u32,_:&[u8])->ContractResult<crate::auto_paste::Receipt>{Err(ContractError::new(ErrorCode::InjectionFailed,"clipboard completion unavailable"))}
 }
 
 #[derive(Debug)]
@@ -63,7 +71,11 @@ impl From<ContractError> for WriteFailure {
 }
 
 /// Registration remains pending while OS calls run without the capture-state lock.
-pub(crate) struct WriteAttempt { pub result:Result<u64,WriteFailure>,pub sequence:Option<u32> }
+pub(crate) struct WriteAttempt {
+    pub result: Result<u64, WriteFailure>,
+    pub sequence: Option<u32>,
+    pub receipt: Option<crate::auto_paste::Receipt>,
+}
 #[derive(Clone, Copy)]
 pub(crate) enum WriteFormat { Text, Png }
 impl WriteFormat {
@@ -71,13 +83,31 @@ impl WriteFormat {
         match self { Self::Text => "CF_UNICODETEXT", Self::Png => "PNG" }
     }
 }
-pub(crate) fn write_registered_payload(api:&mut (impl WriteApi+?Sized),owner:usize,counter:u64,marker:&[u8;28],format:WriteFormat,data:&[u8],before_empty:impl FnOnce()->ContractResult<()>)->WriteAttempt {
+pub(crate) fn write_registered_text(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],text:&[u8],before_empty:impl FnOnce()->ContractResult<()>)->WriteAttempt {
+    write_registered_payload(api,owner,counter,marker,WriteFormat::Text,text,before_empty)
+}
+pub(crate) fn write_registered_text_checked(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],text:&[u8],before_empty:impl FnOnce(&mut dyn WriteApi)->ContractResult<()>,verify:bool)->WriteAttempt {
+    write_payload(api,owner,counter,marker,(WriteFormat::Text,text),before_empty,verify)
+}
+pub(crate) fn write_registered_payload(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],format:WriteFormat,data:&[u8],before_empty:impl FnOnce()->ContractResult<()>)->WriteAttempt {
+    write_payload(api,owner,counter,marker,(format,data),|_|before_empty(),false)
+}
+fn write_payload(
+    api: &mut dyn WriteApi,
+    owner: usize,
+    counter: u64,
+    marker: &[u8; 28],
+    (format, data): (WriteFormat, &[u8]),
+    before_empty: impl FnOnce(&mut dyn WriteApi) -> ContractResult<()>,
+    verify: bool,
+) -> WriteAttempt {
     let mut marker_set=false;
     let mut may_have_written=false;
+    let mut receipt=None;
     let result=(||{
         api.open(owner)?;
         let result=(||{
-            before_empty()?;
+            before_empty(api)?;
             may_have_written=true;
             api.empty()?;
             for (name,bytes) in [(super::capture::INTERNAL,marker.as_slice()),(super::capture::HISTORY,&[0u8;4]),(super::capture::CLOUD,&[0u8;4]),(format.name(),data)] {
@@ -85,18 +115,45 @@ pub(crate) fn write_registered_payload(api:&mut (impl WriteApi+?Sized),owner:usi
                 if let Err(error)=api.set(name,handle){api.free(handle);return Err(error);}
                 if name==super::capture::INTERNAL{marker_set=true;}
             }
+            if verify {
+                let stamp=api.stamp()?;
+                if stamp.owner!=owner||stamp.operation!=counter||stamp.marker!=*marker||stamp.sequence==0{return Err(ContractError::new(ErrorCode::ClipboardChanged,"clipboard identity changed"));}
+            }
             Ok(())
         })();
         let closed=api.close();
-        result?;closed?;Ok(counter)
+        result?;closed?;
+        if verify{
+            // Finish attribution even for a late admitted writer. A receipt proves
+            // clipboard state, never restores the coordinator's cancelled authority.
+            receipt=Some(confirm_completed_write(api,&PendingWrite{operation:counter,owner,marker:*marker},data)?);
+        }
+        Ok(counter)
     })();
-    WriteAttempt{result:result.map_err(|error|WriteFailure{error,may_have_written}),sequence:if marker_set{Some(api.sequence())}else{None}}
+    // Failed confirmation cannot attribute a replacement clipboard to this writer.
+    let sequence=if verify{receipt.as_ref().map(|r|r.sequence)}else if marker_set{Some(api.sequence())}else{None};
+    WriteAttempt{result:result.map_err(|error|WriteFailure{error,may_have_written}),sequence,receipt}
+}
+fn confirm_completed_write(api:&mut dyn WriteApi,pending:&PendingWrite,text:&[u8])->ContractResult<crate::auto_paste::Receipt>{
+    let unavailable=||ContractError::new(ErrorCode::InjectionFailed,"clipboard completion unavailable");
+    let changed=||ContractError::new(ErrorCode::ClipboardChanged,"clipboard identity changed");
+    let sequence=api.sequence();let owner=api.current_owner();
+    if sequence==0||owner==0{return Err(unavailable());}
+    if owner!=pending.owner{return Err(changed());}
+    api.open(pending.owner)?;
+    let checked=api.attest_write(pending,sequence,text);let closed=api.close();
+    let receipt=checked?;closed?;
+    if receipt.operation!=pending.operation||receipt.owner!=pending.owner||receipt.marker!=pending.marker||receipt.sequence!=sequence{return Err(changed());}
+    let after_sequence=api.sequence();let after_owner=api.current_owner();
+    if after_sequence==0||after_owner==0{return Err(unavailable());}
+    if after_sequence!=sequence||after_owner!=pending.owner{return Err(changed());}
+    Ok(receipt)
 }
 
 pub fn write_text(api:&mut impl WriteApi,registry:&mut OriginRegistry,text:&[u8])->ContractResult<u64>{
     super::capture::validate_payloads(&[crate::store::Payload{format_name:"CF_UNICODETEXT".into(),data:text.to_vec()}]).map_err(|_|ContractError::invalid_input("invalid clipboard text"))?;
     let(counter,marker)=registry.begin()?;
-    let attempt=write_registered_payload(api,registry.owner,counter,&marker,WriteFormat::Text,text,||Ok(()));
+    let attempt=write_registered_text(api,registry.owner,counter,&marker,text,||Ok(()));
     registry.finish(counter,attempt.sequence);
     attempt.result.map_err(|failure|failure.error)
 }

@@ -101,6 +101,8 @@ pub struct SharedRuntime {
     #[cfg(feature="test-fixtures")]
     pub before_settings_replace:Mutex<Option<Arc<dyn Fn()+Send+Sync>>>,
     #[cfg(all(test,feature="test-fixtures"))]
+    auto_copy_queued:Mutex<Option<SyncSender<()>>>,
+    #[cfg(all(test,feature="test-fixtures"))]
     before_startup_capture_write: Mutex<Option<Arc<dyn Fn()+Send+Sync>>>,
 }
 enum Target {File(PathBuf),#[cfg(feature="test-fixtures")] Memory,#[cfg(feature="test-fixtures")] Manual{path:PathBuf,product:PathBuf}}
@@ -115,6 +117,8 @@ pub enum HistoryManagement {
 pub struct HistoryManagementResult { pub items:u64, pub favorites:u64, pub deleted:u64, pub backup_path:Option<String> }
 
 enum Query {
+    AutoCopy(i64,u32,Arc<crate::auto_paste::Cancellation>,Arc<WritePermit>,SyncSender<Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>>),
+    EditorText(i64, Arc<crate::auto_paste::Cancellation>, SyncSender<ContractResult<String>>),
     VerifyStartupCapture(StartupCapture, SyncSender<(StartupCapture, bool)>),
     Manage(HistoryManagement,PathBuf,Instant,SyncSender<ContractResult<HistoryManagementResult>>),
     SetFavorite(SetFavoriteRequest, Instant, SyncSender<ContractResult<SetFavoriteResult>>),
@@ -361,6 +365,10 @@ impl SharedRuntime {
 }
 
 impl HostRuntime {
+    pub fn auto_paste_writer(self:&Arc<Self>,target:Arc<dyn crate::auto_paste::TargetValidity>)->Option<Box<dyn crate::auto_paste::PasteWrite>> {
+        if self.shared.copy_stopping.load(Ordering::Acquire)||self.shared.copy_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){return None;}
+        Some(Box::new(AutoPasteWriter{runtime:self.clone(),permit:Arc::new(WritePermit(self.shared.copy_busy.clone())),target}))
+    }
     pub fn start(data_dir:PathBuf,events:Events,start_paused:bool)->ContractResult<Self>{
         let instance=single_instance()?;
         Self::create(Target::File(data_dir.join("history.sqlite3")),data_dir.display().to_string(),events,true,Some(instance),start_paused)
@@ -395,6 +403,7 @@ impl HostRuntime {
             startup_capture_writer:Mutex::new(0),
             manual_capture_sequence:AtomicU64::new(0),
             #[cfg(all(test,feature="test-fixtures"))]test_cleanup_attempt:Mutex::new(None),
+            #[cfg(all(test,feature="test-fixtures"))]auto_copy_queued:Mutex::new(None),
             #[cfg(feature="test-fixtures")]test_writer:Mutex::new(None),
             #[cfg(feature="test-fixtures")]before_commit:Mutex::new(None),
             #[cfg(feature="test-fixtures")]before_policy:Mutex::new(None),
@@ -672,6 +681,19 @@ impl HostRuntime {
         if self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).stopping{return Err(ContractError::new(ErrorCode::Busy,"runtime is stopping"));}
         let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::Text(request,tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();rx.recv_timeout(Duration::from_secs(5)).map_err(|_|ContractError::new(ErrorCode::Timeout,"history query timed out"))?
     }
+    pub(crate) fn read_editor_paste_text(&self, clip: &str, cancel: &Arc<crate::auto_paste::Cancellation>) -> ContractResult<String> {
+        let request = parse_copy_clip_text_request(&serde_json::json!({"request_id":"editor-paste","clip_id":clip}))?;
+        if self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).stopping || !cancel.valid() {
+            return Err(ContractError::new(ErrorCode::TargetChanged, "editor paste no longer active"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.queries.try_send(Query::EditorText(positive_id_as_i64(&request.clip_id), cancel.clone(), tx))
+            .map_err(|_| ContractError::new(ErrorCode::Busy, "history query queue is full"))?;
+        self.shared.wake.notify_all();
+        rx.recv_timeout(cancel.deadline().saturating_duration_since(Instant::now()))
+            .map_err(|_| ContractError::new(ErrorCode::Timeout, "editor text read timed out"))?
+    }
+
     pub(crate) fn get_png_bytes(
         &self,
         clip_id: i64,
@@ -843,9 +865,15 @@ fn copy_result(request:&CopyClipTextRequest,result:WriteReply)->CopyClipTextResu
 }
 
 fn execute_copy(shared:&SharedRuntime,store:&Option<Store>,source:CopySource,deadline:Instant)->WriteReply{
+    execute_copy_checked(shared,store,source,deadline,None).0
+}
+fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySource,deadline:Instant,guard:Option<(u32,Arc<crate::auto_paste::Cancellation>)>)->(WriteReply,Option<crate::auto_paste::Receipt>){
+    let mut receipt=None;
+    let result=(|| -> WriteReply {
     let before_write=||{
         if shared.copy_stopping.load(Ordering::Acquire){return Err(ContractError::new(ErrorCode::Busy,"runtime is stopping"));}
         if Instant::now()>=deadline{return Err(ContractError::new(ErrorCode::Timeout,"clipboard write expired"));}
+        if guard.as_ref().is_some_and(|(_,cancel)|!cancel.write_valid()){return Err(ContractError::new(ErrorCode::TargetChanged,"auto paste cancelled"));}
         Ok(())
     };
     before_write()?;
@@ -895,13 +923,52 @@ fn execute_copy(shared:&SharedRuntime,store:&Option<Store>,source:CopySource,dea
         if !s.user_enabled&&s.origins.len()>=crate::clipboard::origin::MAX_OPERATIONS{s.origins.retire_finished_noncurrent();}
         s.origins.begin()?
     };
-    let attempt=crate::clipboard::origin::write_registered_payload(writer.as_mut(),owner.owner,counter,&marker,format,&data,before_write);
+    let attempt=if let Some((baseline,_))=&guard {
+        crate::clipboard::origin::write_registered_text_checked(writer.as_mut(),owner.owner,counter,&marker,&data,|api|{
+            before_write()?;
+            if *baseline==0||api.sequence()!=*baseline{return Err(ContractError::new(ErrorCode::ClipboardChanged,"clipboard changed before write"));}
+            Ok(())
+        },true)
+    } else {
+        crate::clipboard::origin::write_registered_payload(writer.as_mut(),owner.owner,counter,&marker,format,&data,before_write)
+    };
     // Native writer Drop may finish a failed close. Keep the listener borrowed
     // through that cleanup and the final origin-registry transition.
     drop(writer);
     shared.state.lock().unwrap_or_else(|e|e.into_inner()).origins.finish(counter,attempt.sequence);
     drop(owner);
-    attempt.result.map_err(CopyFailure::from)
+    receipt=attempt.receipt;attempt.result.map_err(CopyFailure::from)
+    })();(result,receipt)
+}
+struct AutoPasteWriter {runtime:Arc<HostRuntime>,permit:Arc<WritePermit>,target:Arc<dyn crate::auto_paste::TargetValidity>}
+impl crate::auto_paste::PasteWrite for AutoPasteWriter {
+    fn write(&mut self,clip:&str,baseline:u32,cancel:Arc<crate::auto_paste::Cancellation>)->Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>{
+        use crate::auto_paste::ClipboardFact;
+        if !cancel.bind_target(self.target.clone())||!cancel.write_valid(){return Err(ClipboardFact::NotWritten);}
+        let request=parse_copy_clip_text_request(&serde_json::json!({"request_id":"auto-paste","clip_id":clip})).map_err(|_|ClipboardFact::NotWritten)?;
+        let(tx,rx)=mpsc::sync_channel(1);
+        let deadline=cancel.deadline();
+        self.runtime.queries.try_send(Query::AutoCopy(positive_id_as_i64(&request.clip_id),baseline,cancel,self.permit.clone(),tx)).map_err(|_|ClipboardFact::NotWritten)?;
+        #[cfg(all(test,feature="test-fixtures"))]
+        if let Some(queued)=self.runtime.shared.auto_copy_queued.lock().unwrap().as_ref(){let _=queued.try_send(());}
+        self.runtime.shared.wake.notify_all();
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or(Err(ClipboardFact::Unknown))
+    }
+    fn matches(&mut self,receipt:&crate::auto_paste::Receipt)->crate::auto_paste::ReceiptCheck {
+        use crate::clipboard::origin::WriteApi;
+        use crate::auto_paste::ReceiptCheck;
+        #[cfg(feature="test-fixtures")]
+        let factory=self.runtime.shared.test_writer.lock().unwrap_or_else(|e|e.into_inner()).clone();
+        let native=||{if !self.runtime.shared.native_writes{return Err(ContractError::new(ErrorCode::PermissionUnknown,"native writes disabled"));}Ok(Box::new(crate::clipboard::windows::WindowsWriter::new()?) as Box<dyn WriteApi>)};
+        #[cfg(feature="test-fixtures")]
+        let api=if let Some(factory)=factory{factory().map(|w|w as Box<dyn WriteApi>)}else{native()};
+        #[cfg(not(feature="test-fixtures"))]
+        let api=native();
+        let Ok(mut api)=api else{return ReceiptCheck::Unknown;};
+        if api.open(receipt.owner).is_err(){return ReceiptCheck::Unknown;}
+        let checked=api.check_receipt(receipt);let closed=api.close().is_ok();
+        if checked==ReceiptCheck::Match&&!closed{ReceiptCheck::Unknown}else{checked}
+    }
 }
 fn finish_thread(slot:&Mutex<Option<JoinHandle<()>>>,deadline:Instant,cleanup_failed:&std::sync::atomic::AtomicBool)->ContractResult<()> {
     use std::os::windows::io::AsRawHandle;
@@ -1006,6 +1073,12 @@ fn favorite_on_storage(
 fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<Query>,read_preference:impl Fn(&Path)->std::io::Result<Option<Vec<u8>>>){
     loop {
         for _ in 0..4 {match queries.try_recv(){
+            Ok(Query::AutoCopy(id,baseline,cancel,permit,reply))=>{
+                use crate::auto_paste::ClipboardFact;
+                let(result,receipt)=execute_copy_checked(shared,store,CopySource::Single(id, WriteFormat::Text),cancel.deadline(),Some((baseline,cancel)));
+                let result=match result{Ok(_)=>receipt.ok_or(ClipboardFact::Unknown),Err(f)=>Err(if f.error.code==ErrorCode::ClipboardChanged{ClipboardFact::Changed}else if f.may_have_written{ClipboardFact::Unknown}else{ClipboardFact::NotWritten})};
+                drop(permit);let _=reply.send(result);shared.wake.notify_all();
+            }
             Ok(Query::VerifyStartupCapture(mut startup, reply)) => {
                 let current = startup.startup_file_current(&read_preference);
                 let _ = reply.send((startup, current));
@@ -1021,6 +1094,14 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
             }
             Ok(Query::List(request,reply))=>{let _=reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s|s.list_recent(&request)));}
             Ok(Query::Text(request,reply))=>{let _=reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s|s.get_clip_text(&request)));}
+            Ok(Query::EditorText(id, cancel, reply)) => {
+                let result = if cancel.valid() {
+                    store.as_ref().ok_or_else(unavailable).and_then(|s| s.editor_paste_text(id))
+                } else {
+                    Err(ContractError::new(ErrorCode::TargetChanged, "editor paste no longer active"))
+                };
+                let _ = reply.send(result);
+            }
             Ok(Query::Png(id, deadline, reply)) => {
                 let result = if shared.closing.closing() || Instant::now() >= deadline {
                     Err(ContractError::new(ErrorCode::Busy, "PNG query is no longer active"))

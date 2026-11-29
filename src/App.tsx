@@ -2,7 +2,7 @@ import { HistoryManagement } from "./HistoryManagement";
 import { nativeManagement } from "./lib/history-management";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
-import { nativeBridge, nativePanelControl, nativeResidencyControl, nativeSettingsControl, nativeStartupCaptureControl, type DesktopBridge, type ManualPanelControl } from "./lib/desktop";
+import { nativeBridge, nativeEditorControl, nativePanelControl, nativeResidencyControl, nativeSettingsControl, nativeStartupCaptureControl, type DesktopBridge, type ManualPanelControl } from "./lib/desktop";
 import { ExclusionSettings } from "./ExclusionSettings";
 import { StartupCaptureSettings } from "./StartupCaptureSettings";
 import type { SettingsControl } from "./lib/settings";
@@ -13,6 +13,8 @@ import { ManualPanelInput, isImeKey, isMergeAction, type PanelAction, type Panel
 import { canPauseWhileStarting, createHistoryModel, isDrainingCaptureQueue } from "./lib/history-store";
 import { normalizeQuery, type ClipSummary, type PngPreview } from "./lib/ipc";
 import { interactiveInput } from "./lib/measurement";
+import { autoPasteMessage,type AutoPasteSnapshot } from "./lib/auto-paste";
+import type { NativeEditorControl, NativeEditorOpenResult, NativeEditorState, NativeEditorUnavailable } from "./lib/native-editor";
 
 function HistoryItem({ item, selected, disabled, onSelect, merge }: {
   item: ClipSummary; selected: boolean; disabled: boolean; onSelect: (id: string) => void;
@@ -55,7 +57,90 @@ function PngThumbnail({ image }: { image: PngPreview }) {
   </figure>;
 }
 
-export default function App({ bridge = nativeBridge, panel, panelControl = nativePanelControl, residencyControl = nativeResidencyControl, settingsControl = nativeSettingsControl, startupCaptureControl = nativeStartupCaptureControl }: { bridge?: DesktopBridge; panel?: { hide(afterCopy?: true): void | Promise<void> }; panelControl?: ManualPanelControl; residencyControl?: ResidencyControl; settingsControl?: SettingsControl; startupCaptureControl?: StartupCaptureControl }) {
+const editorUnavailable: Record<NativeEditorUnavailable, string> = {
+  missing: "找不到配套编辑器。请将两个程序放到同一目录，再重启片羽。",
+  invalid: "配套编辑器路径无效。请检查程序目录后重启片羽。",
+  reparse_in_path: "配套编辑器路径含不支持的重解析点。请将两个程序移至非同步、非联接的本地目录。",
+  busy: "配套程序文件被占用。请解除占用后重启片羽。",
+  host_path_unsupported: "片羽的程序路径不受支持。请从本地目录启动配套程序。",
+  disabled_by_mode: "当前启动模式未启用配套编辑器。",
+};
+
+const editorOpenMessages: Record<Exclude<NativeEditorOpenResult["status"], "unavailable" | "path_unavailable">, string> = {
+  focused: "配套编辑器已打开。",
+  already_open_unfocused: "编辑器已打开，请从任务栏切换。",
+  starting_not_ready: "编辑器正在启动或暂未就绪，请稍后重试。",
+  conflict: "发现多个配套编辑器窗口。请关闭多余的窗口后重试。",
+  busy: "配套程序文件暂时被占用，请稍后重试打开。",
+  changed_since_discovery: "配套编辑器文件已更换，请重启片羽。",
+  stopped: "片羽正在退出，暂无法打开配套编辑器。",
+  start_failed: "配套编辑器启动失败，请检查程序文件后重试。",
+};
+
+function NativeEditorAccess({ control, closing }: { control: NativeEditorControl; closing: boolean }) {
+  const [state, setState] = useState<NativeEditorState | null>(null);
+  const [readFailed, setReadFailed] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState("");
+  const sequence = useRef(0);
+  const opening = useRef(false);
+  const initialQuery = useRef<{ control: NativeEditorControl; response: Promise<NativeEditorState> } | null>(null);
+  useEffect(() => {
+    const request = ++sequence.current;
+    if (initialQuery.current?.control !== control) {
+      initialQuery.current = { control, response: control.snapshot() };
+    }
+    setState(null);
+    setReadFailed(false);
+    setMessage("");
+    setPending(false);
+    void initialQuery.current.response.then(
+      next => { if (sequence.current === request) setState(next); },
+      () => { if (sequence.current === request) setReadFailed(true); },
+    );
+    return () => {
+      ++sequence.current;
+      opening.current = false;
+    };
+  }, [control]);
+
+  const unavailable = state && state.status !== "paired" ? editorUnavailable[state.status] : "";
+  const disabled = closing || pending || readFailed || !!unavailable;
+  async function open() {
+    if (disabled || opening.current) return;
+    const request = ++sequence.current;
+    opening.current = true;
+    setPending(true);
+    setMessage("");
+    try {
+      const result = await control.open();
+      if (sequence.current === request) {
+        if (result.status === "unavailable") setState({ status: result.reason });
+        const feedback = "reason" in result
+          ? editorUnavailable[result.reason]
+          : editorOpenMessages[result.status];
+        setMessage(feedback);
+      }
+    } catch {
+      if (sequence.current === request) setMessage("无法打开配套编辑器，请重试。");
+    } finally {
+      if (sequence.current === request) {
+        opening.current = false;
+        setPending(false);
+      }
+    }
+  }
+
+  const windowNote = state?.status === "paired" && state.window === "conflict" ? editorOpenMessages.conflict : "";
+  const feedback = pending ? "正在打开配套编辑器…" : message || unavailable || windowNote ||
+    (readFailed ? "无法读取配套编辑器状态，请重启片羽。" : "");
+  return <>
+    <button type="button" disabled={disabled} onClick={() => void open()}>打开配套编辑器</button>
+    {feedback && <p role="status">{feedback}</p>}
+  </>;
+}
+
+export default function App({ bridge = nativeBridge, panel, panelControl = nativePanelControl, residencyControl = nativeResidencyControl, settingsControl = nativeSettingsControl, startupCaptureControl = nativeStartupCaptureControl, editorControl = nativeEditorControl, readOnlyView = false }: { bridge?: DesktopBridge; panel?: { hide(afterCopy?: true): void | Promise<void> }; panelControl?: ManualPanelControl; residencyControl?: ResidencyControl; settingsControl?: SettingsControl; startupCaptureControl?: StartupCaptureControl; editorControl?: NativeEditorControl; readOnlyView?: boolean }) {
   const model = useMemo(() => createHistoryModel(bridge), [bridge]);
   const view = useStore(model.store);
   useEffect(() => model.start(), [model]);
@@ -76,6 +161,26 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const viewportRef = useRef<HTMLDivElement>(null);
   const browsing = !!panel && mode === "browse";
   const actionsAllowed = !closing;
+  const [autoState,setAutoState]=useState<AutoPasteSnapshot|null>(null);
+  const [autoBusy,setAutoBusy]=useState(false);
+  const [autoError,setAutoError]=useState<string|null>(null);
+  const autoPending=useRef(false);
+  useEffect(()=>{
+    let active=true;let off:(()=>void)|undefined;
+    setAutoState(null);setAutoError(null);
+    const auto=bridge.autoPaste;
+    const accept=(next:AutoPasteSnapshot)=>{if(active)setAutoState(old=>!old||BigInt(next.revision)>=BigInt(old.revision)?next:old);};
+    if(auto)void(async()=>{try{off=await auto.subscribe(accept);if(!active){off();return;}accept(await auto.snapshot());}catch{if(active)setAutoState(null);}})();
+    return()=>{active=false;off?.();};
+  },[bridge]);
+  async function pasteText(){
+    const id=model.store.getState().selectedId;
+    if(!bridge.autoPaste||!id||!autoState?.eligible||autoPending.current)return;
+    autoPending.current=true;setAutoBusy(true);input.invalidate();setAutoError(null);
+    try{setAutoState(await bridge.autoPaste.request(`paste-${crypto.randomUUID()}`,id));}
+    catch{setAutoState(null);setAutoError("回贴结果不确定，请在原应用核对；不会自动重试。");}
+    finally{autoPending.current=false;setAutoBusy(false);}
+  }
   useEffect(() => {
     const syncPageScroll = () => setShowBackToTop(window.scrollY > 200);
     syncPageScroll();
@@ -155,17 +260,18 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     const state = model.store.getState();
     if (isMergeAction(action)) {
       if (state.status?.state === "stopping" || (target instanceof HTMLButtonElement && target.disabled)) return null;
-      if (action === "copy-merged" && !model.canCopyMergedText()) return null;
+      if (action === "copy-merged" && (autoPending.current || !model.canCopyMergedText())) return null;
       if (action === "toggle-merge") {
         clipId ??= state.selectedId ?? undefined;
         if (state.loading || state.error || !state.summaries.some(item => item.id === clipId)) return null;
       }
       return { action, target, clipId, context: model.mergeIdentity() };
     }
-    if (action === "copy" || action === "copy-png") {
-      if (!browsing || state.loading || state.error || state.copyBusy || !state.status || state.status.state === "stopping" || state.status.services.storage !== "ready") return null;
+    if (action === "copy" || action === "copy-png" || action === "paste") {
+      if (!browsing || state.loading || state.error || state.copyBusy || autoPending.current || !state.status || state.status.state === "stopping" || state.status.services.storage !== "ready") return null;
       if (action === "copy-png" && (!bridge.copyPng || state.pngPreview?.phase !== "ready")) return null;
-      const format = action === "copy" ? "CF_UNICODETEXT" : "PNG";
+      if (action === "paste" && (!autoState?.eligible || !bridge.autoPaste)) return null;
+      const format = action === "copy-png" ? "PNG" : "CF_UNICODETEXT";
       if (!state.summaries.some(item => item.id === state.selectedId && item.format_names.includes(format))) return null;
     }
     if (action === "favorite") {
@@ -175,10 +281,11 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       return { action, target, context: `${model.copyIdentity()}:${item.id}:${!item.favorited}` };
     }
     if (action === "hide" && input.imeSeen && !browsing) return null;
-    return { action, target, context: model.copyIdentity() };
+    return { action, target, context: model.copyIdentity()+(action==="paste"?`:${autoState?.revision}`:"") };
   }
   function control(target: EventTarget): { action: PanelAction; target: HTMLButtonElement; clipId?: string } | null {
     const element = (target as HTMLElement).closest<HTMLButtonElement>("button");
+    if (element?.dataset.pasteAction === "true") return { action: "paste", target: element };
     if (element?.dataset.copyAction === "true") return { action: "copy" as const, target: element };
     if (element?.dataset.copyAction === "png") return { action: "copy-png" as const, target: element };
     if (element?.dataset.favoriteAction === "true") return { action: "favorite" as const, target: element };
@@ -219,6 +326,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   function perform(action: PanelAction, clipId?: string) {
     if (action === "copy") void model.copyText();
     else if (action === "copy-png") void model.copyPng();
+    else if (action === "paste") void pasteText();
     else if (action === "favorite") void model.setFavorite();
     else if (action === "hide") void hidePanel();
     else if (action === "copy-merged") void model.copyMergedText();
@@ -268,7 +376,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const copyHasText = selectedFormats?.includes("CF_UNICODETEXT") ?? false;
   const hasPng = selectedFormats?.includes("PNG") ?? false;
   const imageOnly = hasPng && !copyHasText;
-  const copyDisabled = !actionsAllowed || (!!panel && !browsing) || !!view.copyBusy || view.loading || !status || status.state === "stopping" || status.services.storage !== "ready";
+  const copyDisabled = !actionsAllowed || (!!panel && !browsing) || autoBusy || !!view.copyBusy || view.loading || !status || status.state === "stopping" || status.services.storage !== "ready";
   const mergeEditingDisabled = !actionsAllowed || status?.state === "stopping";
   const favoriteDisabled = !actionsAllowed || (!!panel && !browsing) || view.favoriteBusy ||
     view.loading || !!view.error || status?.state === "stopping" || status?.services.storage !== "ready";
@@ -341,9 +449,10 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       const candidate = intent(ctrl.action, ctrl.target, ctrl.clipId);
       if (input.takeClick(event.detail, candidate)) perform(ctrl.action, candidate?.clipId);
     }}>
-      <header><h1 ref={titleRef} tabIndex={-1}>{panel ? "片羽 · 快捷面板" : "片羽"}</h1><p className="tagline">{panel ? browsing ? "上下键选择，空格加入或取消合并，Enter 复制当前条目并收起。Esc 收起。" : "输入搜索词，按 ↓ 浏览结果" : "本地剪贴板历史"}</p>
+      <header><h1 ref={titleRef} tabIndex={-1}>{panel ? "片羽 · 快捷面板" : "片羽"}</h1><p className="tagline">{readOnlyView ? "只读合成条目；浏览和选择不会复制或回贴。" : panel ? browsing ? "上下键选择，空格加入或取消合并，Enter 复制当前条目并收起。Esc 收起。" : "输入搜索词，按 ↓ 浏览结果" : "本地剪贴板历史"}</p>
         {panel ? <button type="button" data-hide-action="true" disabled={!actionsAllowed || (input.imeSeen && !browsing)}>隐藏快捷面板</button> : <>
           <button type="button" disabled={closing || !panelControl.available || panelState.snapshot?.phase === "stopping" || panelState.snapshot?.phase === "unavailable"} onClick={() => void panelState.open()}>打开快捷面板</button>
+          {!readOnlyView && editorControl.available && <NativeEditorAccess control={editorControl} closing={closing} />}
           <p role="status">{panelState.snapshot?.hotkey === "ready" ? "快捷键：Ctrl+Alt+V" : "可使用主窗口入口打开快捷面板。"}</p>
           {panelState.snapshot?.error && <p role="alert">{panelState.snapshot.error}</p>}
           {panelState.error && <p role="alert">{panelState.error}</p>}
@@ -415,7 +524,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             <h2 id="merge-heading">已选合并</h2>
             <div className="merge-actions">
               <button type="button" data-merge-action="merge-clear" disabled={mergeEditingDisabled}>清空已选</button>
-              <button type="button" data-merge-action="copy-merged" disabled={!actionsAllowed || !model.canCopyMergedText()}>
+              <button type="button" data-merge-action="copy-merged" disabled={!actionsAllowed || autoBusy || !model.canCopyMergedText()}>
                 {view.copyBusy === "merged" ? "正在合并复制…" : `合并复制（${view.mergeItems.length} 条）`}
               </button>
             </div>
@@ -448,6 +557,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             <h2 id="preview-heading">{hasPng ? "内容预览" : "正文预览"}</h2>
             {!imageOnly && <button type="button" data-copy-action="true" disabled={copyDisabled || !view.copyAvailable || !copyHasText} onClick={copyText}>{view.copyBusy === "text" ? "复制中…" : "复制纯文本"}</button>}
             {hasPng && bridge.copyPng && <button type="button" data-copy-action="png" disabled={copyDisabled || view.pngPreview?.phase !== "ready"} onClick={copyPng}>{view.copyBusy === "png" ? "复制中…" : "复制图片"}</button>}
+            {panel && <button type="button" data-paste-action="true" disabled={copyDisabled || !bridge.autoPaste || !autoState?.eligible || !!view.error || !copyHasText}>回贴原应用</button>}
             {selectedItem && bridge.setFavorite && <button type="button" data-favorite-action="true" disabled={favoriteDisabled} onClick={() => {
               if (!panel && !favoriteDisabled) void model.setFavorite();
             }}>{selectedItem.favorited ? "取消收藏" : "收藏"}</button>}
@@ -456,6 +566,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           {!imageOnly && !view.copyAvailable && <p className="notice">当前宿主不支持复制纯文本。</p>}
           {view.favoriteMessage && <p role="alert">{view.favoriteMessage}</p>}
           {view.copyMessage && <p role="status" aria-live="polite">{view.copyMessage}</p>}
+          {panel && <p role="status" aria-live="polite">{autoError??(autoState?autoPasteMessage(autoState):"当前宿主未提供自动回贴能力。")}</p>}
+          {!panel && panelControl.autoPasteState && <><button type="button" onClick={()=>void panelControl.autoPasteState?.().then(setAutoState).catch(()=>setAutoError("无法读取回贴状态。"))}>查看最近回贴状态</button>{(autoState||autoError)&&<p role="status" aria-live="polite">{autoError??(autoState?autoPasteMessage(autoState):"")}</p>}</>}
           {!view.selectedId ? <p className="notice">从列表中选择一条历史以预览正文。</p> : <>
             {hasPng && <>
               {!bridge.getPngPreview && <p className="notice">当前宿主无法预览 PNG。</p>}

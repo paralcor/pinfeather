@@ -30,6 +30,68 @@ impl WindowsWriter {
     }
 }
 impl Drop for WindowsWriter {fn drop(&mut self){if self.opened{unsafe{CloseClipboard();}}}}
+fn check_open_receipt(expected:&crate::auto_paste::Receipt,mut identity:impl FnMut()->(usize,u32),marker:impl FnOnce()->crate::contracts::ContractResult<[u8;28]>)->crate::auto_paste::ReceiptCheck {
+    use crate::auto_paste::ReceiptCheck;
+    if expected.owner==0||expected.sequence==0{return ReceiptCheck::Unknown;}
+    let before=identity();
+    if before.0==0||before.1==0{return ReceiptCheck::Unknown;}
+    if before!=(expected.owner,expected.sequence){return ReceiptCheck::Changed;}
+    let Ok(marker)=marker() else{return ReceiptCheck::Unknown;};
+    let after=identity();
+    if after.0==0||after.1==0{return ReceiptCheck::Unknown;}
+    if before!=after||marker!=expected.marker{return ReceiptCheck::Changed;}
+    ReceiptCheck::Match
+}
+pub(crate) fn receipt_unavailable()->crate::contracts::ContractError{crate::contracts::ContractError::new(crate::contracts::ErrorCode::InjectionFailed,"clipboard identity unavailable")}
+fn receipt_checked(check:crate::auto_paste::ReceiptCheck)->crate::contracts::ContractResult<()>{
+    use crate::{auto_paste::ReceiptCheck,contracts::{ContractError,ErrorCode}};
+    match check{ReceiptCheck::Match=>Ok(()),ReceiptCheck::Changed=>Err(ContractError::new(ErrorCode::ClipboardChanged,"clipboard identity changed")),ReceiptCheck::Unknown=>Err(receipt_unavailable())}
+}
+pub(crate) fn confirm_open_write(expected:&crate::auto_paste::Receipt,mut identity:impl FnMut()->(usize,u32),marker:impl FnOnce()->crate::contracts::ContractResult<[u8;28]>,text:impl FnOnce()->crate::auto_paste::ReceiptCheck)->crate::contracts::ContractResult<crate::auto_paste::Receipt>{
+    receipt_checked(check_open_receipt(expected,&mut identity,marker))?;
+    // A marker match alone does not establish that the stored body is unchanged.
+    receipt_checked(text())?;
+    let after=identity();
+    if after.0==0||after.1==0{return Err(receipt_unavailable());}
+    if after!=(expected.owner,expected.sequence){return Err(crate::contracts::ContractError::new(crate::contracts::ErrorCode::ClipboardChanged,"clipboard identity changed"));}
+    Ok(expected.clone())
+}
+pub(crate) fn compare_written_bytes(expected:&[u8],size:usize,mut read:impl FnMut(usize,&mut[u8])->bool)->crate::auto_paste::ReceiptCheck{
+    use crate::auto_paste::ReceiptCheck;
+    if expected.is_empty()||size==0||size>crate::contracts::MAX_TEXT_FORMAT_BYTES{return ReceiptCheck::Unknown;}
+    if size<expected.len(){return ReceiptCheck::Changed;}
+    let mut buffer=[0u8;16*1024];let mut offset=0;
+    while offset<size{
+        let count=buffer.len().min(size-offset);let chunk=&mut buffer[..count];
+        if !read(offset,chunk){return ReceiptCheck::Unknown;}
+        if chunk.iter().enumerate().any(|(i,b)|*b!=expected.get(offset+i).copied().unwrap_or(0)){return ReceiptCheck::Changed;}
+        offset+=count;
+    }
+    ReceiptCheck::Match
+}
+fn written_text_matches(expected:&[u8])->crate::auto_paste::ReceiptCheck{
+    use crate::auto_paste::ReceiptCheck;
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory,Threading::GetCurrentProcess};
+    let handle=unsafe{GetClipboardData(13)};if handle.is_null(){return ReceiptCheck::Unknown;}
+    let size=unsafe{GlobalSize(handle)};
+    if size==0||size>crate::contracts::MAX_TEXT_FORMAT_BYTES{return ReceiptCheck::Unknown;}
+    if size<expected.len(){return ReceiptCheck::Changed;}
+    let pointer=unsafe{GlobalLock(handle)};if pointer.is_null(){return ReceiptCheck::Unknown;}
+    let checked=compare_written_bytes(expected,size,|offset,chunk|{
+        let Some(address)=(pointer as usize).checked_add(offset)else{return false;};let mut copied=0;
+        unsafe{ReadProcessMemory(GetCurrentProcess(),address as _,chunk.as_mut_ptr() as _,chunk.len(),&mut copied)!=0&&copied==chunk.len()}
+    });
+    unsafe{SetLastError(0);if GlobalUnlock(handle)==0&&GetLastError()!=0{return ReceiptCheck::Unknown;}}
+    checked
+}
+fn read_internal_marker(id:u32)->crate::contracts::ContractResult<[u8;28]> {
+    let failed=receipt_unavailable;
+    let handle=unsafe{GetClipboardData(id)};if handle.is_null(){return Err(failed());}
+    let size=unsafe{GlobalSize(handle)};if !(28..=256).contains(&size){return Err(failed());}
+    let pointer=unsafe{GlobalLock(handle)};if pointer.is_null(){return Err(failed());}
+    let mut marker=[0u8;28];unsafe{std::ptr::copy_nonoverlapping(pointer as *const u8,marker.as_mut_ptr(),28);GlobalUnlock(handle);}
+    Ok(marker)
+}
 impl super::origin::WriteApi for WindowsWriter {
     fn open(&mut self,owner:usize)->crate::contracts::ContractResult<()>{if owner==0||self.opened||unsafe{OpenClipboard(owner as _)}==0{return Err(write_failed());}self.opened=true;Ok(())}
     fn empty(&mut self)->crate::contracts::ContractResult<()>{if !self.opened||unsafe{EmptyClipboard()}==0{Err(write_failed())}else{Ok(())}}
@@ -42,6 +104,79 @@ impl super::origin::WriteApi for WindowsWriter {
     fn free(&mut self,handle:usize){unsafe{windows_sys::Win32::Foundation::GlobalFree(handle as _);}}
     fn close(&mut self)->crate::contracts::ContractResult<()>{if self.opened{if unsafe{CloseClipboard()}==0{return Err(write_failed());}self.opened=false;}Ok(())}
     fn sequence(&mut self)->u32{unsafe{GetClipboardSequenceNumber()}}
+    fn current_owner(&mut self)->usize{(unsafe{GetClipboardOwner()}) as usize}
+    fn attest_write(&mut self,pending:&super::origin::PendingWrite,sequence:u32,text:&[u8])->crate::contracts::ContractResult<crate::auto_paste::Receipt>{
+        if !self.opened{return Err(receipt_unavailable());}
+        let id=self.formats.id_for(INTERNAL).ok_or_else(receipt_unavailable)?;
+        let expected=crate::auto_paste::Receipt{operation:pending.operation,owner:pending.owner,sequence,marker:pending.marker};
+        confirm_open_write(&expected,||unsafe{(GetClipboardOwner() as usize,GetClipboardSequenceNumber())},||read_internal_marker(id),||written_text_matches(text))
+    }
+    fn check_receipt(&mut self,expected:&crate::auto_paste::Receipt)->crate::auto_paste::ReceiptCheck {
+        if !self.opened{return crate::auto_paste::ReceiptCheck::Unknown;}
+        let Some(id)=self.formats.id_for(INTERNAL)else{return crate::auto_paste::ReceiptCheck::Unknown;};
+        check_open_receipt(expected,||unsafe{(GetClipboardOwner() as usize,GetClipboardSequenceNumber())},||read_internal_marker(id))
+    }
+    fn stamp(&mut self)->crate::contracts::ContractResult<crate::auto_paste::Receipt>{
+        use crate::{auto_paste::Receipt,contracts::{ContractError,ErrorCode}};
+        let failed=receipt_unavailable;
+        if !self.opened{return Err(failed());}
+        let before=unsafe{GetClipboardSequenceNumber()};let owner=unsafe{GetClipboardOwner()} as usize;
+        if before==0||owner==0{return Err(failed());}
+        let id=self.formats.id_for(INTERNAL).ok_or_else(failed)?;
+        let marker=read_internal_marker(id)?;
+        let after=unsafe{GetClipboardSequenceNumber()};let after_owner=unsafe{GetClipboardOwner()} as usize;
+        if after==0||after_owner==0{return Err(failed());}
+        if after!=before||after_owner!=owner{return Err(ContractError::new(ErrorCode::ClipboardChanged,"clipboard identity changed"));}
+        Ok(Receipt{operation:u64::from_le_bytes(marker[20..28].try_into().unwrap()),owner,sequence:before,marker})
+    }
+}
+
+#[cfg(test)]
+mod auto_paste_receipt_tests {
+    use super::*;
+    use crate::auto_paste::{Receipt,ReceiptCheck};
+    fn receipt()->Receipt{Receipt{operation:1,owner:9,sequence:10,marker:[1;28]}}
+    fn compare(expected:&[u8],actual:&[u8])->ReceiptCheck{compare_written_bytes(expected,actual.len(),|offset,out|{out.copy_from_slice(&actual[offset..offset+out.len()]);true})}
+    #[test]fn auto_paste_completion_compares_full_raw_payload_and_zero_padding(){
+        let raw=[65,0,0,0,90,0];
+        assert_eq!(compare(&raw,&raw),ReceiptCheck::Match);
+        assert_eq!(compare(&raw,&[65,0,0,0,90,0,0,0,0,0]),ReceiptCheck::Match);
+        assert_eq!(compare(&raw,&[65,0,0,0,89,0]),ReceiptCheck::Changed);
+        assert_eq!(compare(&raw,&[65,0,0,0,90,0,0,1]),ReceiptCheck::Changed);
+        assert_eq!(compare(&raw,&[65,0]),ReceiptCheck::Changed);
+        assert_eq!(compare_written_bytes(&raw,0,|_,_|panic!("zero extent must not be read")),ReceiptCheck::Unknown);
+        assert_eq!(compare_written_bytes(&raw,crate::contracts::MAX_TEXT_FORMAT_BYTES+1,|_,_|panic!("oversized extent must not be read")),ReceiptCheck::Unknown);
+        assert_eq!(compare_written_bytes(&raw,raw.len(),|_,_|false),ReceiptCheck::Unknown);
+        let large=vec![65u8;32*1024+3];assert_eq!(compare(&large,&large),ReceiptCheck::Match);
+    }
+    #[test]fn auto_paste_completion_never_reads_body_before_proving_origin(){
+        let expected=receipt();
+        assert!(confirm_open_write(&expected,||(8,10),||panic!("foreign marker read"),||panic!("foreign body read")).is_err());
+        assert!(confirm_open_write(&expected,||(9,10),||Ok([2;28]),||panic!("unproved body read")).is_err());
+        let mut calls=0;
+        assert!(confirm_open_write(&expected,||{calls+=1;(9,if calls==1{10}else{11})},||Ok([1;28]),||panic!("changed marker snapshot must stop before body")).is_err());
+    }
+    #[test]fn auto_paste_completion_preserves_unknown_and_rejects_read_drift(){
+        let expected=receipt();
+        assert_eq!(confirm_open_write(&expected,||(9,10),||Ok([1;28]),||ReceiptCheck::Match).unwrap(),expected);
+        assert_eq!(confirm_open_write(&expected,||(9,10),||Ok([1;28]),||ReceiptCheck::Unknown).unwrap_err().code,crate::contracts::ErrorCode::InjectionFailed);
+        assert_eq!(confirm_open_write(&expected,||(9,10),||Ok([1;28]),||ReceiptCheck::Changed).unwrap_err().code,crate::contracts::ErrorCode::ClipboardChanged);
+        let mut calls=0;
+        assert_eq!(confirm_open_write(&expected,||{calls+=1;(9,if calls<3{10}else{11})},||Ok([1;28]),||ReceiptCheck::Match).unwrap_err().code,crate::contracts::ErrorCode::ClipboardChanged);
+    }
+    #[test]fn auto_paste_receipt_rejects_external_identity_without_reading_marker(){
+        for (owner,sequence,result) in [(8,10,ReceiptCheck::Changed),(9,11,ReceiptCheck::Changed),(0,10,ReceiptCheck::Unknown),(9,0,ReceiptCheck::Unknown)] {
+            assert_eq!(check_open_receipt(&receipt(),||(owner,sequence),||panic!("must not read external marker")),result);
+        }
+    }
+    #[test]fn auto_paste_receipt_keeps_unknown_and_confirmed_change_distinct(){
+        let expected=receipt();
+        assert_eq!(check_open_receipt(&expected,||(9,10),||Ok([1;28])),ReceiptCheck::Match);
+        assert_eq!(check_open_receipt(&expected,||(9,10),||Ok([2;28])),ReceiptCheck::Changed);
+        assert_eq!(check_open_receipt(&expected,||(9,10),||Err(write_failed())),ReceiptCheck::Unknown);
+        let mut calls=0;
+        assert_eq!(check_open_receipt(&expected,||{calls+=1;(9,if calls==1{10}else{11})},||Ok([1;28])),ReceiptCheck::Changed);
+    }
 }
 
 impl Drop for WindowsClipboard {

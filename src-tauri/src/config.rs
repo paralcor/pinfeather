@@ -111,27 +111,84 @@ impl SettingsFile {
 }
 
 pub const WORKER_MODE_FLAG: &str = "--capture-worker-v1";
+const EDITOR_OBSERVATION_FLAG: &str = "--observe-jupyterlab-editor-v1";
+const NATIVE_EDITOR_FLAG: &str = "--enable-native-editor-v1";
 
 pub enum LaunchMode {
     Host(HostArgs),
     Worker,
+    AutoPasteObserver,
+    AutoPasteEventDiagnostic,
+    EditorNativeHost([String; 2]),
+    SessionCheck(SessionCheckArgs),
+    FocusEvidence(SessionCheckArgs),
+    FocusEvidenceChild,
 }
+
+#[derive(Clone, Debug)]
+pub struct SessionCheckArgs { pub profile_dir: PathBuf, pub grant_file: PathBuf }
 
 pub struct HostArgs {
     pub data_dir: PathBuf,
     pub start_paused: bool,
+    pub enable_auto_paste_p1: bool,
     pub measurement: Option<crate::measurement::MeasureArgs>,
+    pub(crate) editor_observation: Option<crate::auto_paste::editor::broker::EditorPairing>,
+    pub(crate) native_editor: Option<String>,
 }
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode, String> {
     let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|arg| arg.starts_with("chrome-extension://") || arg.starts_with("--parent-window=")) {
+        if crate::auto_paste::editor::broker::browser_launch(&args).is_none() {
+            return Err("invalid browser native messaging launch".into());
+        }
+        let args = args.try_into().map_err(|_| "invalid browser native messaging launch")?;
+        return Ok(LaunchMode::EditorNativeHost(args));
+    }
+    if args.iter().any(|a|a==crate::focus_evidence::CHILD_FLAG) {
+        return if args==[crate::focus_evidence::CHILD_FLAG]{Ok(LaunchMode::FocusEvidenceChild)}else{Err("invalid evidence child arguments".into())};
+    }
+    if args.iter().any(|a|a==crate::focus_evidence::PARENT_FLAG) {
+        let mut mapped=args.clone();
+        if mapped.len()!=5||mapped[0]!=crate::focus_evidence::PARENT_FLAG{return Err("invalid focus evidence arguments".into());}
+        mapped[0]="--auto-paste-session-check-v1".into();
+        let grant=mapped.iter().position(|a|a=="--grant-file").ok_or("focus grant required")?;
+        if mapped.get(grant+1).and_then(|a|Path::new(a).file_name()).and_then(|s|s.to_str())!=Some("FOCUS-EVIDENCE-GRANT.json"){return Err("focus grant required".into());}
+        let original=normalize_data_dir(&mapped[grant+1])?;
+        mapped[grant+1]=original.with_file_name("SESSION-CHECK-GRANT.json").to_string_lossy().into_owned();
+        let LaunchMode::SessionCheck(mut check)=parse_args(mapped)? else{return Err("focus mode required".into());};check.grant_file=original;return Ok(LaunchMode::FocusEvidence(check));
+    }
+    if args.iter().any(|arg|arg=="--auto-paste-session-check-v1") {
+        if args.len()!=5||args[0]!="--auto-paste-session-check-v1" {return Err("invalid session check arguments".into());}
+        let mut profile=None;let mut grant=None;
+        for pair in args[1..].chunks_exact(2) {match pair[0].as_str(){
+            "--profile-dir" if profile.is_none()=>profile=Some(normalize_data_dir(&pair[1])?),
+            "--grant-file" if grant.is_none()=>grant=Some(normalize_data_dir(&pair[1])?),
+            _=>return Err("invalid session check arguments".into()),
+        }}
+        let (Some(profile_dir),Some(grant_file))=(profile,grant)else{return Err("session check paths required".into());};
+        if grant_file.file_name().and_then(|s|s.to_str())!=Some("SESSION-CHECK-GRANT.json")||profile_dir.parent()!=grant_file.parent(){return Err("session check profile must be a sibling of its grant".into());}
+        return Ok(LaunchMode::SessionCheck(SessionCheckArgs{profile_dir,grant_file}));
+    }
+    if args.iter().any(|arg|arg=="--auto-paste-event-diagnostic-v2"||arg=="--auto-paste-event-diagnostic-v1") {
+        return if args==["--auto-paste-event-diagnostic-v2"] {Ok(LaunchMode::AutoPasteEventDiagnostic)} else {Err("event diagnostic mode accepts no other arguments".into())};
+    }
+    if args.iter().any(|arg|arg=="--auto-paste-observer-v1") {
+        return if args==["--auto-paste-observer-v1"] {Ok(LaunchMode::AutoPasteObserver)} else {Err("observer mode accepts no other arguments".into())};
+    }
     if args.iter().any(|arg| arg == WORKER_MODE_FLAG) {
         if args.iter().any(|arg| arg.starts_with("--measure-")) { return Err("measurement parameters are not allowed in worker mode".into()); }
+        if args.iter().any(|arg| arg == EDITOR_OBSERVATION_FLAG) { return Err("editor observation requires desktop mode".into()); }
+        if args.iter().any(|arg| arg == NATIVE_EDITOR_FLAG) { return Err("native editor requires desktop mode".into()); }
         return Ok(LaunchMode::Worker);
     }
 
     let mut data_dir: Option<PathBuf> = None;
     let mut start_paused = false;
+    let mut enable_auto_paste_p1 = false;
+    let mut editor_observation = None;
+    let mut native_editor = None;
     let mut measurement = std::collections::HashMap::<String,String>::new();
     let mut index = 0;
     while index < args.len() {
@@ -151,6 +208,25 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
                 data_dir = Some(normalize_data_dir(value)?);
                 index += 2;
             }
+            "--enable-auto-paste-p1" => {
+                if enable_auto_paste_p1 {return Err("duplicate auto paste flag".into());}
+                enable_auto_paste_p1=true;index+=1;
+            }
+            EDITOR_OBSERVATION_FLAG => {
+                if editor_observation.is_some() { return Err("duplicate editor observation flag".into()); }
+                let extension = args.get(index + 1).ok_or("editor observation requires an extension ID")?;
+                let site = args.get(index + 2).ok_or("editor observation requires an explicit loopback origin")?;
+                editor_observation = Some(crate::auto_paste::editor::broker::EditorPairing::new(extension, site)
+                    .ok_or("invalid editor observation pairing")?);
+                index += 3;
+            }
+            NATIVE_EDITOR_FLAG => {
+                if native_editor.is_some() { return Err("duplicate native editor flag".into()); }
+                let value = args.get(index + 1).ok_or("native editor requires an absolute executable path")?;
+                native_editor = Some(crate::contracts::normalize_native_editor_path(value)
+                    .map_err(|error| error.message)?);
+                index += 2;
+            }
             "--start-paused" => {
                 start_paused = true;
                 index += 1;
@@ -161,6 +237,12 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
 
     let data_dir =
         data_dir.ok_or_else(|| String::from("缺少 --data-dir <绝对路径>；本程序不使用默认生产数据目录"))?;
+    if editor_observation.is_some() && enable_auto_paste_p1 {
+        return Err("editor observation and native auto paste cannot run together".into());
+    }
+    if native_editor.is_some() && (enable_auto_paste_p1 || editor_observation.is_some() || !measurement.is_empty()) {
+        return Err("native editor is exclusive with P1, editor observation, and measurement".into());
+    }
     let measurement=if measurement.is_empty(){None}else{
         if measurement.len()!=4||!start_paused{return Err("measurement requires all four parameters and explicit start-paused".into());}
         Some(crate::measurement::MeasureArgs::parse(&measurement["--measure-run-id"],&measurement["--measure-output"],&measurement["--measure-cold-start-qpc"],&measurement["--measure-qpc-frequency"]).map_err(|_|"invalid measurement parameters")?)
@@ -168,8 +250,72 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
     Ok(LaunchMode::Host(HostArgs {
         data_dir,
         start_paused,
+        enable_auto_paste_p1,
+        editor_observation,
+        native_editor,
         measurement,
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn auto_paste_native_message_launch_is_distinct_from_desktop_startup() {
+    let origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
+    assert!(matches!(parse_args([origin.into(), "--parent-window=0".into()]), Ok(LaunchMode::EditorNativeHost(_))));
+    assert!(parse_args([origin.into()]).is_err());
+    assert!(parse_args([origin.into(), "--parent-window=+0".into()]).is_err());
+    assert!(parse_args([origin.into(), "--parent-window=0".into(), "--start-paused".into()]).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn auto_paste_editor_observation_is_explicit_and_copy_only() {
+    let base = ["--data-dir", r"C:\Synthetic\Pinfeather"];
+    let pair = [EDITOR_OBSERVATION_FLAG, "abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:8888"];
+    let parse = |args: &[&str]| parse_args(args.iter().copied().map(str::to_owned));
+    assert!(matches!(parse(&base), Ok(LaunchMode::Host(args)) if args.editor_observation.is_none()));
+    let valid = [base.as_slice(), pair.as_slice()].concat();
+    assert!(matches!(parse(&valid), Ok(LaunchMode::Host(args)) if args.editor_observation.is_some() && !args.enable_auto_paste_p1));
+    assert!(parse(&[valid.as_slice(), &["--enable-auto-paste-p1"]].concat()).is_err());
+    assert!(parse(&[valid.as_slice(), &[WORKER_MODE_FLAG]].concat()).is_err());
+    assert!(parse(&[valid.as_slice(), pair.as_slice()].concat()).is_err());
+    assert!(parse(&[base.as_slice(), &pair[..2]].concat()).is_err());
+    assert!(parse(&[base.as_slice(), &pair[..2], &["http://localhost:8888"]].concat()).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn native_editor_pairing_requires_an_explicit_isolated_desktop_launch() {
+    let flag = "--enable-native-editor-v1";
+    let exe = r"D:\Synthetic\pinfeather-editor.exe";
+    let data = ["--data-dir", r"D:\Synthetic\stage3"];
+    let parse = |args: &[&str]| parse_args(args.iter().copied().map(str::to_owned));
+    assert!(matches!(parse(&[data[0], data[1], flag, exe]), Ok(LaunchMode::Host(_))));
+    for invalid in ["pinfeather-editor.exe", r"D:\Synthetic\*.exe", r"\\?\D:\editor.exe", r"D:\editor.txt"] {
+        assert!(parse(&[data[0], data[1], flag, invalid]).is_err());
+    }
+    assert!(parse(&[flag, exe]).is_err());
+    assert!(parse(&[data[0], data[1], flag]).is_err());
+    assert!(parse(&[data[0], data[1], flag, exe, flag, exe]).is_err());
+    for incompatible in [
+        &["--enable-auto-paste-p1"][..],
+        &[EDITOR_OBSERVATION_FLAG, "abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:8888"],
+        &[WORKER_MODE_FLAG],
+        &["--auto-paste-observer-v1"],
+        &["--auto-paste-event-diagnostic-v2"],
+        &[crate::focus_evidence::CHILD_FLAG],
+        &[
+            "--start-paused",
+            "--measure-run-id", "0123456789abcdef0123456789abcdef",
+            "--measure-output", r"D:\Synthetic\stage3\measurement",
+            "--measure-cold-start-qpc", "100",
+            "--measure-qpc-frequency", "10000000",
+        ],
+    ] {
+        let native = [data[0], data[1], flag, exe];
+        assert!(parse(&[native.as_slice(), incompatible].concat()).is_err());
+        assert!(parse(&[incompatible, native.as_slice()].concat()).is_err());
+    }
 }
 
 /// 按状态契约的 data_dir 规则规范化；末尾分隔符先去掉（盘根除外），其余不合规一律拒绝。
@@ -218,13 +364,37 @@ pub fn prepare_data_dir(data_dir: &Path) -> Result<PreparedDataDir, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_check_private_mode_is_explicit_and_separate() {
+        let args = ["--auto-paste-session-check-v1", "--profile-dir", r"D:\Synthetic\check\profile", "--grant-file", r"D:\Synthetic\check\SESSION-CHECK-GRANT.json"];
+        let mode = parse_args(args.map(str::to_owned));
+        assert!(mode.is_ok(), "the private no-send mode must have a separate parser");
+        assert!(!matches!(mode, Ok(LaunchMode::Host(_))));
+    }
+    #[test]fn session_check_mode_rejects_mixed_modes_duplicates_and_scope_escape(){
+        let base=vec!["--auto-paste-session-check-v1".to_owned(),"--profile-dir".into(),r"D:\Synthetic\check\profile".into(),"--grant-file".into(),r"D:\Synthetic\check\SESSION-CHECK-GRANT.json".into()];
+        for extra in ["--data-dir","--enable-auto-paste-p1","--capture-worker-v1","--auto-paste-observer-v1","--start-paused","--auto-paste-session-check-v1"]{let mut v=base.clone();v.push(extra.into());assert!(parse_args(v).is_err(),"{extra}");}
+        let mut escaped=base.clone();escaped[2]=r"D:\Synthetic\other\profile".into();assert!(parse_args(escaped).is_err());
+        let mut duplicate=base;duplicate[3]="--profile-dir".into();assert!(parse_args(duplicate).is_err());
+    }
     use super::{parse_args, LaunchMode};
+    #[test]fn auto_paste_event_diagnostic_mode_is_narrow(){
+        assert!(parse_args(["--auto-paste-event-diagnostic-v2".into()]).is_ok());
+        for extra in ["--data-dir","--auto-paste-observer-v1","--capture-worker-v1","--enable-auto-paste-p1","--auto-paste-event-diagnostic-v1"]{assert!(parse_args(["--auto-paste-event-diagnostic-v2".into(),extra.into()]).is_err());}
+        assert!(parse_args(["--auto-paste-event-diagnostic-v1".into()]).is_err());
+        assert!(parse_args(["--capture-worker-v1".into(),"--auto-paste-event-diagnostic-v1".into()]).is_err());
+    }
     use std::path::PathBuf;
+    #[test]fn auto_paste_p1_is_explicit_default_off_and_observer_mode_is_narrow(){
+        for enabled in [false,true]{let mut args=vec!["--data-dir".to_owned(),r"D:\Synthetic\P1".to_owned()];if enabled{args.push("--enable-auto-paste-p1".into());}let LaunchMode::Host(host)=parse_args(args).unwrap() else{panic!()};assert_eq!(host.enable_auto_paste_p1,enabled);}
+        assert!(matches!(parse_args(["--auto-paste-observer-v1".into()]),Ok(LaunchMode::AutoPasteObserver)));
+        for extra in ["--data-dir","--enable-auto-paste-p1","--capture-worker-v1","arbitrary.ps1"]{assert!(parse_args(["--auto-paste-observer-v1".into(),extra.into()]).is_err());}
+    }
 
     fn data_dir(value: &str) -> Result<PathBuf, String> {
         match parse_args(["--data-dir", value].map(String::from))? {
             LaunchMode::Host(args) => Ok(args.data_dir),
-            LaunchMode::Worker => Err(String::from("unexpected worker mode")),
+            _ => Err(String::from("unexpected non-desktop mode")),
         }
     }
 

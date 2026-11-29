@@ -228,6 +228,15 @@ impl MeasureHost {
         let a=s.attempts.get_mut("quick-panel").ok_or(MeasureError::Stale)?;
         if a.terminal||a.id!=id||a.start!=tick||now.saturating_sub(tick)>self.args.frequency.saturating_mul(30){return Err(MeasureError::Stale);}a.session=Some(session);Ok(())
     }
+    pub(crate) fn panel_dispatch_failed(&self, attempt: &str, reason: &'static str) -> Result<()> {
+        let id = decimal(attempt, false)?;
+        let mut state = self.state.lock().unwrap();
+        if state.attempts.get("quick-panel").is_some_and(|current| current.id == id && current.session.is_none()) {
+            let now = self.now(&mut state)?;
+            self.invalid(&mut state, "quick-panel", now, reason)?;
+        }
+        Ok(())
+    }
     pub fn panel_hiding(&self)->Result<()>{let mut s=self.state.lock().unwrap();let now=self.now(&mut s)?;if s.attempts.get("quick-panel").is_some_and(|a|a.session.is_some()){self.invalid(&mut s,"quick-panel",now,"hidden")?;}Ok(())}
     pub fn invalidate_window(&self,label:&str,reason:&'static str)->Result<()> {let mut s=self.state.lock().unwrap();let now=self.now(&mut s)?;self.invalid(&mut s,label,now,reason)}
     pub fn end(&self)->Result<()> {let mut s=self.state.lock().unwrap();if s.ended{return if s.failed{Err(MeasureError::Output)}else{Ok(())};}let now=self.now(&mut s)?;for label in ["main","quick-panel"]{self.invalid(&mut s,label,now,"run_closed")?;}self.write(&mut s,now,"run_end",None,None,None,Some(true))?;s.ended=true;Ok(())}

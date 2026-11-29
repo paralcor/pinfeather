@@ -383,6 +383,20 @@ describe("manual panel sessions", () => {
     act(() => f.emit({ revision: "2", session_id: b, phase: "waiting", hotkey: "ready", error: null }));
     expect(screen.queryByText("快捷面板打开失败，主窗口仍可使用。")).toBeTruthy();
   });
+  it("sends the current hide command from the button with an empty history", async () => {
+    const f = controller();
+    const history = fixture();
+    history.bridge.list = vi.fn(async (requestId, _cursor, query = "") => ({
+      request_id: requestId, normalized_query: query, summaries: [], next_cursor: null,
+    }));
+    f.control.history = vi.fn(() => history.bridge);
+    render(<ManualPanel control={f.control} />);
+    const button = await screen.findByRole("button", { name: "隐藏快捷面板" });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    pointerClick(button);
+    expect(f.control.hide).toHaveBeenCalledExactlyOnceWith(a);
+    expect(history.writes).toHaveLength(0);
+  });
   it.each(["notification before rejection", "rejection before notification"])("shows failed dismissal after session removal (%s)", async order => {
     const f = controller();
     let rejectHide!: (error: Error) => void;

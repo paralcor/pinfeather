@@ -20,7 +20,7 @@ fn m2_settings_persist_and_restart_paused(){
 fn m2_panel_failure_and_panic_still_shutdown_real_host_with_same_deadline(){
     for panic in [false,true]{
         let runtime=HostRuntime::for_test_memory(Arc::new(|_,_|{})).unwrap();let deadline=Instant::now()+Duration::from_secs(1);
-        let result=crate::residency::cleanup_owners(deadline,|passed|{assert_eq!(passed,deadline);if panic{panic!("synthetic panel failure");}Err(ContractError::new(ErrorCode::CleanupFailed,"panel hide failed"))},|passed|{assert_eq!(passed,deadline);runtime.shutdown_until(passed)});
+        let result=crate::residency::cleanup_owners(deadline,|passed|{assert_eq!(passed,deadline);if panic{panic!("synthetic panel failure");}Err(ContractError::new(ErrorCode::CleanupFailed,"panel hide failed"))},|passed|{assert_eq!(passed,deadline);runtime.shutdown_until(passed)},|_|Ok(()));
         assert!(result.unwrap_err().message.contains("面板"));assert!(runtime.status().state=="stopping");assert!(runtime.storage.lock().unwrap().is_none());assert!(runtime.shared.closing.closing());
     }
 }

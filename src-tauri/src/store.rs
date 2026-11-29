@@ -496,6 +496,18 @@ impl Store {
         Ok(Some(StoredClip { clip_id, snapshot: Snapshot { capture_id,captured_at_ms,source_process,source_confidence,omitted_formats,payloads },text_full,preview,payload_bytes }))
     }
 
+    fn stored_unicode_text(&self, clip_id: i64) -> ContractResult<Option<String>> {
+        let stored:Option<Option<String>>=self.conn.query_row("SELECT text_full FROM clips WHERE id=?1",[clip_id],|r|r.get(0)).optional().map_err(sql_error)?;
+        let Some(stored)=stored else{return Err(ContractError::new(ErrorCode::NotFound,"clip text not found"));};
+        Ok(stored)
+    }
+
+    pub(crate) fn editor_paste_text(&self, clip_id: i64) -> ContractResult<String> {
+        self.stored_unicode_text(clip_id)?
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| ContractError::invalid_input("clip has no nonempty Unicode text"))
+    }
+
     pub fn get_merged_utf16_text(&self, clip_ids: &[i64]) -> Result<Vec<u8>, MergedTextError> {
         use MergedTextError::{InvalidInput, NotFound, Storage};
         const SEPARATOR: [u8; 8] = [b'\r', 0, b'\n', 0, b'\r', 0, b'\n', 0];
@@ -558,10 +570,8 @@ impl Store {
     pub fn get_clip_text(&self, request: &crate::contracts::GetClipTextRequest) -> ContractResult<crate::contracts::GetClipTextResult> {
         use crate::contracts::{parse_get_clip_text_request,parse_get_clip_text_result,GetClipTextResult,MAX_TEXT_FRAME_BYTES,positive_id_as_i64};
         let request=parse_get_clip_text_request(&serde_json::json!({"request_id":request.request_id,"clip_id":request.clip_id,"offset":request.offset}))?;
-        let stored:Option<Option<String>>=self.conn.query_row("SELECT text_full FROM clips WHERE id=?1",[positive_id_as_i64(&request.clip_id)],|r|r.get(0)).optional().map_err(sql_error)?;
-        let Some(stored)=stored else{return Err(ContractError::new(ErrorCode::NotFound,"clip text not found"));};
         // A present row without Unicode text is zero-length, never derived from HTML/PNG.
-        let full=stored.unwrap_or_default();
+        let full=self.stored_unicode_text(positive_id_as_i64(&request.clip_id))?.unwrap_or_default();
         if request.offset>full.len() as i64||!full.is_char_boundary(request.offset as usize){
             return Err(ContractError::invalid_input("clip text offset is invalid"));
         }

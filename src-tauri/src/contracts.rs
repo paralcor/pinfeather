@@ -698,6 +698,14 @@ pub fn normalize_windows_exe_path(input: &str) -> ContractResult<String> {
     normalize_windows_path(input, true, false)
 }
 
+pub(crate) fn normalize_native_editor_path(input: &str) -> ContractResult<String> {
+    let path = normalize_windows_exe_path(input)?;
+    if path.starts_with(r"\\") || input != path || path.encode_utf16().count() > MAX_EXCLUDED_APP_CHARS {
+        return Err(reject("native editor executable must have a canonical local drive path"));
+    }
+    Ok(path)
+}
+
 pub(crate) fn windows_path_equal(left: &str, right: &str) -> bool {
     // Owner matching fails closed; policy deduplication requires a successful comparison.
     compare_windows_paths(left, right).unwrap_or(true)
