@@ -22,7 +22,7 @@ use windows_sys::Win32::{
 };
 
 pub(crate) mod handoff;
-mod foreground;
+pub(in crate::auto_paste::editor) mod foreground;
 
 use foreground::ForegroundWatch;
 
@@ -140,7 +140,7 @@ pub(crate) fn observe_editor(
         .ok_or_else(denied)?;
     let browser = Arc::new(Mutex::new(None));
     let owned = browser.clone();
-    let watch = ForegroundWatch::start(window.hwnd, panel, deadline, move || {
+    let watch = ForegroundWatch::start(window.hwnd, panel, deadline, capture_deadline, move || {
         owned.lock().unwrap_or_else(|error| error.into_inner()).take();
     })?;
     let still_live = || live() && watch.before_panel() && matches_foreground(window) && Instant::now() < capture_deadline;
@@ -151,7 +151,7 @@ pub(crate) fn observe_editor(
     editor.still_foreground().then_some(editor).ok_or_else(denied)
 }
 
-fn open_window_process(pid: u32) -> Option<OwnedHandle> {
+pub(in crate::auto_paste::editor) fn open_window_process(pid: u32) -> Option<OwnedHandle> {
     if pid == 0 {
         return None;
     }
@@ -170,7 +170,15 @@ fn foreground_edge() -> Option<WindowIdentity> {
         && matches_foreground(window)).then_some(window)
 }
 
-fn matches_foreground(window: WindowIdentity) -> bool {
+pub(in crate::auto_paste::editor) fn matches_foreground(window: WindowIdentity) -> bool {
+    foreground_window_matches(window, false)
+}
+
+pub(in crate::auto_paste::editor) fn matches_copy_foreground(window: WindowIdentity) -> bool {
+    foreground_window_matches(window, true)
+}
+
+fn foreground_window_matches(window: WindowIdentity, allow_owned: bool) -> bool {
     let hwnd = window.hwnd as HWND;
     if hwnd.is_null() || window.pid == 0 || window.thread_id == 0 {
         return false;
@@ -178,9 +186,25 @@ fn matches_foreground(window: WindowIdentity) -> bool {
     let mut pid = 0;
     let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     thread == window.thread_id && pid == window.pid && unsafe {
-        IsWindowVisible(hwnd) != 0 && GetAncestor(hwnd, GA_ROOT) == hwnd &&
-        GetWindow(hwnd, GW_OWNER).is_null() && GetForegroundWindow() == hwnd
+        eligible_foreground_shape(hwnd, GetAncestor(hwnd, GA_ROOT), IsWindowVisible(hwnd) != 0,
+            GetWindow(hwnd, GW_OWNER), GetForegroundWindow(), allow_owned)
     }
+}
+
+fn eligible_foreground_shape(hwnd: HWND, root: HWND, visible: bool, owner: HWND, foreground: HWND, allow_owned: bool) -> bool {
+    visible && root == hwnd && foreground == hwnd && (allow_owned || owner.is_null())
+}
+
+#[cfg(test)]
+#[test]
+fn foreground_shape_allows_owned_dialog_only_on_the_copy_route() {
+    let dialog = 1 as HWND;
+    let owner = 2 as HWND;
+    assert!(eligible_foreground_shape(dialog, dialog, true, owner, dialog, true));
+    assert!(!eligible_foreground_shape(dialog, dialog, true, owner, dialog, false));
+    assert!(!eligible_foreground_shape(dialog, dialog, true, owner, owner, true));
+    assert!(!eligible_foreground_shape(dialog, dialog, false, owner, dialog, true));
+    assert!(!eligible_foreground_shape(dialog, owner, true, owner, dialog, true));
 }
 
 pub(crate) fn arm<'a>(
@@ -246,7 +270,7 @@ fn pipe_server_pid(pipe: BorrowedHandle<'_>) -> Option<u32> {
     (found != 0 && pid != 0).then_some(pid)
 }
 
-fn creation_time(process: HANDLE) -> Option<u64> {
+pub(in crate::auto_paste::editor) fn creation_time(process: HANDLE) -> Option<u64> {
     let mut created = Default::default();
     let mut exit = Default::default();
     let mut kernel = Default::default();
@@ -255,7 +279,7 @@ fn creation_time(process: HANDLE) -> Option<u64> {
     (found != 0).then_some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
-fn process_image(process: HANDLE) -> Option<String> {
+pub(in crate::auto_paste::editor) fn process_image(process: HANDLE) -> Option<String> {
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
     if unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) } == 0 {

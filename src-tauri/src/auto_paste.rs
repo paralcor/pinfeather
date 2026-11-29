@@ -147,10 +147,9 @@ pub trait Ports: Send + Sync {
 }
 enum BoundTarget {
     Native(Target),
-    #[cfg_attr(not(all(test, feature = "test-fixtures")), allow(dead_code))]
     Editor,
 }
-struct State { snapshot: Snapshot, target: Option<BoundTarget>, cancel: Option<Arc<Cancellation>>, stopping: bool, disabled: bool, editor_uncertain: bool, revision: u64 }
+struct State { snapshot: Snapshot, target: Option<BoundTarget>, cancel: Option<Arc<Cancellation>>, stopping: bool, disabled: bool, uncertain_editor_receipt: Option<Snapshot>, revision: u64 }
 pub struct Coordinator { state: Mutex<State>, send_gate: Mutex<()>, clock:Arc<dyn Clock> }
 pub struct Operation {target:Target,cancel:Arc<Cancellation>,operation:Option<String>,session:String,clip:String,baseline:Option<u32>}
 impl Coordinator {
@@ -158,42 +157,53 @@ impl Coordinator {
         Self::with_clock(enabled,Arc::new(RealClock))
     }
     pub fn with_clock(enabled:bool,clock:Arc<dyn Clock>)->Self {
-        Self {state:Mutex::new(State {snapshot: Snapshot {revision:"0".into(),enabled,eligible:false,session_id:None,request_id:None,clip_id:None,operation_id:None,phase:"idle".into(),clipboard:ClipboardFact::NotWritten,input:InputFact::NotSent,reason:None,editor_result:None},target:None,cancel:None,stopping:false,disabled:false,editor_uncertain:false,revision:0}),send_gate:Mutex::new(()),clock}
+        Self {state:Mutex::new(State {snapshot: Snapshot {revision:"0".into(),enabled,eligible:false,session_id:None,request_id:None,clip_id:None,operation_id:None,phase:"idle".into(),clipboard:ClipboardFact::NotWritten,input:InputFact::NotSent,reason:None,editor_result:None},target:None,cancel:None,stopping:false,disabled:false,uncertain_editor_receipt:None,revision:0}),send_gate:Mutex::new(()),clock}
     }
     pub fn snapshot(&self) -> Snapshot {self.state.lock().unwrap_or_else(|e|e.into_inner()).snapshot.clone()}
+    pub(crate) fn latest_receipt_or_snapshot(&self) -> Snapshot {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = state.uncertain_editor_receipt.as_ref().unwrap_or(&state.snapshot).clone();
+        snapshot.revision.clone_from(&state.snapshot.revision);
+        snapshot
+    }
     pub fn running_valid(&self,session:&str)->bool{let s=self.state.lock().unwrap_or_else(|e|e.into_inner());!s.stopping&&s.snapshot.session_id.as_deref()==Some(session)&&s.snapshot.phase=="running"&&s.cancel.as_ref().is_some_and(|c|c.valid())}
     pub fn bind(&self, session: &str, observation: Option<Observation>) {
         drop(self.bind_deferred(session,observation));
     }
     pub(crate) fn bind_deferred(&self, session: &str, observation: Option<Observation>)->Option<Arc<Cancellation>> {
         let target = observation.filter(Observation::eligible).map(|o| BoundTarget::Native(o.target));
-        self.bind_target(session, target)
+        self.bind_target(session, target).0
+    }
+    pub(crate) fn bind_editor(&self, session: &str) -> bool {
+        self.bind_target(session, Some(BoundTarget::Editor)).1
     }
     #[cfg(all(test, feature = "test-fixtures"))]
     pub(crate) fn bind_editor_fixture(&self, session: &str) {
-        drop(self.bind_target(session, Some(BoundTarget::Editor)));
+        self.bind_editor(session);
     }
-    fn bind_target(&self, session: &str, target: Option<BoundTarget>) -> Option<Arc<Cancellation>> {
+    fn bind_target(&self, session: &str, target: Option<BoundTarget>) -> (Option<Arc<Cancellation>>, bool) {
         let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        // A copy-only session uses panel state and leaves the uncertain editor receipt readable.
+        if s.uncertain_editor_receipt.is_some() && matches!(&target, Some(BoundTarget::Editor)) {
+            return (None, false);
+        }
         let retired=s.cancel.take();if let Some(c)=&retired{c.cancel();}
-        let available = match &target {
-            Some(BoundTarget::Native(_)) => true,
-            Some(BoundTarget::Editor) => !s.editor_uncertain,
-            None => false,
-        };
+        let available = target.is_some();
         let eligible=s.snapshot.enabled && !s.stopping && !s.disabled && available;
         s.target=target.filter(|_|eligible);
         s.snapshot.session_id=Some(session.into());s.snapshot.eligible=eligible;
         s.snapshot.request_id=None;s.snapshot.clip_id=None;s.snapshot.operation_id=None;
         s.snapshot.phase="bound".into();s.snapshot.clipboard=ClipboardFact::NotWritten;s.snapshot.input=InputFact::NotSent;s.snapshot.editor_result=None;
         s.snapshot.reason=if s.disabled{Some("input_state_unknown".into())}else{(!eligible).then(||"permission_unknown".into())};s.bump();
-        drop(s);drop(_send);retired
+        drop(s);drop(_send);(retired, eligible)
     }
     pub fn cancel(&self) {
         let _send=self.send_gate.lock().unwrap_or_else(|e|e.into_inner());
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
-        let retired=s.cancel.take();if let Some(c)=&retired{c.cancel();}s.snapshot.eligible=false;s.target=None;s.bump();
+        let retired=s.cancel.take();if let Some(c)=&retired{c.cancel();}s.snapshot.eligible=false;s.target=None;
+        // Clearing the old binding does not change an already terminal unknown receipt.
+        if s.snapshot.editor_result != Some(EditorResult::Unknown) { s.bump(); }
         drop(s);drop(_send);drop(retired);
     }
     pub fn cancel_session(&self,session:&str)->bool{

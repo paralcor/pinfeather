@@ -11,6 +11,9 @@ pub mod residency;
 pub mod measurement;
 pub mod auto_paste;
 pub mod auto_paste_host;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use auto_paste::editor::native::{connect_native_editor_fixture, paste_native_editor_fixture};
 #[allow(dead_code)] // Native IME integration is not enabled by registering its contracts.
 mod native_ime_contract;
 mod native_ime_gate;
@@ -181,8 +184,11 @@ pub fn run(args: HostArgs) {
             .on_navigation(|url| navigation_allowed(url, cfg!(debug_assertions)))
             .build()?;
             let quick=build_quick_panel(app,webview_dir,measurement.script());
-            let panel = manual_panel::PanelHost::new(app.handle().clone(), quick.is_ok(), args.enable_auto_paste_p1)
-                .with_editor_observation(args.editor_observation);
+            let panel_hwnd = quick.as_ref().ok().and_then(|window| window.hwnd().ok()).map(|handle| handle.0 as usize);
+            let panel = manual_panel::PanelHost::new(app.handle().clone(), panel_hwnd.is_some(), args.enable_auto_paste_p1 || args.native_editor.is_some())
+                .with_panel_hwnd(panel_hwnd)
+                .with_editor_observation(args.editor_observation)
+                .with_native_editor(args.native_editor);
             let panel = std::sync::Arc::new(panel);
             app.manage(panel.clone());
             if let Ok(quick)=quick {
@@ -190,8 +196,14 @@ pub fn run(args: HostArgs) {
                 let m=measurement.clone();
                 quick.on_window_event(move|event|match event{
                     tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();p.dismiss_from(manual_panel::HideCause::WindowClose);},
-                    tauri::WindowEvent::Focused(false)=>{if !p.auto_hiding.load(std::sync::atomic::Ordering::Acquire)&&p.sessions.presentation_active()&&p.window.0.get_webview_window("quick-panel").and_then(|w|w.is_focused().ok())==Some(false){p.dismiss_from(manual_panel::HideCause::FocusLoss);}},
-                    tauri::WindowEvent::Destroyed=>{m.invalidate_window("quick-panel","destroyed");let _=p.stop();},
+                    tauri::WindowEvent::Focused(false)=>{
+                        if let Some(session) = p.sessions.focus_loss_session() {
+                            if p.window.0.get_webview_window("quick-panel").and_then(|w|w.is_focused().ok()) == Some(false) {
+                                p.dismiss_after_focus_loss(&session);
+                            }
+                        }
+                    },
+                    tauri::WindowEvent::Destroyed=>{p.invalidate_panel_hwnd();m.invalidate_window("quick-panel","destroyed");let _=p.stop();},
                     _=>{},
                 });
                 panel.start_hotkey();

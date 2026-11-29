@@ -110,8 +110,11 @@ impl Controller {
                 let s=owner.state.lock().unwrap_or_else(|e|e.into_inner());
                 if hide {
                     if s.phase!="returning"{return None;}let id=s.session.clone()?;drop(s);
-                    owner.panel.auto_hiding.store(true,Ordering::Release);
-                    owner.panel.sessions.hide(&id,&owner.panel.window,false).ok()?;
+                    let hiding = owner.panel.next_auto_hide();
+                    if !owner.panel.sessions.mark_auto_hide(&id, hiding) { return None; }
+                    let hidden = owner.panel.sessions.hide(&id,&owner.panel.window,false);
+                    owner.panel.sessions.clear_auto_hide(hiding);
+                    hidden.ok()?;
                 } else {
                     if s.phase!="capturing"{return None;}drop(s);
                     let view=owner.panel.sessions.open(&owner.panel.window).ok()?;
@@ -190,7 +193,7 @@ impl Controller {
         let hotkey_closed=hotkey.as_mut().is_none_or(|h|h.stop_until(deadline).is_ok());
         drop(hotkey);drop(native);
         let native_closed=crate::platform::auto_paste::cleanup(deadline).is_ok();
-        let panel_closed=self.panel.sessions.stop(&self.panel.window).is_ok();
+        let panel_closed=self.panel.sessions.stop(&self.panel.window,deadline).is_ok();
         let clean=evidence_closed&&hotkey_closed&&native_closed&&panel_closed;
         let receipt_closed=if let Some(p)=&self.permission{p.receipt(&self.args,&self.generation,"CLOSED",clean)}else{self.grant.close(&self.args,&self.generation,clean)}.is_ok();
         let terminal=if clean&&receipt_closed{"closed"}else{"retained_blocked"};
@@ -377,13 +380,14 @@ fn run_inner(args:SessionCheckArgs,permission:Option<crate::focus_evidence::perm
                 .title("片羽 · 只读会话验收").inner_size(720.0,520.0).data_directory(args.profile_dir.clone()).initialization_script(marker)
                 .on_navigation(|url|crate::navigation_allowed(url,cfg!(debug_assertions))).build()?;
             let quick=crate::build_quick_panel(app,args.profile_dir.clone(),marker)?;
-            let panel=Arc::new(PanelHost::new(app.handle().clone(),true,false));
+            let panel=Arc::new(PanelHost::new(app.handle().clone(),true,false)
+                .with_panel_hwnd(Some(quick.hwnd()?.0 as usize)));
             let(tx,rx)=mpsc::sync_channel(4);
             let owner=Arc::new(Controller{permission,focus_result:Mutex::new(Default::default()),retained_focus:Mutex::new(None),args,grant,generation,app:app.handle().clone(),panel:panel.clone(),state:Mutex::new(State::new()),tx,cancelled:AtomicBool::new(false),exit_requested:AtomicBool::new(false),cancellation:Mutex::new(None),worker:Mutex::new(None),trace:diagnostic::Trace::new()});
             let weak=Arc::downgrade(&owner);
             quick.on_window_event(move|event|{if let Some(owner)=weak.upgrade(){match event{
                 tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();owner.cancel(false);},
-                tauri::WindowEvent::Focused(false) if !owner.panel.auto_hiding.load(Ordering::Acquire)&&owner.panel.sessions.snapshot().phase=="ready"&&owner.app.get_webview_window("quick-panel").and_then(|w|w.is_focused().ok())==Some(false)=>owner.cancel(false),
+                tauri::WindowEvent::Focused(false) if owner.panel.sessions.focus_loss_session().is_some()&&owner.panel.sessions.snapshot().phase=="ready"&&owner.app.get_webview_window("quick-panel").and_then(|w|w.is_focused().ok())==Some(false)=>owner.cancel(false),
                 tauri::WindowEvent::Destroyed=>owner.cancel(false),_=>{},
             }}});
             if let Some(p)=&owner.permission{p.receipt(&owner.args,&owner.generation,"PAGE",false)}else{owner.grant.publish_page(&owner.args,&owner.generation)}.map_err(std::io::Error::other)?;

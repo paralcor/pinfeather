@@ -269,10 +269,261 @@ mod editor_paste {
             let next = open(&panel, &host, target.clone());
             assert!(!host.coordinator.snapshot().eligible);
             let result = host.request_editor_fixture::<AutoPorts>(&panel, &data.runtime, &next, |_| panic!("uncertain target hid panel")).unwrap();
-            assert_eq!(result.editor_result, None);
+            assert_eq!(result.editor_result, Some(EditorResult::Unknown));
             assert_eq!(target.commits.lock().unwrap().len(), 1);
             assert_eq!(data.control.written.lock().unwrap().created, 0);
         }
+    }
+
+    fn assert_native_refusal(result: &crate::auto_paste::Snapshot, request: &Request) {
+        let operation = result.operation_id.as_ref().expect("request-local operation ID");
+        assert_eq!(operation.len(), 32);
+        assert!(operation.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(serde_json::to_value(result).unwrap(), serde_json::json!({
+            "revision": result.revision, "enabled": result.enabled, "eligible": false,
+            "session_id": request.session_id, "request_id": request.request_id, "clip_id": request.clip_id,
+            "operation_id": operation, "phase": "terminal", "clipboard": "not_written",
+            "input": "not_sent", "reason": null, "editor_result": "refused",
+        }));
+    }
+
+    #[test]
+    fn native_editor_unadmitted_requests_get_their_own_zero_write_receipt() {
+        let data = fixture(vec![text("synthetic text")]);
+        let host = Host::new(true);
+        let panel = PanelSessions::new(true);
+        let target = Arc::new(Editor::new(Some(EditorResult::Committed)));
+        let stale = open(&panel, &host, target.clone());
+        let request = open(&panel, &host, target.clone());
+        let call = |request: &Request| host.request_native_editor_fixture::<AutoPorts>(&panel, &data.runtime,
+            request, |_| panic!("unadmitted request must not hide the panel")).unwrap();
+        let before = serde_json::to_value(host.coordinator.snapshot()).unwrap();
+        assert_native_refusal(&call(&stale), &stale);
+        assert_eq!(serde_json::to_value(host.coordinator.snapshot()).unwrap(), before);
+
+        let repeat = Request { session_id: request.session_id.clone(), request_id: "other-click".into(), clip_id: "2".into() };
+        let result = host.request_native_editor_fixture::<AutoPorts>(&panel, &data.runtime, &request, |_| {
+            let running = host.coordinator.snapshot();
+            let refused = call(&repeat);
+            assert_native_refusal(&refused, &repeat);
+            assert_ne!(refused.operation_id, running.operation_id);
+            assert_eq!(serde_json::to_value(call(&request)).unwrap(), serde_json::to_value(running).unwrap());
+            true
+        }).unwrap();
+        assert_eq!(result.editor_result, Some(EditorResult::Committed));
+        let refused = call(&repeat);
+        assert_native_refusal(&refused, &repeat);
+        assert_ne!(refused.operation_id, result.operation_id);
+        assert_eq!(serde_json::to_value(call(&request)).unwrap(), serde_json::to_value(&result).unwrap());
+
+        let revoked = open(&panel, &host, target.clone());
+        host.coordinator.cancel();
+        let before = serde_json::to_value(host.coordinator.snapshot()).unwrap();
+        assert_native_refusal(&call(&revoked), &revoked);
+        assert_eq!(serde_json::to_value(host.coordinator.snapshot()).unwrap(), before);
+
+        host.seal();
+        let stopped = serde_json::to_value(host.coordinator.snapshot()).unwrap();
+        assert_native_refusal(&call(&stale), &stale);
+        assert_eq!(serde_json::to_value(host.coordinator.snapshot()).unwrap(), stopped);
+        assert_eq!(target.commits.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn round2_duplicate_during_slot_claim_reuses_the_editor_operation() {
+        let data = fixture(vec![text("synthetic text")]);
+        let host = Host::new(true);
+        let panel = PanelSessions::new(true);
+        let target = Arc::new(Editor::new(Some(EditorResult::Committed)));
+        let request = open(&panel, &host, target.clone());
+        let (claimed, reached) = mpsc::sync_channel(1);
+        let (resume, resumed) = mpsc::sync_channel(1);
+        *host.after_slot_claim.lock().unwrap() = Some(Box::new(move || {
+            claimed.send(()).unwrap();
+            resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+        }));
+        let (duplicate, other, result) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| host.request_native_editor_fixture::<AutoPorts>(
+                &panel, &data.runtime, &request, |_| true).unwrap());
+            reached.recv_timeout(Duration::from_secs(2)).unwrap();
+            let duplicate = host.request_native_editor_fixture::<AutoPorts>(
+                &panel, &data.runtime, &request, |_| panic!("duplicate reached hide")).unwrap();
+            let different = Request { session_id: request.session_id.clone(), request_id: request.request_id.clone(), clip_id: "2".into() };
+            let other = host.request_native_editor_fixture::<AutoPorts>(
+                &panel, &data.runtime, &different, |_| panic!("busy different request reached hide")).unwrap();
+            resume.send(()).unwrap();
+            (duplicate, other, worker.join().unwrap())
+        });
+        assert_eq!(duplicate.phase, "running");
+        assert_eq!(duplicate.editor_result, None);
+        assert_eq!(duplicate.session_id, result.session_id);
+        assert_eq!(duplicate.request_id, result.request_id);
+        assert_eq!(duplicate.clip_id, result.clip_id);
+        assert_eq!(duplicate.operation_id, result.operation_id);
+        assert_eq!(other.editor_result, Some(EditorResult::Refused));
+        assert_ne!(other.operation_id, result.operation_id);
+        assert_eq!(result.editor_result, Some(EditorResult::Committed));
+        assert_eq!(target.commits.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn round2_copy_panel_preserves_the_latest_unknown_editor_receipt() {
+        let data = fixture(vec![text("synthetic text")]);
+        let host = Host::new(true);
+        let panel = PanelSessions::new(true);
+        let request = open(&panel, &host, Arc::new(Editor::new(None)));
+        let unknown = host.request_native_editor_fixture::<AutoPorts>(
+            &panel, &data.runtime, &request, |_| true).unwrap();
+        assert_eq!(unknown.editor_result, Some(EditorResult::Unknown));
+        host.cancel();
+        let copy = panel.open(&TestWindow).unwrap();
+        let copy_session = copy.session_id.unwrap();
+        drop(panel.bind_waiting(&copy_session, || host.coordinator.bind_deferred(&copy_session, None)).unwrap());
+        assert_eq!(panel.ready(&copy_session, &TestWindow).unwrap().phase, "ready");
+
+        let local = tauri::Url::parse("http://tauri.localhost/").unwrap();
+        let query = |label| crate::commands::auto_paste_state_for_window(label, &local, &host.coordinator).unwrap();
+        let current = query("quick-panel");
+        assert_eq!(current.phase, "bound");
+        assert_eq!(current.session_id.as_deref(), Some(copy_session.as_str()));
+        assert!(!current.eligible);
+        assert_eq!(current.editor_result, None);
+        let latest = query("main");
+        assert!(!latest.eligible);
+        assert_eq!(latest.revision, current.revision);
+        assert!(latest.revision.parse::<u64>().unwrap() > unknown.revision.parse::<u64>().unwrap());
+        let mut expected = unknown;
+        expected.revision = current.revision;
+        assert_eq!(serde_json::to_value(latest).unwrap(), serde_json::to_value(expected).unwrap());
+        assert_outcome(data.runtime.copy_panel_text(&panel, &copy_session, super::request()).unwrap(),
+            CopyOutcome::Copied, None);
+    }
+
+    #[test]
+    fn round5_replayed_unknown_survives_a_copy_only_panel_rebind() {
+        let data = fixture(vec![text("synthetic text")]);
+        let host = Host::new(true);
+        let panel = PanelSessions::new(true);
+        let target = Arc::new(Editor::new(None));
+        let request = open(&panel, &host, target.clone());
+        let unknown = host.request_native_editor_fixture::<AutoPorts>(
+            &panel, &data.runtime, &request, |_| true).unwrap();
+        assert_eq!(unknown.editor_result, Some(EditorResult::Unknown));
+        assert!(unknown.operation_id.is_some());
+
+        host.cancel();
+        let copy_session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+        drop(panel.bind_waiting(&copy_session, || host.coordinator.bind_deferred(&copy_session, None)).unwrap());
+        let current = host.coordinator.snapshot();
+        assert_eq!(current.phase, "bound");
+        assert_eq!(current.session_id.as_deref(), Some(copy_session.as_str()));
+        assert_ne!(current.revision, unknown.revision);
+
+        let replay = |request: &Request| host.request_native_editor_fixture::<AutoPorts>(
+            &panel, &data.runtime, request, |_| panic!("replay must not hide the copy-only panel")).unwrap();
+        let replayed = replay(&request);
+        assert_eq!(replayed.editor_result, Some(EditorResult::Unknown));
+        assert_eq!(replayed.operation_id, unknown.operation_id);
+        let mut expected = unknown;
+        expected.revision = current.revision;
+        assert_eq!(serde_json::to_value(replayed).unwrap(), serde_json::to_value(&expected).unwrap());
+
+        let request_with = |session_id: &str, request_id: &str, clip_id: &str| Request {
+            session_id: session_id.into(), request_id: request_id.into(), clip_id: clip_id.into(),
+        };
+        for different in [
+            request_with(&copy_session, &request.request_id, &request.clip_id),
+            request_with(&request.session_id, &"b".repeat(32), &request.clip_id),
+            request_with(&request.session_id, &request.request_id, "2"),
+        ] {
+            let refused = replay(&different);
+            assert_native_refusal(&refused, &different);
+            assert_ne!(refused.operation_id, expected.operation_id);
+        }
+        assert_eq!(target.commits.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn round4_copy_panel_bound_before_unknown_gets_the_same_state_by_query_and_event() {
+        struct UnconfirmedEditor<F>(F);
+        impl<F: Fn(&str) + Send + Sync> EditorTarget for UnconfirmedEditor<F> {
+            fn restore(&self, cancel: &Cancellation) -> bool { cancel.valid() }
+            fn commit(&self, request: EditorCommit<'_>) -> Option<EditorReply> {
+                (self.0)(request.operation_id);
+                None
+            }
+        }
+
+        let data = fixture(vec![text("synthetic text")]);
+        let host = Arc::new(Host::new(true));
+        let panel = Arc::new(PanelSessions::new(true));
+        let overlapped = Arc::new(Mutex::new(None));
+        let target = {
+            let (host, panel, overlapped) = (Arc::downgrade(&host), panel.clone(), overlapped.clone());
+            Arc::new(UnconfirmedEditor(move |operation: &str| {
+                let host = host.upgrade().unwrap();
+                let running = host.coordinator.snapshot();
+                assert_eq!(running.phase, "running");
+                assert_eq!(running.operation_id.as_deref(), Some(operation));
+                host.cancel();
+                let copy_session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+                drop(panel.bind_waiting(&copy_session, || host.coordinator.bind_deferred(&copy_session, None)).unwrap());
+                let bound = host.coordinator.snapshot();
+                assert_eq!(bound.phase, "bound");
+                assert_eq!(bound.session_id.as_deref(), Some(copy_session.as_str()));
+                *overlapped.lock().unwrap() = Some((running.operation_id.unwrap(), bound.revision, copy_session));
+            }))
+        };
+        let request = open(&panel, &host, target);
+        let unknown = host.request_native_editor_fixture::<AutoPorts>(
+            &panel, &data.runtime, &request, |_| true).unwrap();
+        assert_eq!(unknown.editor_result, Some(EditorResult::Unknown));
+
+        let (operation, bound_revision, copy_session) = overlapped.lock().unwrap().take().unwrap();
+        let local = tauri::Url::parse("http://tauri.localhost/").unwrap();
+        let query = |label| crate::commands::auto_paste_state_for_window(label, &local, &host.coordinator).unwrap();
+        let latest = query("main");
+        assert_eq!(latest.editor_result, Some(EditorResult::Unknown));
+        assert!(latest.revision.parse::<u64>().unwrap() > bound_revision.parse::<u64>().unwrap());
+        assert_eq!(serde_json::to_value(latest).unwrap(), serde_json::json!({
+            "revision": unknown.revision, "enabled": true, "eligible": false,
+            "session_id": request.session_id, "request_id": request.request_id, "clip_id": request.clip_id,
+            "operation_id": operation, "phase": "terminal", "clipboard": "not_written",
+            "input": "not_sent", "reason": null, "editor_result": "unknown",
+        }));
+        let mut event = None;
+        host.publish_request_state(true, &unknown, |snapshot| event = Some(snapshot));
+        let event = event.expect("the old editor completion must publish the current panel state");
+        let current = query("quick-panel");
+        assert_eq!(current.revision, unknown.revision);
+        assert_eq!(event.revision, current.revision);
+        assert_eq!(serde_json::to_value(&current).unwrap(), serde_json::to_value(event).unwrap());
+        assert_eq!(current.phase, "bound");
+        assert_eq!(current.session_id.as_deref(), Some(copy_session.as_str()));
+        assert!(!current.eligible);
+        assert_eq!(current.editor_result, None);
+        assert_eq!(panel.ready(&copy_session, &TestWindow).unwrap().phase, "ready");
+        assert_outcome(data.runtime.copy_panel_text(&panel, &copy_session, super::request()).unwrap(),
+            CopyOutcome::Copied, None);
+    }
+
+    #[test]
+    fn native_editor_unknown_survives_failed_rebind_and_unrelated_request() {
+        let data = fixture(vec![text("synthetic text")]);
+        let host = Host::new(true);
+        let panel = PanelSessions::new(true);
+        let target = Arc::new(Editor::new(None));
+        let request = open(&panel, &host, target.clone());
+        let unknown = host.request_native_editor_fixture::<AutoPorts>(&panel, &data.runtime, &request, |_| true).unwrap();
+        assert_eq!(unknown.editor_result, Some(EditorResult::Unknown));
+        let next = open(&panel, &host, target.clone());
+        assert!(!host.coordinator.snapshot().eligible);
+        let refused = host.request_native_editor_fixture::<AutoPorts>(&panel, &data.runtime, &next,
+            |_| panic!("uncertain editor must not initiate a second paste")).unwrap();
+        assert_native_refusal(&refused, &next);
+        assert_ne!(refused.operation_id, unknown.operation_id);
+        assert_eq!(serde_json::to_value(host.coordinator.snapshot()).unwrap(), serde_json::to_value(unknown).unwrap());
+        assert_eq!(target.commits.lock().unwrap().len(), 1);
     }
 }
 

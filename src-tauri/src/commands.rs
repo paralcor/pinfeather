@@ -220,6 +220,11 @@ pub fn open_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<c
 #[tauri::command]
 pub async fn ready_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,request:serde_json::Value)->ContractResult<crate::manual_panel::PanelSnapshot>{
     authorize_panel(&window)?;let session=parse_panel_session(&request)?;
+    if panel.sessions.is_native(&session)? {
+        if let Ok(snapshot) = panel.sessions.wait_ready(&session, std::time::Instant::now()) { return Ok(snapshot); }
+        let panel = panel.inner().clone();
+        return tauri::async_runtime::spawn_blocking(move || panel.ready_native(session)).await.map_err(|_| join_failed())?;
+    }
     if panel.sessions.auto_presentation(&session)?.is_none(){return panel.sessions.ready(&session,&panel.window);}
     let panel=panel.inner().clone();tauri::async_runtime::spawn_blocking(move||panel.ready_auto(session)).await.map_err(|_|join_failed())?
 }
@@ -398,6 +403,23 @@ mod tests {
         for label in ["main","quick-panel"]{assert!(validate_caller(label,&tauri::Url::parse("http://tauri.localhost/").unwrap()).is_ok());}
         for (label,url) in [("evil","http://tauri.localhost/"),("main","https://example.invalid/"),("main","http://tauri.localhost:7777/")]{assert_eq!(validate_caller(label,&tauri::Url::parse(url).unwrap()).unwrap_err().code,ErrorCode::PermissionUnknown);}
     }
+
+    #[test]
+    fn auto_paste_state_queries_require_local_windows_and_share_the_snapshot_before_lockout() {
+        let coordinator = crate::auto_paste::Coordinator::new(true);
+        coordinator.bind("copy-session", None);
+        let local = tauri::Url::parse("http://tauri.localhost/").unwrap();
+        let current = serde_json::to_value(coordinator.snapshot()).unwrap();
+        for label in ["main", "quick-panel"] {
+            let query = auto_paste_state_for_window(label, &local, &coordinator).unwrap();
+            assert_eq!(serde_json::to_value(query).unwrap(), current);
+        }
+        let remote = tauri::Url::parse("https://example.invalid/").unwrap();
+        for (label, url) in [("main", &remote), ("quick-panel", &remote), ("other", &local)] {
+            assert_eq!(auto_paste_state_for_window(label, url, &coordinator).unwrap_err().code,
+                ErrorCode::PermissionUnknown);
+        }
+    }
 }
 
 #[tauri::command]
@@ -409,7 +431,24 @@ pub async fn manage_history(window:tauri::WebviewWindow,runtime:tauri::State<'_,
 }
 
 #[tauri::command]
-pub fn get_auto_paste_state_v1(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>)->ContractResult<crate::auto_paste::Snapshot>{authorize(&window)?;Ok(panel.auto_paste.coordinator.snapshot())}
+pub fn get_auto_paste_state_v1(
+    window: tauri::WebviewWindow, panel: tauri::State<'_, Arc<crate::manual_panel::PanelHost>>,
+) -> ContractResult<crate::auto_paste::Snapshot> {
+    let url = window.url().map_err(|_| ContractError::new(ErrorCode::PermissionUnknown, "caller is not allowed"))?;
+    auto_paste_state_for_window(window.label(), &url, &panel.auto_paste.coordinator)
+}
+
+pub(crate) fn auto_paste_state_for_window(
+    label: &str, url: &tauri::Url, coordinator: &crate::auto_paste::Coordinator,
+) -> ContractResult<crate::auto_paste::Snapshot> {
+    validate_caller(label, url)?;
+    Ok(if label == "main" {
+        coordinator.latest_receipt_or_snapshot()
+    } else {
+        coordinator.snapshot()
+    })
+}
+
 #[tauri::command]
 pub async fn request_auto_paste_v1(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,runtime:tauri::State<'_,Arc<HostRuntime>>,request:serde_json::Value)->ContractResult<crate::auto_paste::Snapshot>{
     authorize_panel(&window)?;let request=crate::auto_paste::parse_request(&request)?;

@@ -27,7 +27,17 @@ impl HotkeyOwner {
                     Err(mpsc::RecvTimeoutError::Disconnected)=>{flag.store(true,Ordering::Release);if api.unregister().is_ok(){return;}std::thread::sleep(Duration::from_millis(15));},
                     Err(mpsc::RecvTimeoutError::Timeout)=>{},
                 }
-                if !flag.load(Ordering::Acquire){if let Some(callback)=&measured{match api.poll_measured(){Ok(ticks)=>{if !ticks.is_empty(){callback(ticks);}},Err(error)=>{flag.store(true,Ordering::Release);failure(error);}}}else{match api.poll(){Ok(true)=>dispatch(),Err(error)=>{flag.store(true,Ordering::Release);failure(error);},_=>{}}}}
+                if flag.load(Ordering::Acquire) { continue; }
+                let error = if let Some(callback) = &measured {
+                    // The measured panel uses empty polls to retire expired native tickets.
+                    api.poll_measured().map(|ticks| callback(ticks)).err()
+                } else {
+                    api.poll().map(|pressed| { if pressed { dispatch(); } }).err()
+                };
+                if let Some(error) = error {
+                    flag.store(true, Ordering::Release);
+                    failure(error);
+                }
             }
         });
         match thread {Ok(thread)=>{let owner=Self{owned:Some(OwnedThread{stop,thread,stopping}),cleanup_failed:false};let result=ready.recv_timeout(startup).unwrap_or_else(|_|Err("快捷键线程启动未确认。".into()));if result.is_err(){owner.owned.as_ref().unwrap().stopping.store(true,Ordering::Release);}(owner,result)},Err(_)=>(Self{owned:None,cleanup_failed:false},Err("快捷键线程创建失败。".into()))}

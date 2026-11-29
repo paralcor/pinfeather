@@ -112,6 +112,7 @@ impl SettingsFile {
 
 pub const WORKER_MODE_FLAG: &str = "--capture-worker-v1";
 const EDITOR_OBSERVATION_FLAG: &str = "--observe-jupyterlab-editor-v1";
+const NATIVE_EDITOR_FLAG: &str = "--enable-native-editor-v1";
 
 pub enum LaunchMode {
     Host(HostArgs),
@@ -133,6 +134,7 @@ pub struct HostArgs {
     pub enable_auto_paste_p1: bool,
     pub measurement: Option<crate::measurement::MeasureArgs>,
     pub(crate) editor_observation: Option<crate::auto_paste::editor::broker::EditorPairing>,
+    pub(crate) native_editor: Option<String>,
 }
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode, String> {
@@ -178,6 +180,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
     if args.iter().any(|arg| arg == WORKER_MODE_FLAG) {
         if args.iter().any(|arg| arg.starts_with("--measure-")) { return Err("measurement parameters are not allowed in worker mode".into()); }
         if args.iter().any(|arg| arg == EDITOR_OBSERVATION_FLAG) { return Err("editor observation requires desktop mode".into()); }
+        if args.iter().any(|arg| arg == NATIVE_EDITOR_FLAG) { return Err("native editor requires desktop mode".into()); }
         return Ok(LaunchMode::Worker);
     }
 
@@ -185,6 +188,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
     let mut start_paused = false;
     let mut enable_auto_paste_p1 = false;
     let mut editor_observation = None;
+    let mut native_editor = None;
     let mut measurement = std::collections::HashMap::<String,String>::new();
     let mut index = 0;
     while index < args.len() {
@@ -216,6 +220,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
                     .ok_or("invalid editor observation pairing")?);
                 index += 3;
             }
+            NATIVE_EDITOR_FLAG => {
+                if native_editor.is_some() { return Err("duplicate native editor flag".into()); }
+                let value = args.get(index + 1).ok_or("native editor requires an absolute executable path")?;
+                native_editor = Some(crate::contracts::normalize_native_editor_path(value)
+                    .map_err(|error| error.message)?);
+                index += 2;
+            }
             "--start-paused" => {
                 start_paused = true;
                 index += 1;
@@ -229,6 +240,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
     if editor_observation.is_some() && enable_auto_paste_p1 {
         return Err("editor observation and native auto paste cannot run together".into());
     }
+    if native_editor.is_some() && (enable_auto_paste_p1 || editor_observation.is_some()) {
+        return Err("native editor is exclusive with P1 and editor observation".into());
+    }
     let measurement=if measurement.is_empty(){None}else{
         if measurement.len()!=4||!start_paused{return Err("measurement requires all four parameters and explicit start-paused".into());}
         Some(crate::measurement::MeasureArgs::parse(&measurement["--measure-run-id"],&measurement["--measure-output"],&measurement["--measure-cold-start-qpc"],&measurement["--measure-qpc-frequency"]).map_err(|_|"invalid measurement parameters")?)
@@ -238,6 +252,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
         start_paused,
         enable_auto_paste_p1,
         editor_observation,
+        native_editor,
         measurement,
     }))
 }
@@ -266,6 +281,34 @@ fn auto_paste_editor_observation_is_explicit_and_copy_only() {
     assert!(parse(&[valid.as_slice(), pair.as_slice()].concat()).is_err());
     assert!(parse(&[base.as_slice(), &pair[..2]].concat()).is_err());
     assert!(parse(&[base.as_slice(), &pair[..2], &["http://localhost:8888"]].concat()).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn native_editor_pairing_requires_an_explicit_isolated_desktop_launch() {
+    let flag = "--enable-native-editor-v1";
+    let exe = r"D:\Synthetic\pinfeather-editor.exe";
+    let data = ["--data-dir", r"D:\Synthetic\stage3"];
+    let parse = |args: &[&str]| parse_args(args.iter().copied().map(str::to_owned));
+    assert!(matches!(parse(&[data[0], data[1], flag, exe]), Ok(LaunchMode::Host(_))));
+    for invalid in ["pinfeather-editor.exe", r"D:\Synthetic\*.exe", r"\\?\D:\editor.exe", r"D:\editor.txt"] {
+        assert!(parse(&[data[0], data[1], flag, invalid]).is_err());
+    }
+    assert!(parse(&[flag, exe]).is_err());
+    assert!(parse(&[data[0], data[1], flag]).is_err());
+    assert!(parse(&[data[0], data[1], flag, exe, flag, exe]).is_err());
+    for incompatible in [
+        &["--enable-auto-paste-p1"][..],
+        &[EDITOR_OBSERVATION_FLAG, "abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:8888"],
+        &[WORKER_MODE_FLAG],
+        &["--auto-paste-observer-v1"],
+        &["--auto-paste-event-diagnostic-v2"],
+        &[crate::focus_evidence::CHILD_FLAG],
+    ] {
+        let native = [data[0], data[1], flag, exe];
+        assert!(parse(&[native.as_slice(), incompatible].concat()).is_err());
+        assert!(parse(&[incompatible, native.as_slice()].concat()).is_err());
+    }
 }
 
 /// 按状态契约的 data_dir 规则规范化；末尾分隔符先去掉（盘根除外），其余不合规一律拒绝。
