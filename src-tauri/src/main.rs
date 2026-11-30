@@ -20,7 +20,10 @@ fn main() {
             }
         }
         Ok(pinfeather_lib::config::LaunchMode::Host(args)) => {
-            pinfeather_lib::run(args);
+            if let Err(message) = pinfeather_lib::run(args) {
+                eprintln!("pinfeather: {message}");
+                std::process::exit(1);
+            }
         }
         Ok(pinfeather_lib::config::LaunchMode::SessionCheck(args)) => {
             if let Err(reason)=pinfeather_lib::session_check::run(args){eprintln!("pinfeather session check: {reason}");std::process::exit(2);}

@@ -73,7 +73,7 @@ pub struct SharedRuntime {
     wake:Condvar,
     events:Events,
     favorite_events: OnceLock<FavoriteEvents>,
-    _instance:Option<std::os::windows::io::OwnedHandle>,
+    _instance:Option<crate::host_activation::InstanceLease>,
     listener_failed:std::sync::atomic::AtomicBool,
     // A completed failed cleanup cannot be cleared by consuming its thread handle.
     cleanup_failed:std::sync::atomic::AtomicBool,
@@ -156,16 +156,6 @@ fn capture_active(state: &CaptureState) -> bool {
     state.user_enabled && state.admission == Admission::Active && !state.storage_failed && !state.stopping
 }
 static RETAINED:Mutex<Vec<JoinHandle<()>>>=Mutex::new(Vec::new());
-
-fn single_instance()->ContractResult<std::os::windows::io::OwnedHandle>{
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::{Foundation::{GetLastError,ERROR_ALREADY_EXISTS,CloseHandle},System::Threading::CreateMutexW};
-    let name:Vec<u16>="Local\\Pinfeather.FirstIteration".encode_utf16().chain([0]).collect();
-    let handle=unsafe{CreateMutexW(std::ptr::null(),0,name.as_ptr())};
-    if handle.is_null(){return Err(cleanup());}
-    if unsafe{GetLastError()}==ERROR_ALREADY_EXISTS{unsafe{CloseHandle(handle);}return Err(ContractError::new(ErrorCode::Busy,"another Pinfeather instance is running"));}
-    Ok(unsafe{std::os::windows::io::OwnedHandle::from_raw_handle(handle)})
-}
 
 impl SharedRuntime {
     fn publish_copy_owner(&self,owner:usize){
@@ -369,25 +359,30 @@ impl HostRuntime {
         if self.shared.copy_stopping.load(Ordering::Acquire)||self.shared.copy_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){return None;}
         Some(Box::new(AutoPasteWriter{runtime:self.clone(),permit:Arc::new(WritePermit(self.shared.copy_busy.clone())),target}))
     }
-    pub fn start(data_dir:PathBuf,events:Events,start_paused:bool)->ContractResult<Self>{
-        let instance=single_instance()?;
-        Self::create(Target::File(data_dir.join("history.sqlite3")),data_dir.display().to_string(),events,true,Some(instance),start_paused)
+    pub(crate) fn start(data_dir:PathBuf,events:Events,start_paused:bool)->ContractResult<Self>{
+        Self::create(Target::File(data_dir.join("history.sqlite3")),data_dir.display().to_string(),events,true,None,start_paused)
     }
     #[cfg(feature="test-fixtures")]
-    pub fn for_manual_product(data_dir:PathBuf,product:PathBuf,events:Events)->ContractResult<Self>{Self::create(Target::Manual{path:data_dir.join("history.sqlite3"),product},data_dir.display().to_string(),events,true,Some(single_instance()?),true)}
+    pub fn for_manual_product(data_dir:PathBuf,product:PathBuf,events:Events)->ContractResult<Self>{
+        let instance = crate::host_activation::InstanceLease::acquire(&data_dir)
+            .map_err(|error| ContractError::new(ErrorCode::CleanupFailed, &error.to_string()))?
+            .ok_or_else(|| ContractError::new(ErrorCode::Busy, "another host uses this data directory"))?;
+        let data_dir = instance.data_dir();
+        Self::create(Target::Manual{path:data_dir.join("history.sqlite3"),product},data_dir.display().to_string(),events,true,Some(instance),true)
+    }
     #[cfg(feature="test-fixtures")]
     pub fn for_test_memory(events:Events)->ContractResult<Self>{Self::create(Target::Memory,"D:\\Synthetic\\Pinfeather".into(),events,false,None,false)}
     #[cfg(feature="test-fixtures")]
     pub fn for_test_file(path:PathBuf,events:Events)->ContractResult<Self>{Self::create(Target::File(path.clone()),path.parent().unwrap().display().to_string(),events,false,None,false)}
 
-    fn create(target:Target,data_dir:String,events:Events,production:bool,instance:Option<std::os::windows::io::OwnedHandle>,start_paused:bool)->ContractResult<Self>{
+    fn create(target:Target,data_dir:String,events:Events,production:bool,instance:Option<crate::host_activation::InstanceLease>,start_paused:bool)->ContractResult<Self>{
         Self::create_with_startup_io(target, data_dir, events, production, instance, start_paused,
             Store::usage, crate::config::read_settings)
     }
 
     fn create_with_startup_io(
         target: Target, data_dir: String, events: Events, production: bool,
-        instance: Option<std::os::windows::io::OwnedHandle>, start_paused: bool,
+        instance: Option<crate::host_activation::InstanceLease>, start_paused: bool,
         storage_usage: impl FnOnce(&Store) -> ContractResult<HistoryUsage> + Send + 'static,
         read_preference: impl Fn(&Path) -> std::io::Result<Option<Vec<u8>>> + Send + 'static,
     ) -> ContractResult<Self> {

@@ -5,6 +5,7 @@ pub mod platform;
 pub mod store;
 pub mod runtime;
 pub mod host;
+mod host_activation;
 pub mod commands;
 pub mod manual_panel;
 pub mod residency;
@@ -134,19 +135,28 @@ pub(crate) fn build_quick_panel(app:&tauri::App,profile:std::path::PathBuf,scrip
         .initialization_script(script).on_navigation(|url|navigation_allowed(url,cfg!(debug_assertions))).build()
 }
 
-pub fn run(args: HostArgs) {
+pub fn run(args: HostArgs) -> Result<(), String> {
+    match host_activation::launch(&args)? {
+        host_activation::Launch::Primary(primary) => run_primary(args, primary),
+        host_activation::Launch::Activated => Ok(()),
+    }
+}
+
+fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), String> {
     use tauri::{Manager,Emitter};
     let native_pairing = auto_paste::editor::pairing::discover(&args);
-    let measurement=match args.measurement.as_ref().map(|m|m.open(&args.data_dir,&measurement::Qpc)).transpose(){Ok(host)=>measurement::Measurement(host.map(std::sync::Arc::new)),Err(error)=>{eprintln!("pinfeather measurement: {error:?}");std::process::exit(1);}};
-    let prepared = match config::prepare_data_dir(&args.data_dir) {
-        Ok(prepared) => prepared,
-        Err(message) => {
-            eprintln!("pinfeather: {message}");
-            std::process::exit(1);
-        }
-    };
+    let measurement = args.measurement.as_ref()
+        .map(|args_measurement| args_measurement.open(&args.data_dir, &measurement::Qpc))
+        .transpose()
+        .map(|host| measurement::Measurement(host.map(std::sync::Arc::new)))
+        .map_err(|error| format!("measurement: {error:?}"))?;
+    let prepared = config::prepare_data_dir(primary.data_dir())?;
     let data_dir=prepared.data_dir;
     let webview_dir = prepared.webview_dir;
+    let activation = primary.ready_slot();
+    // Tauri owns the exit callback. Keep the election token on the entry
+    // point's stack, outside the event loop's callback/cleanup lifetime.
+    let (_instance, mut stop_activation) = primary.into_exit_owner();
 
     let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::get_native_editor_state,commands::open_native_editor,commands::request_auto_paste_v1,commands::get_auto_paste_state_v1,commands::manage_history,commands::get_status,commands::list_clips,commands::get_clip_text,commands::get_clip_png_preview,commands::set_clip_favorite,commands::copy_clip_text,commands::copy_clip_png,commands::get_manual_panel_state,commands::open_manual_panel,commands::ready_manual_panel,commands::hide_manual_panel,commands::copy_manual_panel_text,commands::copy_manual_panel_png,commands::copy_manual_panel_merged_text,commands::get_residency_state,commands::request_exit,commands::retry_exit_saving,commands::get_settings_state,commands::apply_excluded_apps,commands::get_startup_capture,commands::set_startup_capture,commands::measure_start_model,commands::measure_invalidate,commands::measure_stop_model,commands::measure_list_clips,commands::measure_ready];
     tauri::Builder::default()
@@ -215,21 +225,33 @@ pub fn run(args: HostArgs) {
             app.manage(residency.clone());residency.install_tray();
             if let Some(host)=&measurement.0{let ready=residency.coordinator.snapshot().tray_available&&residency.effects.panel.sessions.snapshot().hotkey=="ready";let _=host.native_ready(ready,||measurement::native_state(&window));}
             let m=measurement.clone();
+            let window_residency = residency.clone();
             window.on_window_event(move|event|{
                 if let tauri::WindowEvent::Destroyed=event{m.invalidate_window("main","destroyed");}
                 if let tauri::WindowEvent::CloseRequested{api,..}=event {
-                    if residency.coordinator.exited(){return;}
+                    if window_residency.coordinator.exited(){return;}
                     api.prevent_close();
-                    residency.coordinator.close_main(residency.effects.as_ref());
+                    window_residency.coordinator.close_main(window_residency.effects.as_ref());
                 }
             });
+            let app = app.handle().clone();
+            let _ = activation.set(Box::new(move |ticket, reply| {
+                let ui = app.clone();
+                let owner = residency.clone();
+                app.run_on_main_thread(move || {
+                    let window = ui.get_webview_window("main");
+                    let main = window.as_ref().map(|window| window as &dyn host_activation::window::MainWindow);
+                    let _ = reply.send(owner.coordinator.activate_main(&ticket, main));
+                }).is_ok()
+            }));
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("pinfeather: Tauri 运行失败")
-        .run(|handle,event|{if let tauri::RunEvent::Exit=event{if let Some(m)=handle.try_state::<measurement::Measurement>(){m.end();}}if let tauri::RunEvent::ExitRequested{api,..}=event{
+        .map_err(|error| format!("Tauri 运行失败：{error}"))?
+        .run(move |handle,event|{if let tauri::RunEvent::Exit=event{stop_activation();if let Some(m)=handle.try_state::<measurement::Measurement>(){m.end();}}if let tauri::RunEvent::ExitRequested{api,..}=event{
             if let Some(owner)=handle.try_state::<std::sync::Arc<residency::DesktopResidency>>(){
                 if !owner.coordinator.exited(){api.prevent_exit();let _=owner.coordinator.request_exit(owner.effects.clone());}
             }
         }});
+    Ok(())
 }

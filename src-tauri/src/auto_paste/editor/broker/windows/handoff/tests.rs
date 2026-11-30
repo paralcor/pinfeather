@@ -12,8 +12,8 @@ use std::{
     sync::Mutex,
 };
 use windows_sys::Win32::{
-    Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND},
-    System::Threading::CREATE_NO_WINDOW,
+    Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_DATA, FILE_WRITE_DATA, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND},
+    System::{Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS}, Threading::CREATE_NO_WINDOW},
 };
 
 const EXTENSION: &str = "abcdefghijklmnopabcdefghijklmnop";

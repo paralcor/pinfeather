@@ -1,11 +1,11 @@
 use super::{arm, browser_pipe_pid, creation_time, pipe_server_pid, process_image, EdgeWindow, ReturnFailure};
 use crate::auto_paste::editor::broker::{browser_launch, AwaitHello, CaptureExpectation};
 use crate::auto_paste::editor::transport::{MAX_CONTROL_FRAME, MAX_OPERATION_FRAME};
+use crate::platform::local_pipe::{self, owned, CLIENT_ACCESS};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
-    mem::size_of_val,
-    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle},
     ptr::{null, null_mut},
     thread,
     time::{Duration, Instant},
@@ -14,25 +14,18 @@ use windows_sys::Win32::{
     Foundation::{
         DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
         ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
-        ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
-    },
-    Security::{
-        AddAccessAllowedAce, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
-        IsValidSid, SetSecurityDescriptorDacl, TokenLogonSid, ACL, ACL_REVISION, SECURITY_ATTRIBUTES,
-        SECURITY_DESCRIPTOR, TOKEN_GROUPS, TOKEN_QUERY,
+        ERROR_PIPE_NOT_CONNECTED, HANDLE, WAIT_TIMEOUT,
     },
     Storage::FileSystem::{
-        CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ,
-        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        CreateFileW, ReadFile, WriteFile, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     },
     System::{
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PeekNamedPipe, SetNamedPipeHandleState,
-            PIPE_NOWAIT, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+            ConnectNamedPipe, GetNamedPipeClientProcessId, PeekNamedPipe, SetNamedPipeHandleState,
+            PIPE_NOWAIT, PIPE_READMODE_MESSAGE,
         },
         Threading::{
-            GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
+            GetCurrentProcess, OpenProcess, WaitForSingleObject,
             PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         },
     },
@@ -51,7 +44,6 @@ const MAX_LIFETIME: Duration = Duration::from_secs(30);
 pub(super) const OBSERVATION_LEASE: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(10);
 const STANDBY_POLL: Duration = Duration::from_millis(100);
-const PIPE_CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,13 +96,6 @@ fn require_time(deadline: Instant) -> io::Result<()> {
         return Err(io::ErrorKind::TimedOut.into());
     }
     Ok(())
-}
-
-fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 fn code(error: &io::Error) -> u32 {
@@ -212,7 +197,7 @@ fn open_client(browser: u32, input: BorrowedHandle<'_>, started: Instant) -> io:
     loop {
         require_time(deadline)?;
         let open = owned(unsafe {
-            CreateFileW(name.as_ptr(), PIPE_CLIENT_ACCESS, 0, null(), OPEN_EXISTING,
+            CreateFileW(name.as_ptr(), CLIENT_ACCESS, 0, null(), OPEN_EXISTING,
                 SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, null_mut())
         });
         match open {
@@ -258,7 +243,7 @@ impl Rendezvous {
         let deadline = expected.deadline.min(Instant::now() + STARTUP);
         require_time(deadline)?;
         let name = pipe_name(expected.window.pid);
-        Ok(Self { pipe: create_local_pipe(&name)?, expected, deadline })
+        Ok(Self { pipe: local_pipe::create(&name, MAX_CONTROL_FRAME as u32, MAX_OPERATION_FRAME as u32)?, expected, deadline })
     }
 
     // The caller owns the short-lived foreground capture and runs this wait
@@ -403,48 +388,6 @@ fn duplicate(process: &OwnedHandle, source: usize) -> io::Result<OwnedHandle> {
         return Err(io::Error::last_os_error());
     }
     owned(result)
-}
-
-fn create_local_pipe(name: &[u16]) -> io::Result<OwnedHandle> {
-    let mut raw_token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let token = owned(raw_token)?;
-    let mut groups = [0usize; 64];
-    let mut needed = 0;
-    if unsafe { GetTokenInformation(token.as_raw_handle(), TokenLogonSid, groups.as_mut_ptr().cast(),
-        size_of_val(&groups) as u32, &mut needed) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // A Windows logon SID is a single group with a bounded binary SID.
-    let groups = unsafe { &*groups.as_ptr().cast::<TOKEN_GROUPS>() };
-    if groups.GroupCount != 1 || groups.Groups[0].Sid.is_null() || unsafe { IsValidSid(groups.Groups[0].Sid) } == 0 {
-        return Err(denied());
-    }
-    let mut acl = [0u32; 32];
-    let acl_size = size_of_val(&acl) as u32;
-    let acl = acl.as_mut_ptr().cast::<ACL>();
-    let mut descriptor = SECURITY_DESCRIPTOR::default();
-    let descriptor = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast();
-    if unsafe {
-        InitializeAcl(acl, acl_size, ACL_REVISION) == 0
-            || AddAccessAllowedAce(acl, ACL_REVISION, PIPE_CLIENT_ACCESS, groups.Groups[0].Sid) == 0
-            || InitializeSecurityDescriptor(descriptor, 1) == 0
-            || SetSecurityDescriptorDacl(descriptor, 1, acl, 0) == 0
-    } {
-        return Err(io::Error::last_os_error());
-    }
-    let security = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    owned(unsafe {
-        CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1, MAX_OPERATION_FRAME as u32, MAX_CONTROL_FRAME as u32, 0, &security)
-    })
 }
 
 #[cfg(test)]

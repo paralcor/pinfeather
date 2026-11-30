@@ -3,6 +3,7 @@ use std::{sync::{Arc,Mutex,mpsc},thread::JoinHandle,time::{Duration,Instant}};
 use crate::{contracts::{ContractError,ContractResult,ErrorCode,StatusResult},host::HostRuntime,manual_panel::PanelHost};
 use tauri::{Emitter,Manager};
 use crate::auto_paste::editor::launcher::NativeEditorLauncher;
+use crate::host_activation::{window::{self, MainWindow}, WakeStatus, WakeTicket};
 
 #[derive(Debug,Clone,serde::Serialize)]
 pub struct ResidencySnapshot {pub revision:String,pub phase:String,pub tray_available:bool,pub error:Option<String>}
@@ -29,6 +30,17 @@ impl Residency {
     }
     pub fn running(&self)->bool{self.state.lock().unwrap_or_else(|e|e.into_inner()).phase=="running"}
     pub fn exited(&self)->bool{self.state.lock().unwrap_or_else(|e|e.into_inner()).phase=="exited"}
+    pub(crate) fn activate_main(&self, ticket: &WakeTicket, main: Option<&dyn MainWindow>) -> WakeStatus {
+        // The UI callback reaches this gate immediately before native effects.
+        // request_exit takes the same state lock to close admission.
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        match state.phase {
+            "running" if !ticket.live() => WakeStatus::Expired,
+            "running" => main.map_or(WakeStatus::WindowUnavailable, |main| window::activate(ticket, main)),
+            "failed" => WakeStatus::ExitFailed,
+            _ => WakeStatus::Stopping,
+        }
+    }
     pub fn tray_result(&self,result:Result<(),String>,effects:&dyn ResidencyEffects){
         let failed=result.is_err();self.update(|s|{s.tray=!failed;if let Err(error)=result{s.record_error(error);}},effects);
         if failed{self.show(effects);}
