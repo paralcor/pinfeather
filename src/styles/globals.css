@@ -45,6 +45,7 @@ body {
   flex-direction: column;
   gap: var(--gap);
 }
+.shell :where(p, li, dt, .notice, .error, .item-meta, .merge-item-label) { min-width: 0; overflow-wrap: anywhere; }
 .shell h1 { margin: 0; font-size: 22px; font-weight: 600; }
 .shell .tagline { margin: 0; color: var(--muted-foreground); }
 .shell .status-card {
@@ -83,7 +84,7 @@ body {
 }
 .shell .error { margin: 0; color: var(--destructive); font-size: 12px; }
 
-.history-shell { max-width: 880px; padding: 28px 24px; padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px)); gap: 20px; }
+.history-shell { max-width: 880px; padding: 28px 24px; padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px)); gap: 20px; container-type: inline-size; }
 .history-shell h1:focus-visible { outline: 2px solid var(--ring); outline-offset: 4px; border-radius: var(--radius-sm); }
 .back-to-top { position: fixed; right: max(16px, env(safe-area-inset-right, 0px)); bottom: max(16px, env(safe-area-inset-bottom, 0px)); max-width: calc(100vw - 32px); z-index: 10; box-shadow: var(--shadow); }
 .toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
@@ -122,7 +123,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--ring); ou
 .merge-items li + li { margin-top: 4px; }
 .merge-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .merge-item-content { min-width: 0; }
-.merge-item-label { display: flex; flex-wrap: wrap; column-gap: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.merge-item-label { display: flex; flex-wrap: wrap; column-gap: 6px; font-size: 12px; }
 .merge-item-label strong { color: var(--destructive); }
 .merge-item-preview { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .merge-item .merge-actions { flex-shrink: 0; }
@@ -134,3 +135,15 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--ring); ou
 .data-path { overflow-wrap: anywhere; margin: 8px 0 0; color: var(--muted-foreground); }
 summary { cursor: pointer; color: var(--muted-foreground); }
 @media (max-width: 480px) { .history-shell { padding: 20px 14px; padding-bottom: calc(84px + env(safe-area-inset-bottom, 0px)); } .counts { gap: 12px; } }
+
+/* Use the shell's layout width so CSS zoom triggers the same reflow as a narrow window. */
+@container (max-width: 320px) {
+  .shell ul { padding-inline-start: 20px; }
+  .history-list li { grid-template-columns: minmax(0, 1fr); }
+  .history-list li > button, .history-row-actions { grid-column: 1; grid-row: auto; justify-self: start; }
+  .history-list li button { white-space: normal; }
+  .history-row-actions, .merge-item .merge-actions { justify-content: flex-start; }
+  .merge-items { padding-inline-start: 20px; }
+  .merge-item { flex-direction: column; align-items: stretch; gap: 4px; }
+  .merge-item-preview { white-space: normal; overflow-wrap: anywhere; }
+}
