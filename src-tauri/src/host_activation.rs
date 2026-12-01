@@ -1,6 +1,6 @@
 //! Single-session desktop host election and activation.
 mod pipe;
-mod profile;
+pub(crate) mod profile;
 pub(crate) mod window;
 
 use crate::{

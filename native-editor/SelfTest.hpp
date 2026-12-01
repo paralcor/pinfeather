@@ -376,9 +376,37 @@ inline void product_editing_self_test() {
             "Instance contention or abandoned ownership was classified incorrectly");
 }
 
+inline void startup_ownership_self_test() {
+    using namespace editor_pairing;
+    const auto suffix = std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    const auto reservation = L"Local\\Pinfeather.Editor.Reservation.Test." + suffix;
+    const Handle event(CreateEventW(nullptr, FALSE, FALSE, reservation.c_str()));
+    const Handle other(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    require(event && other, "Startup reservation fixtures unavailable");
+    DWORD error = ERROR_SUCCESS;
+    require(!reserve_startup_pair(reservation, error) && error == ERROR_ALREADY_EXISTS,
+            "Legacy launch ignored an existing startup reservation");
+    require(!claim_startup_reservation(reservation, other.get()), "Wrong reservation accepted");
+    HANDLE inheritable = nullptr;
+    require(DuplicateHandle(GetCurrentProcess(), event.get(), GetCurrentProcess(), &inheritable,
+                            0, TRUE, DUPLICATE_SAME_ACCESS), "Startup reservation fixture could not duplicate");
+    const Handle claim = claim_startup_reservation(reservation, inheritable);
+    DWORD flags = 0;
+    require(claim && GetHandleInformation(claim.get(), &flags) && !(flags & HANDLE_FLAG_INHERIT),
+            "Exact startup reservation could not become noninheritable");
+    const auto foreign_job = L"Local\\Pinfeather.Editor.StartupJob.Test." + suffix;
+    const Handle job(CreateJobObjectW(nullptr, foreign_job.c_str()));
+    require(job && !claim_startup_job(foreign_job), "Job accepted a caller outside its membership");
+    require(startup_job_name(L"0123456789abcdef0123456789abcdef").has_value() &&
+            !startup_job_name(L"0123456789abcdef0123456789abcdeF") &&
+            !startup_reservation_handle(L"0000000000000000") &&
+            !startup_reservation_handle(L"123"), "Startup wire syntax was not strict");
+}
+
 inline int self_test() {
     phase_one_self_test();
     product_editing_self_test();
+    startup_ownership_self_test();
     using F = wire::Field;
     const std::string capture = R"({"kind":"capture","version":1,"session":"0123456789abcdef0123456789abcdef","hwnd":123,"focus_hwnd":42,"lease_ms":15000})";
     const auto decoded = wire::decode(wire::frame(capture), wire::control_size);
@@ -520,6 +548,7 @@ inline int self_test() {
     const auto key = editor_pairing::key(L"D:\\片 羽\\straße\\pinfeather-editor.exe",
                                          L"D:\\片 羽\\İş\\pinfeather.exe");
     require(key && key->mutex_name == L"Local\\Pinfeather.Editor.Pair.b0109ec1ea7be667d0cf02c979929e55" &&
+            key->startup_reservation == L"Local\\Pinfeather.Editor.Reservation.v1.b0109ec1ea7be667d0cf02c979929e55" &&
             key->ready_tag == 0x67e67beac19e10b1ULL, "Pairing key differs from the Windows golden vector");
     pipe_self_test();
     std::puts(R"({"native_frames":true,"payload_boundaries":true,"reverse_selection_undo":true,"admit_before_clock":true,"set_text_zero_write":true,"application_composition_identity":true,"activation_rules":true,"handoff_activation_budget":true,"pairing_key_golden":true,"horizontal_viewport":true,"drag_selection":true,"deferred_layout":true,"single_instance":true,"drag_capture_busy":true,"drag_release_at_edge":true,"resize_repaint":true,"layout_async_follow_up":true,"case_sensitive_paths":true,"drive_root_case_check":true,"stationary_scrolled_click":true,"layout_post_failure_retry":true,"handoff_exit_codes":true,"client_close_first":true,"shutdown":true})");

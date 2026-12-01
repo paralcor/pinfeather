@@ -111,13 +111,16 @@ int wmain(int argc, wchar_t** argv) {
             const bool all = GetEnvironmentVariableW(L"PINFEATHER_EDITOR_SELF_TEST_SELECT_ALL", nullptr, 0) != 0;
             return EditorWindow(fixture.data(), nullptr, true, late, all).run();
         }
-        const int args = serve ? 4 : 1;
+        const bool guarded_start = serve && argc > 4 && std::wstring_view(argv[4]) == L"--startup-job-v1";
+        const int args = guarded_start ? 7 : (serve ? 4 : 1);
         if ((argc != args && argc != args + 2) ||
             (serve && std::wstring_view(argv[2]) != L"--pinfeather-exe") ||
             (argc == args + 2 && std::wstring_view(argv[args]) != L"--trace")) {
             return report_error(2, "Use [--serve --pinfeather-exe <absolute exe path>] [--trace <new file>] or --self-test.",
                                 noninteractive);
         }
+        auto startup_job = guarded_start ? editor_pairing::startup_job_name(argv[5]) : std::nullopt;
+        if (guarded_start && !startup_job) return report_error(2, "Invalid editor startup Job nonce.", true);
         editor_pairing::PathStatus failure{};
         const auto pair = resolve_pair(serve ? argv[3] : nullptr, failure);
         if (!pair) {
@@ -132,6 +135,14 @@ int wmain(int argc, wchar_t** argv) {
                 return report_error(4, "invalid: 无法验证片羽和配套编辑器的路径。", noninteractive);
             }
         }
+        DWORD reservation_error = ERROR_SUCCESS;
+        const Handle reservation = guarded_start ? editor_pairing::claim_startup_reservation(
+            pair->key.startup_reservation, editor_pairing::startup_reservation_handle(argv[6])) :
+            editor_pairing::reserve_startup_pair(pair->key.startup_reservation, reservation_error);
+        if (!reservation) {
+            if (reservation_error == ERROR_ALREADY_EXISTS) return hand_off(*pair, noninteractive);
+            return report_error(1, "Editor startup reservation unavailable.", noninteractive);
+        }
         const editor_pairing::MutexClaim claim(pair->key.mutex_name);
         if (claim.status() == editor_pairing::MutexStatus::Occupied) return hand_off(*pair, noninteractive);
         if (claim.status() != editor_pairing::MutexStatus::Acquired)
@@ -141,7 +152,8 @@ int wmain(int argc, wchar_t** argv) {
             return report_error(2, "Could not create a new trace file.", noninteractive);
         }
         std::unique_ptr<FILE, decltype(&std::fclose)> trace(output, std::fclose);
-        const int status = EditorWindow(pair->host, trace.get(), false, false, false, pair->key.ready_tag).run();
+        const int status = EditorWindow(pair->host, trace.get(), false, false, false, pair->key.ready_tag,
+                                        startup_job.value_or(L"")).run();
         if (trace) std::fputs("server_exit -\n", trace.get());
         return status == 0 ? 0 : report_error(status, "配套编辑器异常退出。", noninteractive);
     } catch (const std::exception& error) {

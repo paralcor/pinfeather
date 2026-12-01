@@ -1,23 +1,19 @@
 use super::{
     broker::windows::{open_window_process, process_matches_image},
-    pairing::{wide_z, LaunchPathError, Pair, Pairing, PairingStatus},
+    pairing::{LaunchPathError, Pair, Pairing, PairingStatus},
+    startup::{self, StartingEditor},
 };
 use crate::residency::Residency;
 use std::{
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, OwnedHandle},
     panic::{catch_unwind, AssertUnwindSafe},
-    path::Path,
-    ptr::null,
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT},
-    System::Threading::{
-        CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
-        CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
-    },
+    System::Threading::{GetExitCodeProcess, WaitForSingleObject},
     UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetForegroundWindow, GetPropW, GetWindow, GetWindowThreadProcessId,
         IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindowAsync, GW_OWNER, SW_RESTORE,
@@ -281,7 +277,7 @@ fn sleep_until(deadline: Instant) -> bool {
 fn open_pair(pair: &Pair) -> OpenResult {
     let deadline = Instant::now() + STARTUP_BUDGET;
     open_until(|| ready_window(pair), |window| focus(pair, window, deadline),
-        || spawn(pair), |child| child_state(child.as_raw_handle()), || sleep_until(deadline))
+        || spawn(pair), |child| child_state(child.process.as_raw_handle()), || sleep_until(deadline))
 }
 
 fn open_until<Window, Child>(
@@ -298,6 +294,7 @@ fn open_until<Window, Child>(
             SearchResult::None if !tried_start => {
                 child = match spawn() {
                     Ok(process) => Some(process),
+                    Err(OpenResult::StartingNotReady) => None,
                     Err(result) => return result,
                 };
                 tried_start = true;
@@ -351,33 +348,9 @@ fn classify_exit(code: u32) -> ChildState {
     if code == HANDED_OFF { ChildState::HandedOff } else { ChildState::Failed }
 }
 
-fn spawn(pair: &Pair) -> Result<OwnedHandle, OpenResult> {
+fn spawn(pair: &Pair) -> Result<StartingEditor, OpenResult> {
     let locked = pair.lock_discovered_editor().map_err(path_error)?;
-    let path = wide_z(&locked.path);
-    let mut command_line = wide_z(&format!("\"{}\" --serve --pinfeather-exe \"{}\"", locked.path, pair.host));
-    let folder = Path::new(&locked.path).parent().and_then(Path::to_str).ok_or(OpenResult::StartFailed)?;
-    let folder = wide_z(folder);
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        dwFlags: STARTF_USESTDHANDLES,
-        ..Default::default()
-    };
-    let mut info = PROCESS_INFORMATION::default();
-    if unsafe {
-        CreateProcessW(path.as_ptr(), command_line.as_mut_ptr(), null(), null(), 0, CREATE_SUSPENDED,
-            null(), folder.as_ptr(), &startup, &mut info)
-    } == 0 {
-        return Err(OpenResult::StartFailed);
-    }
-    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
-    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
-    if !process_matches_image(info.hProcess, &locked.path) || unsafe { ResumeThread(info.hThread) } != 1 {
-        unsafe { TerminateProcess(info.hProcess, 1); }
-        return Err(OpenResult::StartFailed);
-    }
-    drop(thread);
-    drop(locked);
-    Ok(process)
+    startup::launch(pair, &locked.path)
 }
 
 fn path_error(error: LaunchPathError) -> OpenResult {
@@ -548,6 +521,23 @@ mod tests {
             || { spawns += 1; Ok(()) }, |_| ChildState::Running, || true);
         assert_eq!(spawns, 1);
         assert_eq!(result, OpenResult::Focused);
+    }
+
+    #[test]
+    fn competing_startup_waits_to_reuse_or_times_out_without_spawning_again() {
+        for expected in [OpenResult::AlreadyOpenUnfocused, OpenResult::StartingNotReady] {
+            let mut windows = [SearchResult::None, SearchResult::None,
+                if expected == OpenResult::AlreadyOpenUnfocused { SearchResult::Unique(()) }
+                else { SearchResult::None }].into_iter();
+            let mut spawns = 0;
+            let mut polls = 0;
+            let result = open_until(|| windows.next().unwrap(), |_| Some(OpenResult::AlreadyOpenUnfocused),
+                || { spawns += 1; Err::<(), _>(OpenResult::StartingNotReady) },
+                |_| panic!("competing request owns no child"),
+                || { polls += 1; polls < 3 });
+            assert_eq!(spawns, 1);
+            assert_eq!(result, expected);
+        }
     }
 
     #[test]

@@ -821,7 +821,6 @@ mod r3_spawn_tests {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
     pub(super) struct Effects {
-        pub assigned: bool,
         created: bool,
         terminate_ok: bool,
         waits: Mutex<VecDeque<u32>>,
@@ -849,11 +848,11 @@ mod r3_spawn_tests {
         fn drop(&mut self) { self.effects.released.lock().unwrap().push(self.name); }
     }
     impl Effects {
-        pub(super) fn new(created: bool, assigned: bool, terminate_ok: bool, waits: &[u32]) -> Arc<Self> {
-            Arc::new(Self { created, assigned, terminate_ok, waits: Mutex::new(waits.iter().copied().collect()),
+        pub(super) fn new(created: bool, io_starts: bool, terminate_ok: bool, waits: &[u32]) -> Arc<Self> {
+            Arc::new(Self { created, terminate_ok, waits: Mutex::new(waits.iter().copied().collect()),
                 spawns: AtomicUsize::new(0), pending: AtomicUsize::new(0), retained: Mutex::new(vec![]),
                 terminations: Mutex::new(vec![]), budgets: Mutex::new(vec![]), released: Mutex::new(vec![]),
-                io_fail_at: AtomicUsize::new(usize::MAX), io_attempts: AtomicUsize::new(0),
+                io_fail_at: AtomicUsize::new(if io_starts { usize::MAX } else { 1 }), io_attempts: AtomicUsize::new(0),
                 reader_gate: Mutex::new(None), reader_entered: Mutex::new(None), reader_started: Mutex::new(None),
                 reader_done: Mutex::new(None), borrowing: std::sync::atomic::AtomicBool::new(false),hello_frame:std::sync::atomic::AtomicBool::new(true),held_frames:Mutex::new(vec![]) })
         }
@@ -970,7 +969,7 @@ mod r3_spawn_tests {
         let report = supervisor.last_reap().cloned();
         let released = effects.released.lock().unwrap().clone();
         supervisor.close();
-        assert_eq!(error.message, "job assign failed", "preserve original error");
+        assert_eq!(error.message, "worker IO thread start failed", "preserve original error");
         assert_eq!(state, WorkerState::FailedPaused, "unconfirmed child cannot become Ready");
         assert!(owned, "supervisor must retain partial child");
         assert!(report.is_some_and(|r| r.cleanup_failed && !r.exited && r.reader_stopped && r.writer_stopped && r.stderr_stopped));
@@ -987,7 +986,7 @@ mod r3_spawn_tests {
     fn r3_spawn_cleanup_confirmed_exit_after_terminate_failure() {
         let effects = Effects::new(true, false, false, &[0]);
         let mut supervisor = effects.supervisor();
-        assert_eq!(supervisor.ensure_worker().unwrap_err().message, "job assign failed");
+        assert_eq!(supervisor.ensure_worker().unwrap_err().message, "worker IO thread start failed");
         assert_eq!(supervisor.state(), WorkerState::Ready);
         assert!(supervisor.worker.is_none()); effects.assert_released_once();
     }
@@ -1002,7 +1001,7 @@ mod r3_spawn_tests {
         assert!(effects.terminations.lock().unwrap().is_empty());
     }
     #[test]
-    fn r3_spawn_cleanup_successful_assignment_keeps_handshake() {
+    fn r3_spawn_cleanup_successful_create_keeps_handshake() {
         let effects = Effects::new(true, true, true, &[0]);
         let mut supervisor = effects.supervisor(); supervisor.ensure_worker().unwrap();
         assert_eq!(supervisor.state(), WorkerState::Ready); assert_eq!(supervisor.spawn_count(), 1);
@@ -1015,7 +1014,7 @@ mod r3_spawn_tests {
         let mut supervisor = effects.supervisor();
         let request = WorkerMessage { version: 1, capture_id: "r3-capture".into(), policy_epoch: 0 };
         let error = supervisor.capture_snapshot(&request).unwrap_err();
-        assert_eq!(error.message, "job assign failed");
+        assert_eq!(error.message, "worker IO thread start failed");
         assert_eq!(supervisor.state(), WorkerState::FailedPaused);
         assert_eq!(supervisor.capture_snapshot(&request).unwrap_err().code, ErrorCode::Busy);
         assert_eq!(effects.spawns.load(Ordering::SeqCst), 1, "no replacement on request retry");
@@ -1193,7 +1192,7 @@ mod win {
     use windows_sys::Win32::System::IO::CancelSynchronousIo;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
@@ -1202,8 +1201,8 @@ mod win {
         CreateProcessW, DeleteProcThreadAttributeList, GetProcessTimes,
         InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
         WaitForSingleObject, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
 
     type ReaderEvent = Option<ContractError>;
@@ -1261,22 +1260,6 @@ mod win {
         }
     }
 
-    fn assign_worker(mut worker: WorkerProcess) -> Result<WorkerProcess, SpawnFailure> {
-        #[cfg(all(test, feature = "test-fixtures"))]
-        let assigned = if let WorkerHandle::Mock(handle) = &worker.process {
-            handle.effects.assigned
-        } else {
-            unsafe { AssignProcessToJobObject(worker._job.as_raw_handle(), worker.process.as_raw_handle()) != 0 }
-        };
-        #[cfg(not(all(test, feature = "test-fixtures")))]
-        let assigned = unsafe { AssignProcessToJobObject(worker._job.as_raw_handle(), worker.process.as_raw_handle()) != 0 };
-        if !assigned {
-            worker.spawn_cleanup = Some(SpawnCleanupGuard::new(&worker.process));
-            return Err(SpawnFailure { error: last_error("job assign failed"), worker: Some(worker) });
-        }
-        Ok(worker)
-    }
-
     fn spawn_io_thread(process: &WorkerHandle, task: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
         #[cfg(all(test, feature = "test-fixtures"))]
         if let WorkerHandle::Mock(handle) = process {
@@ -1308,7 +1291,7 @@ mod win {
             }
         }
         // A started reader still borrows stdout even when the next spawn fails.
-        // Publish the partial owner through the same bounded cleanup as assign failure.
+        // Give the partial owner to the supervisor for bounded cleanup.
         worker.spawn_cleanup = Some(SpawnCleanupGuard::new(&worker.process));
         Err(SpawnFailure { error: last_error("worker IO thread start failed"), worker: Some(worker) })
     }
@@ -1511,16 +1494,28 @@ mod win {
     pub(super) fn spawn_worker(config: &WorkerConfig) -> Result<WorkerProcess, SpawnFailure> {
         #[cfg(all(test, feature = "test-fixtures"))]
         if let Some(effects) = &config.mock_spawn {
-            let worker = effects.spawn().map_err(SpawnFailure::from).and_then(assign_worker)?;
+            let worker = effects.spawn()?;
             if effects.io_fail_at.load(std::sync::atomic::Ordering::SeqCst) != usize::MAX {
                 return start_io_threads(worker, effects.reader_task(), || {});
             }
             return Ok(worker);
         }
-        unsafe { spawn_worker_inner(config) }
+        unsafe {
+            spawn_worker_inner(
+                config,
+                #[cfg(all(test, feature = "test-fixtures"))]
+                |_, _| {},
+                #[cfg(all(test, feature = "test-fixtures"))]
+                false,
+            )
+        }
     }
 
-    unsafe fn spawn_worker_inner(config: &WorkerConfig) -> Result<WorkerProcess, SpawnFailure> {
+    unsafe fn spawn_worker_inner(
+        config: &WorkerConfig,
+        #[cfg(all(test, feature = "test-fixtures"))] after_create: impl FnOnce(HANDLE, HANDLE),
+        #[cfg(all(test, feature = "test-fixtures"))] invalid_job_attribute: bool,
+    ) -> Result<WorkerProcess, SpawnFailure> {
         use std::os::windows::ffi::OsStrExt;
 
         let mut cmdline: Vec<u16> = Vec::new();
@@ -1574,18 +1569,22 @@ mod win {
             return Err(last_error("worker spawn failed").into());
         }
 
-        // 仅继承三根子进程端点。
+        // The worker enters its Job during creation, and inherits only the three pipe ends.
         let handles: [HANDLE; 3] = [stdin_read, stdout_write, stderr_write];
+        let jobs = [job];
+        let job_attribute_size = std::mem::size_of_val(&jobs);
+        #[cfg(all(test, feature = "test-fixtures"))]
+        let job_attribute_size = if invalid_job_attribute { 0 } else { job_attribute_size };
         let mut attr_size: usize = 0;
-        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
-        let mut attr_buf = vec![0u8; attr_size];
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut attr_size);
+        let mut attr_buf = vec![0usize; attr_size.div_ceil(std::mem::size_of::<usize>())];
         let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
+        if InitializeProcThreadAttributeList(attr_list, 2, 0, &mut attr_size) == 0 {
             close_handle(job);
             close_all(&[stdin_read, stdin_write, stdout_read, stdout_write, stderr_read, stderr_write]);
-            return Err(last_error("worker spawn failed").into());
+            return Err(last_error("worker startup attribute list initialization failed").into());
         }
-        if UpdateProcThreadAttribute(
+        let inherited = UpdateProcThreadAttribute(
             attr_list,
             0,
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
@@ -1593,12 +1592,27 @@ mod win {
             std::mem::size_of_val(&handles),
             std::ptr::null_mut(),
             std::ptr::null(),
-        ) == 0
-        {
+        );
+        let attribute_error = if inherited == 0 {
+            Some("worker handle list attribute setup failed")
+        } else if UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+            jobs.as_ptr().cast(),
+            job_attribute_size,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) == 0 {
+            Some("worker Job list attribute setup failed")
+        } else {
+            None
+        };
+        if let Some(error) = attribute_error {
             DeleteProcThreadAttributeList(attr_list);
             close_handle(job);
             close_all(&[stdin_read, stdin_write, stdout_read, stdout_write, stderr_read, stderr_write]);
-            return Err(last_error("worker spawn failed").into());
+            return Err(last_error(error).into());
         }
 
         let mut siex: STARTUPINFOEXW = std::mem::zeroed();
@@ -1622,6 +1636,10 @@ mod win {
             &siex.StartupInfo as *const _ as *const _,
             &mut pi,
         );
+        #[cfg(all(test, feature = "test-fixtures"))]
+        if created != 0 {
+            after_create(pi.hProcess, job);
+        }
         DeleteProcThreadAttributeList(attr_list);
         // 父端的子进程端副本立即关闭：子进程退出后读端才能观察到 EOF。
         close_handle(stdin_read);
@@ -1630,7 +1648,7 @@ mod win {
         if created == 0 {
             close_handle(job);
             close_all(&[stdin_write, stdout_read, stderr_read]);
-            return Err(last_error("worker spawn failed").into());
+            return Err(last_error("worker process creation with Job failed").into());
         }
         close_handle(pi.hThread);
 
@@ -1649,7 +1667,7 @@ mod win {
 
         let (frame_tx, frame_rx) = mpsc::sync_channel(super::READER_QUEUE_FRAMES);
         let (status_tx, status_rx) = mpsc::channel();
-        let worker = assign_worker(WorkerProcess {
+        let worker = WorkerProcess {
             _job: WorkerHandle::Native(OwnedHandle::from_raw_handle(job)),
             process: WorkerHandle::Native(OwnedHandle::from_raw_handle(pi.hProcess)),
             stdin_write: WorkerHandle::Native(OwnedHandle::from_raw_handle(stdin_write)),
@@ -1663,7 +1681,7 @@ mod win {
             status: status_rx,
             reader_status: None,
             spawn_cleanup: None,
-        })?;
+        };
         // Both native and synthetic startup use the same partial-owner path.
         let reader_handle = stdout_read as usize;
         let snapshot = config.snapshot;
@@ -1686,5 +1704,177 @@ mod win {
         let mut write_h: HANDLE = std::ptr::null_mut();
         CreatePipe(&mut read_h, &mut write_h, std::ptr::null(), 4096);
         (read_h, write_h)
+    }
+
+    #[cfg(all(test, feature = "test-fixtures"))]
+    mod atomic_job_tests {
+        use super::*;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Child, Command, Stdio};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, IsProcessInJob};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
+        };
+
+        const HOST_FIXTURE: &str = "clipboard::worker::win::atomic_job_tests::atomic_job_host_fixture";
+        const WORKER_FIXTURE: &str = "clipboard::worker::win::atomic_job_tests::atomic_job_worker_fixture";
+        const FIXTURE_ENV: &str = "PINFEATHER_ATOMIC_JOB_FIXTURE";
+
+        fn fixture_worker() -> WorkerConfig {
+            WorkerConfig {
+                exe: std::env::current_exe().unwrap(),
+                args: ["--exact", WORKER_FIXTURE, "--nocapture"].map(str::to_owned).into(),
+                snapshot: false,
+                mock_spawn: None,
+            }
+        }
+
+        fn creation_time(process: HANDLE) -> u64 {
+            let [mut created, mut exited, mut kernel, mut user] = [unsafe { std::mem::zeroed() }; 4];
+            assert_ne!(unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }, 0);
+            (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
+        }
+
+        fn member_of(process: HANDLE, job: HANDLE) -> bool {
+            let mut in_job = 0;
+            assert_ne!(unsafe { IsProcessInJob(process, job, &mut in_job) }, 0);
+            in_job != 0
+        }
+
+        struct FixtureHost(Child);
+
+        impl Drop for FixtureHost {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        #[test]
+        fn atomic_job_host_fixture() {
+            if std::env::var_os(FIXTURE_ENV).is_none() {
+                return;
+            }
+            let mut input = std::io::stdin().lock();
+            // The driver can assign an outer Job before permitting creation.
+            input.read_exact(&mut [0]).unwrap();
+            let config = fixture_worker();
+            let worker = unsafe {
+                spawn_worker_inner(&config, |process, job| {
+                    println!("ATOMIC_JOB {} {} {}", GetProcessId(process), creation_time(process), member_of(process, job));
+                    // Freeze exactly after CreateProcessW, with this process the only Job owner.
+                    let _ = input.read_exact(&mut [0]);
+                }, false)
+            }
+            .unwrap_or_else(|failure| panic!("{}", failure.error.message));
+            let mut supervisor = super::super::WorkerSupervisor::with_config(config);
+            supervisor.worker = Some(worker);
+            supervisor.close_until(Instant::now() + Duration::from_secs(2)).unwrap();
+        }
+
+        #[test]
+        fn atomic_job_worker_fixture() {
+            if std::env::var_os(FIXTURE_ENV).is_some() {
+                // Keep running without stdin so a lost Job cannot appear to reap it.
+                std::thread::park_timeout(Duration::from_secs(30));
+            }
+        }
+
+        fn force_host_at_create(outer: Option<&OwnedHandle>) {
+            let mut host = FixtureHost(Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", HOST_FIXTURE, "--nocapture"])
+                .env(FIXTURE_ENV, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap());
+            if let Some(outer) = outer {
+                let process = host.0.as_raw_handle();
+                assert_ne!(unsafe { AssignProcessToJobObject(outer.as_raw_handle(), process) }, 0);
+                assert!(member_of(process, outer.as_raw_handle()));
+            }
+            let (tx, rx) = mpsc::channel();
+            let output = host.0.stdout.take().unwrap();
+            let reader = thread::spawn(move || {
+                let marker = BufReader::new(output).lines().map_while(Result::ok)
+                    .find(|line| line.starts_with("ATOMIC_JOB "));
+                let _ = tx.send(marker);
+            });
+            host.0.stdin.as_mut().unwrap().write_all(&[1]).unwrap();
+            let marker = rx.recv_timeout(Duration::from_secs(10)).unwrap().expect("fixture publish at process creation");
+            reader.join().unwrap();
+            let mut fields = marker.split_whitespace().skip(1);
+            let pid = fields.next().unwrap().parse().unwrap();
+            let created = fields.next().unwrap().parse::<u64>().unwrap();
+            let in_own_job = fields.next() == Some("true");
+            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+            assert!(!process.is_null(), "worker process must be openable");
+            let process = unsafe { OwnedHandle::from_raw_handle(process) };
+            let worker = process.as_raw_handle();
+            assert_eq!(creation_time(worker), created, "worker PID was reused");
+            assert!(!wait_exit(worker, Instant::now()), "worker must still be running");
+            let in_outer_job = outer.is_none_or(|job| member_of(worker, job.as_raw_handle()));
+            // Terminate exactly the fixture host by its process handle. Never duplicate its Job.
+            host.0.kill().unwrap();
+            assert!(wait_exit(host.0.as_raw_handle(), Instant::now() + Duration::from_secs(3)));
+            let worker_exited = wait_exit(worker, Instant::now() + Duration::from_secs(3));
+            if !worker_exited {
+                terminate(worker);
+                assert!(wait_exit(worker, Instant::now() + Duration::from_secs(3)));
+            }
+            assert!(in_own_job, "worker must be in its Job at creation");
+            assert!(in_outer_job, "worker must inherit the outer Job");
+            assert!(worker_exited, "worker must retire when its host is forcibly terminated");
+        }
+
+        #[test]
+        fn worker_dies_when_host_is_killed_at_creation() {
+            force_host_at_create(None);
+        }
+
+        #[test]
+        fn worker_is_created_and_reaped_in_nested_job() {
+            let outer = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            assert!(!outer.is_null());
+            let outer = unsafe { OwnedHandle::from_raw_handle(outer) };
+            force_host_at_create(Some(&outer));
+        }
+
+        #[test]
+        fn worker_job_attribute_failure_returns_no_child() {
+            let config = fixture_worker();
+            for _ in 0..2 {
+                let result = unsafe { spawn_worker_inner(&config, |_, _| panic!("attribute failure created a worker"), true) };
+                let failure = result.err().expect("Win32 must reject a zero-length Job list");
+                assert_eq!(failure.error.message, "worker Job list attribute setup failed");
+                assert!(failure.worker.is_none());
+            }
+        }
+
+        #[test]
+        fn worker_is_in_its_job_at_create_process_return() {
+            let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32/cmd.exe");
+            let config = WorkerConfig {
+                exe,
+                args: ["/d", "/c", "pause"].map(str::to_owned).into(),
+                snapshot: false,
+                mock_spawn: None,
+            };
+            let mut in_job = 0;
+            let mut query_ok = 0;
+            let worker = unsafe {
+                spawn_worker_inner(&config, |process, job| {
+                    query_ok = IsProcessInJob(process, job, &mut in_job);
+                }, false)
+            }
+            .unwrap_or_else(|failure| panic!("{}", failure.error.message));
+            let mut supervisor = crate::clipboard::worker::WorkerSupervisor::with_config(config);
+            supervisor.worker = Some(worker);
+            supervisor.close_until(Instant::now() + Duration::from_secs(2)).unwrap();
+            assert_ne!(query_ok, 0, "IsProcessInJob must succeed");
+            assert_ne!(in_job, 0, "worker must already be in its own Job at CreateProcessW return");
+        }
     }
 }

@@ -2,6 +2,12 @@
 
 fn main() {
     match pinfeather_lib::config::parse_args(std::env::args().skip(1)) {
+        Ok(pinfeather_lib::config::LaunchMode::WebViewStartupGuard(handles)) => {
+            if let Err(message) = pinfeather_lib::run_webview_startup_guard(handles) {
+                eprintln!("pinfeather: WebView startup guard: {message}");
+                std::process::exit(2);
+            }
+        }
         Ok(pinfeather_lib::config::LaunchMode::Worker) => {
             if let Err(message) = pinfeather_lib::clipboard::worker_entry::run() {
                 eprintln!("pinfeather: {message}");

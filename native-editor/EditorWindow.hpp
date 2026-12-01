@@ -39,10 +39,11 @@ inline void extend_drag(TextStore& store, int edge) {
 class EditorWindow {
 public:
     EditorWindow(std::wstring peer, FILE* trace, bool fixture = false, bool late_lock = false,
-                 bool select_all = false, uint64_t ready_tag = 0)
+                 bool select_all = false, uint64_t ready_tag = 0, std::wstring startup_job = {})
         : a_(tsf_, fixture ? L"ABCDE" : L""), a_view_{this, &a_}, b_view_{this, nullptr},
           peer_(std::move(peer)), trace_(trace), fixture_(fixture), late_lock_(late_lock),
-          fixture_selection_(select_all ? Selection{5, 0} : Selection{4, 1}), ready_tag_(ready_tag) {
+          fixture_selection_(select_all ? Selection{5, 0} : Selection{4, 1}), ready_tag_(ready_tag),
+          startup_job_(std::move(startup_job)) {
         if (fixture_) b_view_.editor = &b_.emplace(tsf_, L"ABCDE");
     }
 
@@ -66,10 +67,12 @@ public:
                         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(a_view_.window)));
             std::fflush(stdout);
         } else {
-            ShowWindow(main_, SW_SHOW);
-            if (!GetFocus() || GetFocus() == main_) SetFocus(a_view_.window);
             if (!closed_) require(SetPropW(main_, editor_pairing::ready_property,
                                            editor_pairing::ready_value(ready_tag_)), "Window readiness failed");
+            if (!startup_job_.empty()) require(!closed_ && editor_pairing::claim_startup_job(startup_job_),
+                                               "Editor startup ownership handoff failed");
+            ShowWindow(main_, SW_SHOW);
+            if (!GetFocus() || GetFocus() == main_) SetFocus(a_view_.window);
         }
         log("server_ready");
 
@@ -135,6 +138,7 @@ private:
     bool fixture_, late_lock_;
     Selection fixture_selection_;
     uint64_t ready_tag_;
+    std::wstring startup_job_;
     HINSTANCE instance_ = nullptr;
     HWND main_ = nullptr;
     HWND hint_ = nullptr;

@@ -17,15 +17,15 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) struct Profile {
-    pub(super) path: PathBuf,
-    pub(super) digest: String,
+pub(crate) struct Profile {
+    pub(crate) path: PathBuf,
+    pub(crate) digest: String,
     // Deny delete sharing while startup/runtime use the resolved path.
     _directory: File,
 }
 
 impl Profile {
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         if !path.is_absolute()
             || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
         {

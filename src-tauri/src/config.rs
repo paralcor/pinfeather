@@ -123,6 +123,7 @@ pub enum LaunchMode {
     SessionCheck(SessionCheckArgs),
     FocusEvidence(SessionCheckArgs),
     FocusEvidenceChild,
+    WebViewStartupGuard([usize; 5]),
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +140,9 @@ pub struct HostArgs {
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode, String> {
     let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|arg| arg == crate::webview_startup::GUARD_FLAG) {
+        return crate::webview_startup::parse(&args).map(LaunchMode::WebViewStartupGuard);
+    }
     if args.iter().any(|arg| arg.starts_with("chrome-extension://") || arg.starts_with("--parent-window=")) {
         if crate::auto_paste::editor::broker::browser_launch(&args).is_none() {
             return Err("invalid browser native messaging launch".into());

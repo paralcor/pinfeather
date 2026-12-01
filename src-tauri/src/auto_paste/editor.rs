@@ -18,6 +18,7 @@ pub(crate) mod broker;
 pub(crate) mod native;
 pub(crate) mod pairing;
 pub(crate) mod launcher;
+mod startup;
 
 // The transport is qualified separately. These fields stay inside the host
 // until there is a trusted editor binding.

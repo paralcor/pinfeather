@@ -26,6 +26,8 @@ mod png_clip;
 mod startup_capture;
 
 use config::HostArgs;
+mod webview_startup;
+pub use webview_startup::entry as run_webview_startup_guard;
 
 #[doc(hidden)]
 pub fn run_editor_native_host(args: [String; 2]) -> bool {
@@ -157,6 +159,8 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
     // Tauri owns the exit callback. Keep the election token on the entry
     // point's stack, outside the event loop's callback/cleanup lifetime.
     let (_instance, mut stop_activation) = primary.into_exit_owner();
+    let webview_startup = webview_startup::Guard::arm(&webview_dir)
+        .map_err(|error| format!("WebView startup guard: {error}"))?;
 
     let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::get_native_editor_state,commands::open_native_editor,commands::request_auto_paste_v1,commands::get_auto_paste_state_v1,commands::manage_history,commands::get_status,commands::list_clips,commands::get_clip_text,commands::get_clip_png_preview,commands::set_clip_favorite,commands::copy_clip_text,commands::copy_clip_png,commands::get_manual_panel_state,commands::open_manual_panel,commands::ready_manual_panel,commands::hide_manual_panel,commands::copy_manual_panel_text,commands::copy_manual_panel_png,commands::copy_manual_panel_merged_text,commands::get_residency_state,commands::request_exit,commands::retry_exit_saving,commands::get_settings_state,commands::apply_excluded_apps,commands::get_startup_capture,commands::set_startup_capture,commands::measure_start_model,commands::measure_invalidate,commands::measure_stop_model,commands::measure_list_clips,commands::measure_ready];
     tauri::Builder::default()
@@ -183,6 +187,7 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
                 let _ = favorite_handle.emit("favorite_changed", change);
             }));
             app.manage(runtime.clone());
+            webview_startup.check_live()?;
             let window=tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -194,7 +199,17 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
             .initialization_script(measurement.script())
             .on_navigation(|url| navigation_allowed(url, cfg!(debug_assertions)))
             .build()?;
+            if let Err(error) = webview_startup.check_live() {
+                let _ = window.destroy();
+                return Err(error.into());
+            }
             let quick=build_quick_panel(app,webview_dir,measurement.script());
+            // No independent editor can be launched until the startup guard has exited.
+            if let Err(error) = webview_startup.disarm() {
+                if let Ok(panel) = &quick { let _ = panel.destroy(); }
+                let _ = window.destroy();
+                return Err(error.into());
+            }
             let panel_hwnd = quick.as_ref().ok().and_then(|window| window.hwnd().ok()).map(|handle| handle.0 as usize);
             let (auto_paste, editor) = native_pairing.panel_settings(args.enable_auto_paste_p1);
             let panel = manual_panel::PanelHost::new(app.handle().clone(), panel_hwnd.is_some(), auto_paste)

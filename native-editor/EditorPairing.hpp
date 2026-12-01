@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -208,6 +209,7 @@ inline std::optional<std::wstring> upper(std::wstring_view value) {
 
 struct Key {
     std::wstring mutex_name;
+    std::wstring startup_reservation;
     uint64_t ready_tag;
 };
 
@@ -226,13 +228,76 @@ inline std::optional<Key> key(std::wstring_view editor, std::wstring_view host) 
     const auto closed = BCryptCloseAlgorithmProvider(algorithm, 0);
     if (result < 0 || closed < 0) return std::nullopt;
     static constexpr wchar_t hex[] = L"0123456789abcdef";
-    Key pair{L"Local\\Pinfeather.Editor.Pair.", 0};
+    Key pair{L"Local\\Pinfeather.Editor.Pair.", L"Local\\Pinfeather.Editor.Reservation.v1.", 0};
     for (size_t i = 0; i < 16; ++i) {
         pair.mutex_name.push_back(hex[digest[i] >> 4]);
         pair.mutex_name.push_back(hex[digest[i] & 15]);
+        pair.startup_reservation.push_back(hex[digest[i] >> 4]);
+        pair.startup_reservation.push_back(hex[digest[i] & 15]);
         if (i < 8) pair.ready_tag |= static_cast<uint64_t>(digest[i]) << (i * 8);
     }
     pair.ready_tag |= 1;
     return pair;
+}
+
+inline int hex_digit(wchar_t digit) {
+    if (digit >= L'0' && digit <= L'9') return digit - L'0';
+    if (digit >= L'a' && digit <= L'f') return digit - L'a' + 10;
+    return -1;
+}
+
+inline std::optional<std::wstring> startup_job_name(std::wstring_view nonce) {
+    if (nonce.size() != 32) return std::nullopt;
+    for (const auto digit : nonce) if (hex_digit(digit) < 0) return std::nullopt;
+    return L"Local\\Pinfeather.Editor.StartupJob.v1." + std::wstring(nonce);
+}
+
+inline HANDLE startup_reservation_handle(std::wstring_view encoded) {
+    if (encoded.size() != 16) return nullptr;
+    uint64_t handle = 0;
+    for (const auto digit : encoded) {
+        const int value = hex_digit(digit);
+        if (value < 0) return nullptr;
+        handle = (handle << 4) | static_cast<uint64_t>(value);
+    }
+    return ready_value(handle);
+}
+
+inline Handle claim_startup_reservation(const std::wstring& name, HANDLE inherited) {
+    if (!inherited || inherited == INVALID_HANDLE_VALUE) return Handle{};
+    // The Windows 10 API is exported by KernelBase, which this SDK has no import library for.
+    const auto module = GetModuleHandleW(L"kernelbase.dll");
+    const auto address = module ? GetProcAddress(module, "CompareObjectHandles") : nullptr;
+    decltype(&CompareObjectHandles) compare = nullptr;
+    static_assert(sizeof(compare) == sizeof(address));
+    std::memcpy(&compare, &address, sizeof(compare));
+    const Handle expected(OpenEventW(SYNCHRONIZE, FALSE, name.c_str()));
+    if (!compare || !expected || !compare(expected.get(), inherited) ||
+        !SetHandleInformation(inherited, HANDLE_FLAG_INHERIT, 0)) return Handle{};
+    return Handle(inherited);
+}
+
+inline Handle reserve_startup_pair(const std::wstring& name, DWORD& error) {
+    SetLastError(ERROR_SUCCESS);
+    Handle reservation(CreateEventExW(nullptr, name.c_str(), 0, SYNCHRONIZE));
+    error = GetLastError();
+    if (error == ERROR_ALREADY_EXISTS) return Handle{};
+    return reservation;
+}
+
+inline bool claim_startup_job(const std::wstring& name) {
+    const Handle job(OpenJobObjectW(JOB_OBJECT_QUERY | JOB_OBJECT_SET_ATTRIBUTES, FALSE, name.c_str()));
+    BOOL member = FALSE;
+    if (!job || !IsProcessInJob(GetCurrentProcess(), job.get(), &member) || !member) return false;
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    if (!QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), nullptr) ||
+        accounting.ActiveProcesses != 1 ||
+        !QueryInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr) ||
+        limits.BasicLimitInformation.LimitFlags != JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) return false;
+    // Ownership commits before the first visible/editable state. The child holds this handle
+    // during the transfer, so losing the parent handle cannot undo a successful handoff.
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION independent{};
+    return SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &independent, sizeof(independent)) != FALSE;
 }
 } // namespace editor_pairing

@@ -388,7 +388,7 @@ fn terminal_poll_failure_is_visible_to_a_manual_start_before_capture_loop_update
         crate::clipboard::worker::WorkerSupervisor::snapshot_with_failed_reap_for_test(),
         runtime.shared.closing.clone(),
     );
-    assert_eq!(pipeline.poll_worker(|| 12).unwrap_err().message, "job assign failed");
+    assert_eq!(pipeline.poll_worker(|| 12).unwrap_err().message, "worker IO thread start failed");
     assert_eq!(pipeline.worker_service(), "failed");
     let failed = runtime.status();
     let started = std::thread::scope(|scope| {

@@ -58,6 +58,7 @@ pub(crate) struct Pair {
     pub(crate) host: String,
     pub(crate) editor: String,
     pub(crate) ready_tag: u64,
+    pub(super) startup_reservation: String,
     identity: FileIdentity,
 }
 
@@ -129,6 +130,7 @@ fn discover_paths(host: &str, explicit: Option<&str>) -> Pairing {
             host: host.path.clone(),
             editor: editor.path.clone(),
             ready_tag: key.ready_tag,
+            startup_reservation: key.startup_reservation,
             identity: editor.identity,
         })
     };
@@ -150,6 +152,7 @@ struct PairKey {
     #[cfg(test)]
     digest: String,
     ready_tag: u64,
+    startup_reservation: String,
 }
 
 fn pair_key(editor: &str, host: &str) -> Result<PairKey, PairingStatus> {
@@ -162,7 +165,8 @@ fn pair_key(editor: &str, host: &str) -> Result<PairKey, PairingStatus> {
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).map_err(|_| PairingStatus::Invalid)?;
     }
-    Ok(PairKey { #[cfg(test)] digest, ready_tag: u64::from_le_bytes(bytes) | 1 })
+    let startup_reservation = format!(r"Local\Pinfeather.Editor.Reservation.v1.{}", &digest[..32]);
+    Ok(PairKey { #[cfg(test)] digest, ready_tag: u64::from_le_bytes(bytes) | 1, startup_reservation })
 }
 
 fn upper(path: &str) -> Result<Vec<u16>, PairingStatus> {
@@ -380,6 +384,8 @@ mod tests {
         assert_eq!(format!(r"Local\Pinfeather.Editor.Pair.{}", &key.digest[..32]),
             r"Local\Pinfeather.Editor.Pair.b0109ec1ea7be667d0cf02c979929e55");
         assert_eq!(key.ready_tag, 0x67e67beac19e10b1);
+        assert_eq!(key.startup_reservation,
+            r"Local\Pinfeather.Editor.Reservation.v1.b0109ec1ea7be667d0cf02c979929e55");
     }
 
     #[test]
