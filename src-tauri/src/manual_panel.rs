@@ -2,7 +2,8 @@
 #[cfg(not(test))]
 use std::io::Write;
 use std::sync::{Mutex,Arc,Condvar,atomic::{AtomicBool,AtomicU8,AtomicU64,AtomicUsize,Ordering}};
-use crate::contracts::{ContractError,ContractResult,ErrorCode};
+use crate::contracts::{ContractError,ContractResult,ErrorCode,HotkeyBinding,HotkeySettingsSnapshot};
+use crate::host::HostRuntime;
 use crate::native_ime_gate::{Presentation,PresentPermit};
 use crate::auto_paste::editor::broker::{EditorPairing, windows::{observe_editor, ObservedEditor, ReturnFailure}};
 use crate::auto_paste::{
@@ -530,7 +531,7 @@ pub struct PanelHost {
     hide_sequence: AtomicU64,
     pub sessions:PanelSessions,
     pub window:TauriPanelWindow,
-    pub hotkey:Mutex<Option<crate::platform::hotkey::HotkeyOwner>>,
+    hotkey:Mutex<Option<crate::platform::hotkey::HotkeyOwner>>,
     dispatch_pending: DispatchGate,
     editor_observation: Option<EditorPairing>,
     native_editor: Option<Pair>,
@@ -704,6 +705,15 @@ impl DispatchGate {
         drop(state);
         drop(finished);
         true
+    }
+
+    fn discard_queued_hotkey(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        // take_capture is the main-thread admission point. A capture already taken may finish.
+        if !state.pending.as_ref().is_some_and(|pending| pending.capture.is_some()) { return; }
+        let pending = state.pending.take().unwrap();
+        drop(state);
+        pending.invalidate_measurement("hotkey_changed");
     }
 
     fn seal(&self) {
@@ -952,11 +962,44 @@ impl PanelHost {
         }
         Ok(())
     }
-    pub fn start_hotkey(self:&std::sync::Arc<Self>){
+    fn report_hotkey(&self, active: Option<HotkeyBinding>, error: Option<String>) {
         use tauri::Manager;
-        if let Some(measurement)=self.window.0.try_state::<crate::measurement::Measurement>(){if measurement.0.is_some(){self.start_measured_hotkey(measurement.inner().clone());return;}}
+        if let Some(runtime) = self.window.0.try_state::<Arc<HostRuntime>>() {
+            runtime.report_hotkey(active, error.clone());
+        }
+        self.sessions.hotkey(if active.is_some() { "ready" } else { "failed" }, error, &self.window);
+    }
+
+    pub(crate) fn apply_hotkey(self: &Arc<Self>, runtime: Arc<HostRuntime>, binding: HotkeyBinding) -> ContractResult<HotkeySettingsSnapshot> {
+        if runtime.hotkey_settings().blocked {
+            return Err(ContractError::new(ErrorCode::StorageUnavailable, "设置文件需要核对，请退出后修正并重新启动。"));
+        }
+        let control = self.hotkey.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().and_then(|owner| owner.control())
+            .ok_or_else(|| ContractError::new(ErrorCode::ShortcutUnavailable, "快捷键服务不可用。可使用主窗口入口。"))?;
+        let panel = self.clone();
+        let save = runtime.clone();
+        control.apply(binding, Box::new(move |activate| {
+            save.save_hotkey(binding, || {
+                if activate() { panel.dispatch_pending.discard_queued_hotkey(); }
+            })?;
+            if save.hotkey_settings().active.is_some() {
+                panel.sessions.hotkey("ready", None, &panel.window);
+            }
+            Ok(())
+        }))?;
+        Ok(runtime.hotkey_settings())
+    }
+
+    pub(crate) fn start_hotkey(self: &Arc<Self>, runtime: &HostRuntime) {
+        use tauri::Manager;
+        let Some(binding) = runtime.hotkey_settings().configured else {
+            self.report_hotkey(None, Some("无法读取快捷键设置，可使用主窗口入口。".into()));
+            return;
+        };
+        if let Some(measurement)=self.window.0.try_state::<crate::measurement::Measurement>(){if measurement.0.is_some(){self.start_measured_hotkey(binding, measurement.inner().clone());return;}}
         let weak=Arc::downgrade(self);let report=weak.clone();
-        let(owner,result)=crate::platform::hotkey::HotkeyOwner::start(Box::new(crate::platform::hotkey::WindowsHotkey),Arc::new(move||{
+        let(owner,result)=crate::platform::hotkey::HotkeyOwner::start_product(binding,Arc::new(move||{
             let Some(panel) = weak.upgrade() else { return; };
             let Some(ticket) = panel.begin_dispatch() else { return; };
             if panel.dispatch_hotkey(ticket, |target, result| {
@@ -966,14 +1009,14 @@ impl PanelHost {
             }).is_err() {
                 panel.sessions.hotkey("failed", Some("快捷键派发失败，可使用主窗口入口。".into()), &panel.window);
             }
-        }),Arc::new(move|error|{if let Some(panel)=report.upgrade(){panel.sessions.hotkey("failed",Some(error),&panel.window);}}));
+        }),None,Arc::new(move|error|{if let Some(panel)=report.upgrade(){panel.report_hotkey(None, Some(error));}}));
         *self.hotkey.lock().unwrap_or_else(|e|e.into_inner())=Some(owner);
-        self.sessions.hotkey(if result.is_ok(){"ready"}else{"failed"},result.err(),&self.window);
+        self.report_hotkey(result.is_ok().then_some(binding), result.err());
     }
-    fn start_measured_hotkey(self:&std::sync::Arc<Self>,measurement:crate::measurement::Measurement){
+    fn start_measured_hotkey(self:&std::sync::Arc<Self>,binding: HotkeyBinding, measurement:crate::measurement::Measurement){
         let weak=Arc::downgrade(self);let report=weak.clone();let failures=measurement.clone();
         let native_editor = self.uses_native_editor();
-        let(owner,result)=crate::platform::hotkey::HotkeyOwner::start_measured(Box::new(crate::platform::hotkey::WindowsHotkey),Arc::new(move|ticks|{
+        let(owner,result)=crate::platform::hotkey::HotkeyOwner::start_product(binding, Arc::new(|| {}), Some(Arc::new(move|ticks|{
             if ticks.is_empty() && !native_editor { return; }
             if let Some(panel)=weak.upgrade(){
                 if ticks.is_empty() {
@@ -1004,18 +1047,26 @@ impl PanelHost {
                     panel.sessions.hotkey("failed", Some("快捷键派发失败，可使用主窗口入口。".into()), &panel.window);
                 }
             }
-        }),Arc::new(move|error|{failures.fail();if let Some(panel)=report.upgrade(){panel.sessions.hotkey("failed",Some(error),&panel.window);}}));
-        *self.hotkey.lock().unwrap_or_else(|e|e.into_inner())=Some(owner);self.sessions.hotkey(if result.is_ok(){"ready"}else{"failed"},result.err(),&self.window);
+        })),Arc::new(move|error|{failures.fail();if let Some(panel)=report.upgrade(){panel.report_hotkey(None, Some(error));}}));
+        *self.hotkey.lock().unwrap_or_else(|e|e.into_inner())=Some(owner);
+        self.report_hotkey(result.is_ok().then_some(binding), result.err());
     }
     pub fn stop(&self)->ContractResult<()> {
         self.stop_until(std::time::Instant::now()+std::time::Duration::from_secs(3))
     }
     pub fn stop_until(&self,deadline:std::time::Instant)->ContractResult<()> {
+        use tauri::Manager;
         self.dispatch_pending.seal();
+        if let Some(runtime) = self.window.0.try_state::<Arc<HostRuntime>>() {
+            runtime.seal_hotkey();
+        }
         self.auto_paste.seal();
         let hidden=self.sessions.stop(&self.window, deadline);
         let hotkey = self.hotkey.lock().unwrap_or_else(|e|e.into_inner()).as_mut()
             .map_or(Ok(()), |owner| owner.stop_until(deadline));
+        if let Some(runtime) = self.window.0.try_state::<Arc<HostRuntime>>() {
+            runtime.report_hotkey(None, hotkey.as_ref().err().cloned());
+        }
         let auto_paste = self.auto_paste.stop_until(deadline);
         let errors: Vec<_> = [
             hidden.err().map(|e| format!("panel hide: {}", e.message)),
@@ -1205,6 +1256,23 @@ mod tests {
                 assert_eq!(error.message, "快捷面板操作未确认完成。");
             });
         }
+    }
+
+    #[test]
+    fn a1_3_binding_switch_revokes_queued_dispatch_and_preserves_admitted_dispatch() {
+        let gate = DispatchGate::default();
+        let now = Instant::now();
+        let old = gate.begin_hotkey(now, false).unwrap();
+        assert!(gate.store_capture(old, now, HotkeyCapture::Desktop(None)));
+        gate.discard_queued_hotkey();
+        let current = gate.begin_hotkey(now, false).unwrap();
+        assert!(gate.store_capture(current, now, HotkeyCapture::Desktop(None)));
+        assert!(gate.take_capture(old, now).is_none());
+        assert!(!gate.release(old));
+        assert!(gate.take_capture(current, now).is_some());
+        gate.discard_queued_hotkey();
+        assert!(gate.commit(current, || Ok(())).is_ok());
+        assert!(gate.release(current));
     }
 
     #[test]

@@ -37,6 +37,17 @@ it("m2 settings broken startup blocks capture, and quick panel has no management
   await screen.findByText("invalid settings"); expect((screen.getByRole("button", { name: "开始收录" }) as HTMLButtonElement).disabled).toBe(true); expect(f.bridge.setEnabled).not.toHaveBeenCalled(); rendered.unmount();
   render(<App bridge={f.bridge} settingsControl={f.control} panel={{ hide: vi.fn() }} />); await screen.findByRole("heading", { name: "片羽 · 快捷面板" }); expect(screen.queryByLabelText("Windows 完整 exe 路径")).toBeNull(); expect(screen.queryByRole("button", { name: "应用排除设置" })).toBeNull();
 });
+
+it("a1-3 hotkey controls are only available in the main window", async () => {
+  const f = fixture();
+  const hotkeyControl = { available: true, snapshot: vi.fn(), subscribe: vi.fn(), apply: vi.fn() };
+  render(<App bridge={f.bridge} settingsControl={f.control} hotkeyControl={hotkeyControl} panel={{ hide: vi.fn() }} />);
+  await screen.findByRole("heading", { name: "片羽 · 快捷面板" });
+  expect(screen.queryByRole("heading", { name: "快捷面板热键" })).toBeNull();
+  expect(hotkeyControl.snapshot).not.toHaveBeenCalled();
+  expect(hotkeyControl.subscribe).not.toHaveBeenCalled();
+});
+
 it("m2 settings does not offer capture before the persistent policy has been confirmed", async () => {
   const f = fixture(); let resolve!: (value: SettingsSnapshot) => void; f.control.snapshot = vi.fn(() => new Promise<SettingsSnapshot>(r => { resolve = r; })); render(<App bridge={f.bridge} settingsControl={f.control} />);
   await waitFor(() => expect(f.control.snapshot).toHaveBeenCalledTimes(1)); const start = screen.getByRole("button", { name: "开始收录" }) as HTMLButtonElement;

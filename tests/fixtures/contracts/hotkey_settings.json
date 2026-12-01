@@ -1,0 +1,28 @@
+{
+  "valid": [
+    { "modifiers": "ctrl_alt", "key": "V" },
+    { "modifiers": "ctrl_shift", "key": "Q" },
+    { "modifiers": "ctrl_alt_shift", "key": "Z" }
+  ],
+  "invalid": [
+    null,
+    "Ctrl+Alt+V",
+    { "modifiers": "ctrl", "key": "V" },
+    { "modifiers": "win_alt", "key": "V" },
+    { "modifiers": "ctrl_alt", "key": "v" },
+    { "modifiers": "ctrl_alt", "key": "V\n" },
+    { "modifiers": "ctrl_alt", "key": "F12" },
+    { "modifiers": "ctrl_alt", "key": "0" },
+    { "modifiers": "ctrl_alt", "key": "Ｖ" },
+    { "modifiers": "ctrl_alt", "key": "A", "active": true },
+    { "modifiers": "ctrl_alt" }
+  ],
+  "startup_conflict": {
+    "revision": "7",
+    "configured": { "modifiers": "ctrl_alt", "key": "V" },
+    "active": null,
+    "saving": false,
+    "blocked": false,
+    "error": "Ctrl+Alt+V 与系统或其他软件的全局快捷键冲突，请换一个组合键。可使用主窗口入口。"
+  }
+}

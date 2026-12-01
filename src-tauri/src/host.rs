@@ -6,6 +6,11 @@ use crate::clipboard::origin::{WriteApi,WriteFailure,WriteFormat};
 use crate::startup_capture::{Preference, StartupCapture, StartupCaptureSnapshot, CHANGED_EVENT};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 
+enum SettingsEdit {
+    Exclusions(Vec<String>),
+    Hotkey(HotkeyBinding),
+}
+
 struct WritePermit(Arc<AtomicBool>);
 impl Drop for WritePermit {fn drop(&mut self){self.0.store(false,Ordering::Release);}}
 enum CopySource {
@@ -209,6 +214,11 @@ impl SharedRuntime {
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.listener_ready=false;s.worker_service=if result.is_ok(){"stopped"}else{"failed"}.into();drop(s);self.notify_status();
     }
     fn notify_status(&self){let revision={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.revision+=1;s.revision};(self.events)("status_changed",revision);(self.events)("settings_changed",revision);self.wake.notify_all();}
+    fn notify_settings(&self) {
+        self.notify_status();
+        let revision = self.state.lock().unwrap_or_else(|e| e.into_inner()).revision;
+        (self.events)(HOTKEY_CHANGED_EVENT, revision);
+    }
 
     fn admit_manual_capture_save(&self, state: &mut CaptureState, enabled: bool) -> StartupCaptureSave<'_> {
         let writes = &mut state.startup_capture_writes;
@@ -419,9 +429,21 @@ impl HostRuntime {
                 let(file,loaded)=crate::config::SettingsFile::load(path);
                 let mut state=storage_shared.state.lock().unwrap_or_else(|e|e.into_inner());
                 if !state.storage_failed {
-                    match loaded{Ok(paths)=>state.exclusions=paths,Err(error)=>{state.settings_blocked=true;state.settings_error=Some(error.message);}}
+                    match loaded {
+                        Ok(saved) => {
+                            state.exclusions = saved.excluded_apps;
+                            state.settings_hotkey = saved.hotkey;
+                            state.settings_known = true;
+                        }
+                        Err(error) => {
+                            state.settings_blocked = true;
+                            state.settings_error = Some(error.message);
+                        }
+                    }
                 }
                 *storage_shared.settings_file.lock().unwrap_or_else(|e|e.into_inner())=Some(file);
+            } else {
+                storage_shared.state.lock().unwrap_or_else(|e| e.into_inner()).settings_known = true;
             }
             let opened=match target{Target::File(path)=>Store::open(&path),#[cfg(feature="test-fixtures")]Target::Memory=>Store::open_in_memory(),#[cfg(feature="test-fixtures")]Target::Manual{path,..}=>Store::open(&path)};
             let mut store=opened.ok();
@@ -766,40 +788,124 @@ impl HostRuntime {
         SettingsSnapshot{revision:s.revision.to_string(),schema_version:1,excluded_apps:s.exclusions.clone(),saving:s.settings_saving,blocked:s.settings_blocked,error:s.settings_error.clone(),last_skip:s.last_application_skip().map(|reason|match reason{crate::runtime::ApplicationSkip::ExcludedOwner=>"excluded_owner",crate::runtime::ApplicationSkip::UnknownOwner=>"unknown_owner"}.into())}
     }
     pub fn set_exclusions(&self,paths:Vec<String>)->ContractResult<StatusResult>{self.apply_exclusions(paths)?;Ok(self.status())}
-    pub fn apply_exclusions(&self,paths:Vec<String>)->ContractResult<SettingsSnapshot>{
-        let mut paths=crate::config::normalize_exclusions(paths)?;
-        let unchanged={
-            let mut s=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
-            if s.stopping||self.shared.closing.closing()||s.settings_saving{return Err(ContractError::new(ErrorCode::Busy,"runtime is stopping or settings save is pending"));}
-            if s.settings_blocked{return Err(ContractError::new(ErrorCode::StorageUnavailable,"设置文件需要核对；当前实例不会覆盖该文件。请退出后修正并重新启动。"));}
-            let unchanged=crate::config::same_exclusions(&s.exclusions,&paths)?;
-            if unchanged{paths=s.exclusions.clone();}
-            s.settings_saving=true;unchanged
+    pub fn apply_exclusions(&self, paths: Vec<String>) -> ContractResult<SettingsSnapshot> {
+        let paths = crate::config::normalize_exclusions(paths)?;
+        self.save_settings(SettingsEdit::Exclusions(paths), || {})?;
+        Ok(self.settings())
+    }
+
+    pub(crate) fn hotkey_settings(&self) -> HotkeySettingsSnapshot {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        HotkeySettingsSnapshot {
+            revision: state.revision.to_string(),
+            configured: state.settings_known.then(|| state.settings_hotkey.unwrap_or_default()),
+            active: if state.stopping || state.hotkey_stopping { None } else { state.active_hotkey },
+            saving: state.settings_saving,
+            blocked: state.settings_blocked,
+            error: state.settings_error.clone().or_else(|| state.hotkey_error.clone()),
+        }
+    }
+
+    pub(crate) fn report_hotkey(&self, active: Option<HotkeyBinding>, error: Option<String>) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_hotkey = active;
+        state.hotkey_error = error;
+        drop(state);
+        self.shared.notify_settings();
+    }
+
+    pub(crate) fn seal_hotkey(&self) {
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).hotkey_stopping = true;
+        self.shared.notify_settings();
+    }
+
+    pub(crate) fn save_hotkey(&self, binding: HotkeyBinding, activate: impl FnOnce()) -> ContractResult<()> {
+        self.save_settings(SettingsEdit::Hotkey(binding), activate)
+    }
+
+    fn save_settings(&self, edit: SettingsEdit, activate: impl FnOnce()) -> ContractResult<()> {
+        let (paths, saved_hotkey, hotkey_edit, new_exclusions, write) = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.stopping || self.shared.closing.closing() || state.settings_saving {
+                return Err(ContractError::new(ErrorCode::Busy, "正在保存设置或退出，请稍后重试。"));
+            }
+            if state.settings_blocked {
+                return Err(ContractError::new(ErrorCode::StorageUnavailable, "设置文件需要核对；当前实例不会覆盖该文件。请退出后修正并重新启动。"));
+            }
+            let plan = match edit {
+                SettingsEdit::Exclusions(paths) => {
+                    let changed = !crate::config::same_exclusions(&state.exclusions, &paths)?;
+                    let paths = if changed { paths } else { state.exclusions.clone() };
+                    (paths, state.settings_hotkey, None, changed, true)
+                }
+                SettingsEdit::Hotkey(binding) => {
+                    if state.hotkey_stopping {
+                        return Err(ContractError::new(ErrorCode::ShortcutUnavailable, "快捷键服务正在停止。"));
+                    }
+                    let changed = binding != state.settings_hotkey.unwrap_or_default();
+                    let saved = if changed { Some(binding) } else { state.settings_hotkey };
+                    (state.exclusions.clone(), saved, Some(binding), false, changed)
+                }
+            };
+            state.settings_saving = true;
+            plan
         };
-        self.shared.notify_status();
-        // All file work runs in the command's spawn_blocking worker, outside the GUI thread.
-        let prepared=self.shared.settings_file.lock().unwrap_or_else(|e|e.into_inner()).as_ref().map(|file|file.prepare(&paths)).transpose();
-        let result=(||{
-            let staged=prepared?;
-            let _gate=self.shared.gate.lock().unwrap_or_else(|e|e.into_inner());
-            if self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).stopping{return Err(ContractError::new(ErrorCode::Busy,"runtime is stopping"));}
-            #[cfg(feature="test-fixtures")]if let Some(hook)=self.shared.before_settings_replace.lock().unwrap_or_else(|e|e.into_inner()).clone(){hook();}
-            // Shutdown may fence during IO. It must not wait for IO on the GUI thread.
-            let saved=if let Some(staged)=staged.as_ref(){self.shared.settings_file.lock().unwrap_or_else(|e|e.into_inner()).as_mut().expect("settings file owner").replace(staged)}else{Ok(())};
-            let mut s=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
-            if let Err(failure)=saved {
-                if failure.uncertain{s.settings_blocked=true;s.settings_error=Some(failure.error.message.clone());if !s.stopping{s.set_enabled(false);}}
+        self.shared.notify_settings();
+        let result = (|| {
+            let staged = if write {
+                self.shared.settings_file.lock().unwrap_or_else(|e| e.into_inner())
+                    .as_ref().map(|file| file.prepare(paths.clone(), saved_hotkey)).transpose()?
+            } else {
+                None
+            };
+            let _gate = self.shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+            if self.shared.closing.closing() {
+                return Err(ContractError::new(ErrorCode::Busy, "正在退出，设置未保存。"));
+            }
+            #[cfg(feature = "test-fixtures")]
+            if let Some(hook) = self.shared.before_settings_replace.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                hook();
+            }
+            if hotkey_edit.is_some() {
+                let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.stopping || state.hotkey_stopping {
+                    return Err(ContractError::new(ErrorCode::Busy, "快捷键服务正在停止，设置未保存。"));
+                }
+            }
+            let saved = self.shared.settings_file.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                .map_or(Ok(()), |file| match &staged {
+                    Some(staged) => file.replace(staged),
+                    None => file.confirm_current(),
+                });
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(failure) = saved {
+                if failure.uncertain {
+                    state.settings_blocked = true;
+                    state.settings_error = Some(failure.error.message.clone());
+                    if !state.stopping { state.set_enabled(false); }
+                }
                 return Err(failure.error);
             }
-            if s.stopping {
-                s.settings_blocked=true;s.settings_error=Some("设置保存与退出重叠；本次没有发布新规则。请在下次启动时核对保存的排除列表。".into());
-                return Err(ContractError::new(ErrorCode::Busy,"runtime stopped before settings publication; review settings on next startup"));
+            if let Some(binding) = hotkey_edit {
+                // Once replacement commits, finish publishing even if shutdown began during I/O.
+                // Shutdown closes dispatch and waits for both this writer and the owning thread.
+                activate();
+                state.settings_hotkey = saved_hotkey;
+                state.active_hotkey = Some(binding);
+                state.hotkey_error = None;
+            } else {
+                if state.stopping {
+                    state.settings_blocked = true;
+                    state.settings_error = Some("设置保存与退出重叠；本次没有发布新规则。请在下次启动时核对保存的排除列表。".into());
+                    return Err(ContractError::new(ErrorCode::Busy, "runtime stopped before settings publication; review settings on next startup"));
+                }
+                if new_exclusions { state.set_exclusions(paths); }
             }
-            // Publication and the shutdown fence share this state lock; commits share gate.
-            if !unchanged{s.set_exclusions(paths);}Ok(())
+            Ok(())
         })();
-        self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).settings_saving=false;self.shared.notify_status();
-        result.map(|_|self.settings())
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).settings_saving = false;
+        self.shared.notify_settings();
+        result
     }
     #[cfg(feature="test-fixtures")]
     pub fn queue_test_query(&self,request:ListClipsRequest)->ContractResult<Receiver<ContractResult<ListClipsResult>>>{let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::List(request,tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();Ok(rx)}
@@ -817,7 +923,7 @@ impl HostRuntime {
         {let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.closing.publish(deadline);state.stop_observing();}
         self.shared.revoke_copy_owner();
         self.shared.wake.notify_all();
-        self.shared.notify_status();
+        self.shared.notify_settings();
     }
     pub fn retry_saving(&self)->ContractResult<StatusResult>{
         let mut s=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());

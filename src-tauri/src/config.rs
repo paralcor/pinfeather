@@ -2,13 +2,34 @@
 
 use std::path::{Path, PathBuf};
 use std::io::{Read, Write};
-use crate::contracts::{ContractError, ContractResult, ErrorCode};
+use crate::contracts::{ContractError, ContractResult, ErrorCode, HotkeyBinding};
 
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsDocument { schema_version: u32, excluded_apps: Vec<String> }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsDocumentV2 {
+    schema_version: u32,
+    excluded_apps: Vec<String>,
+    quick_panel_hotkey: HotkeyBinding,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum VersionedSettings {
+    V1(SettingsDocument),
+    V2(SettingsDocumentV2),
+}
+
+#[derive(Default)]
+pub(crate) struct SavedSettings {
+    pub excluded_apps: Vec<String>,
+    pub hotkey: Option<HotkeyBinding>,
+}
 
 pub(crate) fn normalize_exclusions(paths: Vec<String>) -> ContractResult<Vec<String>> {
     let paths = crate::contracts::parse_set_excluded_apps_request(&serde_json::json!({"paths":paths}))?;
@@ -84,26 +105,47 @@ pub(crate) fn replace_settings(path: &Path, expected: &mut Option<Vec<u8>>, stag
 }
 
 impl SettingsFile {
-    pub fn load(path: PathBuf) -> (Self, ContractResult<Vec<String>>) {
+    pub fn load(path: PathBuf) -> (Self, ContractResult<SavedSettings>) {
         let loaded = read_settings(&path);
         let result = match &loaded {
-            Ok(None) => Ok(Vec::new()),
-            Ok(Some(bytes)) => serde_json::from_slice::<SettingsDocument>(bytes).map_err(|_| settings_error()).and_then(|doc| {
-                if doc.schema_version != 1 { return Err(settings_error()); }
-                normalize_exclusions(doc.excluded_apps).map_err(|_| settings_error())
-            }),
+            Ok(None) => Ok(SavedSettings::default()),
+            Ok(Some(bytes)) => {
+                let document = serde_json::from_slice::<VersionedSettings>(bytes);
+                match document {
+                    Ok(VersionedSettings::V1(doc)) if doc.schema_version == 1 =>
+                        Ok(SavedSettings { excluded_apps: doc.excluded_apps, hotkey: None }),
+                    Ok(VersionedSettings::V2(doc)) if doc.schema_version == 2 =>
+                        Ok(SavedSettings { excluded_apps: doc.excluded_apps, hotkey: Some(doc.quick_panel_hotkey) }),
+                    _ => Err(settings_error()),
+                }.and_then(|mut settings| {
+                    settings.excluded_apps = normalize_exclusions(settings.excluded_apps).map_err(|_| settings_error())?;
+                    Ok(settings)
+                })
+            }
             Err(_) => Err(settings_error()),
         };
         (Self { path, expected: loaded.ok().flatten() }, result)
     }
-    pub fn prepare(&self, paths: &[String]) -> ContractResult<SettingsWrite> {
-        let bytes = serde_json::to_vec_pretty(&SettingsDocument { schema_version: 1, excluded_apps: paths.to_vec() }).map_err(|_| settings_error())?;
+    pub fn prepare(&self, paths: Vec<String>, hotkey: Option<HotkeyBinding>) -> ContractResult<SettingsWrite> {
+        let bytes = match hotkey {
+            Some(quick_panel_hotkey) => serde_json::to_vec_pretty(&SettingsDocumentV2 {
+                schema_version: 2, excluded_apps: paths, quick_panel_hotkey,
+            }),
+            None => serde_json::to_vec_pretty(&SettingsDocument { schema_version: 1, excluded_apps: paths }),
+        }.map_err(|_| settings_error())?;
         stage_settings(&self.path, "settings", bytes).map_err(|_| settings_error())
+    }
+    pub fn confirm_current(&self) -> Result<(), SettingsSaveError> {
+        if matches!(read_settings(&self.path), Ok(bytes) if bytes == self.expected) {
+            Ok(())
+        } else {
+            Err(SettingsSaveError { error: settings_error(), uncertain: true })
+        }
     }
     /// Caller holds the capture commit gate; never delete the existing destination.
     pub fn replace(&mut self, staged: &SettingsWrite) -> Result<(), SettingsSaveError> {
         replace_settings(&self.path, &mut self.expected, staged).map_err(|failure| match failure {
-            ReplaceError::Retained => SettingsSaveError { error: ContractError::new(ErrorCode::StorageUnavailable, "设置保存失败，磁盘与当前排除规则保持原样。可重试应用。"), uncertain: false },
+            ReplaceError::Retained => SettingsSaveError { error: ContractError::new(ErrorCode::StorageUnavailable, "设置保存失败，原有设置仍有效。可重试应用。"), uncertain: false },
             ReplaceError::Changed => SettingsSaveError { error: settings_error(), uncertain: true },
             ReplaceError::Indeterminate => SettingsSaveError { error: ContractError::new(ErrorCode::StorageUnavailable, "无法确认设置最终状态；收录已阻止。请退出后核对 settings.json，再重新启动。"), uncertain: true },
         })
@@ -447,10 +489,44 @@ mod settings_tests {
     #[test]
     fn m2_settings_missing_and_strict_documents_preserve_bytes() {
         let dir=directory();let path=dir.join("settings.json");
-        let(_,loaded)=SettingsFile::load(path.clone());assert!(loaded.unwrap().is_empty());assert!(!path.exists());
+        let(_,loaded)=SettingsFile::load(path.clone());assert!(loaded.unwrap().excluded_apps.is_empty());assert!(!path.exists());
         for bytes in [b"{".as_slice(),br#"{"schema_version":2,"excluded_apps":[]}"#,br#"{"schema_version":1,"excluded_apps":[],"capture_enabled":true}"#,br#"{"schema_version":1,"excluded_apps":["vault.exe"]}"#,br#"{"excluded_apps":[]}"#,br#"{"schema_version":1,"schema_version":1,"excluded_apps":[]}"#] {
             std::fs::write(&path,bytes).unwrap();let(_,loaded)=SettingsFile::load(path.clone());assert!(loaded.is_err());assert_eq!(std::fs::read(&path).unwrap(),bytes);
         }
+    }
+    #[test]
+    fn a1_3_loads_explicit_hotkey_without_rewriting_settings() {
+        let dir = directory();
+        let path = dir.join("settings.json");
+        let bytes = br#"{"schema_version":2,"excluded_apps":["C:\\Synthetic\\skip.exe"],"quick_panel_hotkey":{"modifiers":"ctrl_shift","key":"Q"}}"#;
+        std::fs::write(&path, bytes).unwrap();
+        let (_, loaded) = SettingsFile::load(path.clone());
+        assert!(loaded.is_ok());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a1_3_binding_contract_and_strict_disk_schema_share_validation() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/contracts/hotkey_settings.json")).unwrap();
+        for request in fixture["valid"].as_array().unwrap() {
+            let binding = crate::contracts::parse_hotkey_binding(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(binding).unwrap(), *request);
+        }
+        let path = directory().join("settings.json");
+        for request in fixture["invalid"].as_array().unwrap() {
+            assert_eq!(crate::contracts::parse_hotkey_binding(request.clone()).unwrap_err().code, ErrorCode::InvalidInput);
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "schema_version":2, "excluded_apps":[], "quick_panel_hotkey":request
+            })).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(SettingsFile::load(path.clone()).1.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        let blocked = crate::contracts::HotkeySettingsSnapshot {
+            revision: "7".into(), configured: Some(HotkeyBinding::default()), active: None, saving: false,
+            blocked: false, error: Some("Ctrl+Alt+V 与系统或其他软件的全局快捷键冲突，请换一个组合键。可使用主窗口入口。".into()),
+        };
+        assert_eq!(serde_json::to_value(blocked).unwrap(), fixture["startup_conflict"]);
     }
     #[test]
     fn m2_settings_normalization_ordinal_duplicates_and_limits() {
@@ -469,7 +545,7 @@ mod settings_tests {
     #[test]
     fn m2_settings_external_change_is_indeterminate_and_preserved() {
         let dir=directory();let path=dir.join("settings.json");let(mut file,loaded)=SettingsFile::load(path.clone());loaded.unwrap();
-        let staged=file.prepare(&[r"C:\Private\vault.exe".into()]).unwrap();let external=br#"{"schema_version":1,"excluded_apps":[]}"#;std::fs::write(&path,external).unwrap();
+        let staged=file.prepare(vec![r"C:\Private\vault.exe".into()], None).unwrap();let external=br#"{"schema_version":1,"excluded_apps":[]}"#;std::fs::write(&path,external).unwrap();
         assert!(file.replace(&staged).unwrap_err().uncertain);assert_eq!(std::fs::read(path).unwrap(),external);drop(staged);
         assert!(!std::fs::read_dir(dir).unwrap().any(|entry|entry.unwrap().file_name().to_string_lossy().starts_with(".settings-")));
     }

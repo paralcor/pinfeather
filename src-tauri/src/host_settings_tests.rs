@@ -7,6 +7,97 @@ fn directory()->PathBuf{let root=PathBuf::from(std::env::var_os("PINFEATHER_TEST
 fn host(dir:&std::path::Path,events:Events)->HostRuntime{HostRuntime::for_test_file(dir.join("history.sqlite3"),events).unwrap()}
 fn response()->CaptureResponse{let mut r=CaptureResponse::empty(&WorkerMessage{version:1,capture_id:"synthetic".into(),policy_epoch:0});r.result=CaptureResult::Captured;r.reason=None;r.attempts=1;r.sequence_before=1;r.sequence_locked=1;r.sequence_after=1;r.formats=vec![WireFormat{name:"CF_UNICODETEXT".into(),data:STANDARD.encode([65,0,0,0])}];r}
 
+fn custom_hotkey() -> HotkeyBinding {
+    parse_hotkey_binding(serde_json::json!({"modifiers":"ctrl_shift","key":"Q"})).unwrap()
+}
+
+#[test]
+fn a1_3_hotkey_settings_keep_v1_until_change_preserve_exclusions_and_reload_v2() {
+    let dir = directory();
+    let path = dir.join("settings.json");
+    let v1 = br#"{ "schema_version": 1, "excluded_apps":["C:\\Synthetic\\excluded.exe"] }"#;
+    std::fs::write(&path, v1).unwrap();
+    let runtime = host(&dir, Arc::new(|_, _| {}));
+    let initial = HotkeyBinding::default();
+    assert_eq!(runtime.hotkey_settings().configured, Some(initial));
+    assert!(runtime.hotkey_settings().active.is_none());
+    runtime.save_hotkey(initial, || {}).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), v1);
+
+    let custom = custom_hotkey();
+    let epoch = runtime.status().capture.policy_epoch;
+    let mut activated = false;
+    runtime.save_hotkey(custom, || { activated = true; }).unwrap();
+    assert!(activated);
+    let saved = runtime.hotkey_settings();
+    assert_eq!(saved.configured, Some(custom));
+    assert_eq!(saved.active, Some(custom));
+    assert_eq!(runtime.status().capture.policy_epoch, epoch);
+    assert_eq!(runtime.settings().excluded_apps, vec![r"C:\Synthetic\excluded.exe"]);
+
+    runtime.apply_exclusions(vec![r"C:\Synthetic\second.exe".into()]).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(document, serde_json::json!({
+        "schema_version":2, "excluded_apps":[r"C:\Synthetic\second.exe"], "quick_panel_hotkey":custom
+    }));
+    runtime.shutdown(Duration::from_secs(1)).unwrap();
+    drop(runtime);
+    let reopened = host(&dir, Arc::new(|_, _| {}));
+    assert_eq!(reopened.hotkey_settings().configured, Some(custom));
+    assert!(reopened.hotkey_settings().active.is_none());
+    assert_eq!(reopened.settings().excluded_apps, vec![r"C:\Synthetic\second.exe"]);
+    reopened.shutdown(Duration::from_secs(1)).unwrap();
+}
+
+#[test]
+fn a1_3_external_change_prevents_hotkey_publication_and_preserves_original_registration() {
+    let dir = directory();
+    let path = dir.join("settings.json");
+    let runtime = host(&dir, Arc::new(|_, _| {}));
+    let initial = HotkeyBinding::default();
+    runtime.report_hotkey(Some(initial), None);
+    let external = br#"{ "schema_version": 1, "excluded_apps": [] }"#;
+    std::fs::write(&path, external).unwrap();
+    let error = runtime.save_hotkey(custom_hotkey(), || panic!("must not activate")).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageUnavailable);
+    let state = runtime.hotkey_settings();
+    assert_eq!(state.active, Some(initial));
+    assert_eq!(state.configured, Some(initial));
+    assert!(state.blocked && !state.saving);
+    assert_eq!(std::fs::read(&path).unwrap(), external);
+    runtime.shutdown(Duration::from_secs(1)).unwrap();
+}
+
+#[test]
+fn a1_3_hotkey_save_serializes_with_exclusions_and_fences_before_replacement() {
+    let dir = directory();
+    let runtime = Arc::new(host(&dir, Arc::new(|_, _| {})));
+    let initial = HotkeyBinding::default();
+    runtime.report_hotkey(Some(initial), None);
+    let (entered, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    *runtime.shared.before_settings_replace.lock().unwrap() = Some(Arc::new(move || {
+        entered.send(()).unwrap();
+        resume.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+    }));
+    let writer = runtime.clone();
+    let pending = std::thread::spawn(move || writer.save_hotkey(custom_hotkey(), || panic!("must not activate")));
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(runtime.hotkey_settings().saving);
+    assert_eq!(runtime.hotkey_settings().active, Some(initial));
+    assert_eq!(runtime.apply_exclusions(vec![r"C:\Synthetic\skip.exe".into()]).unwrap_err().code, ErrorCode::Busy);
+    runtime.begin_shutdown(Instant::now());
+    assert!(runtime.hotkey_settings().active.is_none());
+    assert!(runtime.shutdown_until(Instant::now()).is_err(), "exit must await the admitted settings owner");
+    release.send(()).unwrap();
+    assert_eq!(pending.join().unwrap().unwrap_err().code, ErrorCode::Busy);
+    assert!(!dir.join("settings.json").exists());
+    assert!(!runtime.hotkey_settings().saving);
+    assert_eq!(runtime.hotkey_settings().configured, Some(initial));
+    runtime.shutdown(Duration::from_secs(1)).unwrap();
+}
+
 #[test]
 fn m2_settings_invalid_startup_blocks_enable_and_updates_without_overwrite(){
     for bytes in [b"{".as_slice(),br#"{"schema_version":8,"excluded_apps":[]}"#,br#"{"schema_version":1,"excluded_apps":[],"unknown":true}"#,br#"{"schema_version":1,"excluded_apps":["vault.exe"]}"#] {

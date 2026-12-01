@@ -140,7 +140,7 @@ impl Controller {
                 Command::Arm=>{
                     if self.ready().is_err(){self.finish("protocol_error");break;}
                     let weak=Arc::downgrade(&self);let fail=weak.clone();
-                    let(owner,result)=crate::platform::hotkey::HotkeyOwner::start(Box::new(crate::platform::hotkey::WindowsHotkey),Arc::new(move||{if let Some(c)=weak.upgrade(){let _=c.queue("capture",None,Command::Capture);}}),Arc::new(move|_|{if let Some(c)=fail.upgrade(){c.finish("hotkey_failed");c.cancelled.store(true,Ordering::Release);}}));
+                    let(owner,result)=crate::platform::hotkey::HotkeyOwner::start(Box::new(crate::platform::hotkey::WindowsHotkey::default()),Arc::new(move||{if let Some(c)=weak.upgrade(){let _=c.queue("capture",None,Command::Capture);}}),Arc::new(move|_|{if let Some(c)=fail.upgrade(){c.finish("hotkey_failed");c.cancelled.store(true,Ordering::Release);}}));
                     self.trace.record(diagnostic::Stage::HotkeyRegistered,if result.is_ok(){diagnostic::Outcome::Registered}else{diagnostic::Outcome::HotkeyFailed});
                     hotkey=Some(owner);if result.is_err(){self.finish("hotkey_failed");break;}
                     if self.alive(){self.phase("armed");}

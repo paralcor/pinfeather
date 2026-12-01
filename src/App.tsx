@@ -2,9 +2,11 @@ import { HistoryManagement } from "./HistoryManagement";
 import { nativeManagement } from "./lib/history-management";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
-import { nativeBridge, nativeEditorControl, nativePanelControl, nativeResidencyControl, nativeSettingsControl, nativeStartupCaptureControl, type DesktopBridge, type ManualPanelControl } from "./lib/desktop";
+import { nativeBridge, nativeEditorControl, nativeHotkeySettingsControl, nativePanelControl, nativeResidencyControl, nativeSettingsControl, nativeStartupCaptureControl, type DesktopBridge, type ManualPanelControl } from "./lib/desktop";
 import { ExclusionSettings } from "./ExclusionSettings";
+import { HotkeySettings } from "./HotkeySettings";
 import { StartupCaptureSettings } from "./StartupCaptureSettings";
+import type { HotkeySettingsControl } from "./lib/hotkey-settings";
 import type { SettingsControl } from "./lib/settings";
 import type { StartupCaptureControl } from "./lib/startup-capture";
 import { useResidency, type ResidencyControl } from "./lib/residency";
@@ -140,7 +142,7 @@ function NativeEditorAccess({ control, closing }: { control: NativeEditorControl
   </>;
 }
 
-export default function App({ bridge = nativeBridge, panel, panelControl = nativePanelControl, residencyControl = nativeResidencyControl, settingsControl = nativeSettingsControl, startupCaptureControl = nativeStartupCaptureControl, editorControl = nativeEditorControl, readOnlyView = false }: { bridge?: DesktopBridge; panel?: { hide(afterCopy?: true): void | Promise<void> }; panelControl?: ManualPanelControl; residencyControl?: ResidencyControl; settingsControl?: SettingsControl; startupCaptureControl?: StartupCaptureControl; editorControl?: NativeEditorControl; readOnlyView?: boolean }) {
+export default function App({ bridge = nativeBridge, panel, panelControl = nativePanelControl, residencyControl = nativeResidencyControl, settingsControl = nativeSettingsControl, hotkeyControl = nativeHotkeySettingsControl, startupCaptureControl = nativeStartupCaptureControl, editorControl = nativeEditorControl, readOnlyView = false }: { bridge?: DesktopBridge; panel?: { hide(afterCopy?: true): void | Promise<void> }; panelControl?: ManualPanelControl; residencyControl?: ResidencyControl; settingsControl?: SettingsControl; hotkeyControl?: HotkeySettingsControl; startupCaptureControl?: StartupCaptureControl; editorControl?: NativeEditorControl; readOnlyView?: boolean }) {
   const model = useMemo(() => createHistoryModel(bridge), [bridge]);
   const view = useStore(model.store);
   useEffect(() => model.start(), [model]);
@@ -453,7 +455,6 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         {panel ? <button type="button" data-hide-action="true" disabled={!actionsAllowed || (input.imeSeen && !browsing)}>隐藏快捷面板</button> : <>
           <button type="button" disabled={closing || !panelControl.available || panelState.snapshot?.phase === "stopping" || panelState.snapshot?.phase === "unavailable"} onClick={() => void panelState.open()}>打开快捷面板</button>
           {!readOnlyView && editorControl.available && <NativeEditorAccess control={editorControl} closing={closing} />}
-          <p role="status">{panelState.snapshot?.hotkey === "ready" ? "快捷键：Ctrl+Alt+V" : "可使用主窗口入口打开快捷面板。"}</p>
           {panelState.snapshot?.error && <p role="alert">{panelState.snapshot.error}</p>}
           {panelState.error && <p role="alert">{panelState.error}</p>}
           <button type="button" disabled={!residency.snapshot || residency.pending || residency.snapshot.phase === "stopping" || residency.snapshot.phase === "exited"} onClick={() => void residency.exit()}>{exitFailed ? "重试退出片羽" : "退出片羽"}</button>
@@ -489,6 +490,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           </details>}
         </section>
         {!panel && startupCaptureControl.available && <StartupCaptureSettings control={startupCaptureControl} closing={closing || status?.state === "stopping"} />}
+        {!panel && !readOnlyView && hotkeyControl.available && <HotkeySettings control={hotkeyControl} closing={closing} />}
         {!panel && <ExclusionSettings control={settingsControl} closing={closing} onApplied={() => void model.refresh(false)} onBlocked={setSettingsBlocked} />}
         {!panel && <HistoryManagement control={nativeManagement} ready={!closing && !!status && !status.capture.user_enabled && status.queue.items === 0 && status.services.storage === "ready" && !view.copyBusy && !view.loading} items={status?.history.items ?? 0} favorites={status?.history.favorites ?? 0} historyRevision={status?.history.revision ?? "0"} selectedId={view.selectedId} selectedFavorited={selectedItem?.favorited ?? false} onChanged={() => { model.selectClip(null); void model.refresh(); }} />}
         {view.error && <p className="error" role="alert">{view.error}</p>}

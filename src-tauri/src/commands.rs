@@ -79,6 +79,28 @@ pub async fn apply_excluded_apps(window:tauri::WebviewWindow,runtime:tauri::Stat
 }
 
 #[tauri::command]
+pub(crate) fn get_quick_panel_hotkey_state(
+    window: tauri::WebviewWindow, runtime: tauri::State<'_, Arc<HostRuntime>>,
+) -> ContractResult<HotkeySettingsSnapshot> {
+    authorize_main(&window)?;
+    Ok(runtime.hotkey_settings())
+}
+
+#[tauri::command]
+pub(crate) async fn apply_quick_panel_hotkey(
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, Arc<HostRuntime>>,
+    panel: tauri::State<'_, Arc<crate::manual_panel::PanelHost>>,
+    request: serde_json::Value,
+) -> ContractResult<HotkeySettingsSnapshot> {
+    authorize_main(&window)?;
+    let binding = parse_hotkey_binding(request)?;
+    let runtime = runtime.inner().clone();
+    let panel = panel.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || panel.apply_hotkey(runtime, binding)).await.map_err(|_| join_failed())?
+}
+
+#[tauri::command]
 pub(crate) async fn get_startup_capture(
     window: tauri::WebviewWindow, runtime: tauri::State<'_, Arc<HostRuntime>>,
 ) -> ContractResult<StartupCaptureSnapshot> {

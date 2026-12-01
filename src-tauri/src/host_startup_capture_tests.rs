@@ -76,7 +76,7 @@ fn manual_choices_survive_restart_and_leave_legacy_settings_unchanged() {
     assert_eq!(saved_state(&pref), "disabled");
     close(disabled);
     assert_eq!(std::fs::read(&settings).unwrap(), EXCLUSIONS);
-    assert_eq!(crate::config::SettingsFile::load(settings).1.unwrap(), vec![r"C:\Synthetic\excluded.exe"]);
+    assert_eq!(crate::config::SettingsFile::load(settings).1.unwrap().excluded_apps, vec![r"C:\Synthetic\excluded.exe"]);
 }
 
 #[test]

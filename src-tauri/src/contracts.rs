@@ -720,6 +720,75 @@ pub(crate) fn compare_windows_paths(left: &str, right: &str) -> ContractResult<b
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HotkeyModifiers {
+    CtrlAlt,
+    CtrlShift,
+    CtrlAltShift,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct HotkeyKey(u8);
+
+impl TryFrom<String> for HotkeyKey {
+    type Error = &'static str;
+
+    fn try_from(key: String) -> Result<Self, Self::Error> {
+        match key.as_bytes() {
+            [letter @ b'A'..=b'Z'] => Ok(Self(*letter)),
+            _ => Err("expected one uppercase ASCII letter"),
+        }
+    }
+}
+
+impl From<HotkeyKey> for String {
+    fn from(key: HotkeyKey) -> Self { char::from(key.0).into() }
+}
+
+impl HotkeyKey {
+    pub(crate) fn virtual_key(self) -> u32 { u32::from(self.0) }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HotkeyBinding {
+    pub modifiers: HotkeyModifiers,
+    pub key: HotkeyKey,
+}
+
+impl Default for HotkeyBinding {
+    fn default() -> Self { Self { modifiers: HotkeyModifiers::CtrlAlt, key: HotkeyKey(b'V') } }
+}
+
+impl std::fmt::Display for HotkeyBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let modifiers = match self.modifiers {
+            HotkeyModifiers::CtrlAlt => "Ctrl+Alt",
+            HotkeyModifiers::CtrlShift => "Ctrl+Shift",
+            HotkeyModifiers::CtrlAltShift => "Ctrl+Alt+Shift",
+        };
+        write!(f, "{modifiers}+{}", char::from(self.key.0))
+    }
+}
+
+pub(crate) fn parse_hotkey_binding(request: serde_json::Value) -> ContractResult<HotkeyBinding> {
+    serde_json::from_value(request).map_err(|_| ContractError::invalid_input("请选择支持的修饰键与 A–Z 中的一个字母。"))
+}
+
+#[derive(Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct HotkeySettingsSnapshot {
+    pub revision: String,
+    pub configured: Option<HotkeyBinding>,
+    pub active: Option<HotkeyBinding>,
+    pub saving: bool,
+    pub blocked: bool,
+    pub error: Option<String>,
+}
+
+pub(crate) const HOTKEY_CHANGED_EVENT: &str = "quick-panel-hotkey-state-changed";
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SettingsSnapshot {
     pub revision: String,

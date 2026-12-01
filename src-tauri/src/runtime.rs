@@ -45,6 +45,11 @@ pub struct CaptureState {
     pub storage_ready:bool,pub storage_failed:bool,pub storage_retry:bool,pub listener_ready:bool,pub worker_service:String,
     pub stopping:bool,pub revision:u64,pub history_revision:u64,pub origins:crate::clipboard::origin::OriginRegistry,pub internal_ignored:u64,pub restart_worker:bool,
     pub settings_saving:bool,pub settings_blocked:bool,pub settings_error:Option<String>,
+    pub(crate) settings_known: bool,
+    pub(crate) settings_hotkey: Option<crate::contracts::HotkeyBinding>,
+    pub(crate) active_hotkey: Option<crate::contracts::HotkeyBinding>,
+    pub(crate) hotkey_error: Option<String>,
+    pub(crate) hotkey_stopping: bool,
     pub(crate) startup_capture_writes: crate::startup_capture::StartupCaptureWrites,
     latest_manual_capture: u64,
     last_application_skip:Option<ApplicationSkip>,
@@ -54,7 +59,7 @@ pub struct CaptureState {
 impl CaptureState {
     pub fn new(instance:&str)->Self{
         assert!(!instance.is_empty()&&instance.len()<=40&&instance.bytes().all(|b|b.is_ascii_graphic()));
-        Self{admission:Admission::UserPaused,counters:Counters::default(),epoch:0,notice:None,user_enabled:false,history:crate::contracts::HistoryUsage{items:0,payload_bytes:0,favorites:0},storage_inflight:(0,0),storage_ready:false,storage_failed:false,storage_retry:false,listener_ready:false,worker_service:"not_started".into(),stopping:false,revision:0,history_revision:0,origins:crate::clipboard::origin::OriginRegistry::new(uuid::Uuid::parse_str(instance).unwrap_or_else(|_|uuid::Uuid::new_v4()).into_bytes(),0),internal_ignored:0,restart_worker:false,settings_saving:false,settings_blocked:false,settings_error:None,startup_capture_writes:Default::default(),latest_manual_capture:0,last_application_skip:None,instance:instance.into(),next:0,pending:VecDeque::new(),last:None,in_flight:None,queue:VecDeque::new(),bytes:0,exclusions:vec![],acquired:None}
+        Self{admission:Admission::UserPaused,counters:Counters::default(),epoch:0,notice:None,user_enabled:false,history:crate::contracts::HistoryUsage{items:0,payload_bytes:0,favorites:0},storage_inflight:(0,0),storage_ready:false,storage_failed:false,storage_retry:false,listener_ready:false,worker_service:"not_started".into(),stopping:false,revision:0,history_revision:0,origins:crate::clipboard::origin::OriginRegistry::new(uuid::Uuid::parse_str(instance).unwrap_or_else(|_|uuid::Uuid::new_v4()).into_bytes(),0),internal_ignored:0,restart_worker:false,settings_saving:false,settings_blocked:false,settings_error:None,settings_known:false,settings_hotkey:None,active_hotkey:None,hotkey_error:None,hotkey_stopping:false,startup_capture_writes:Default::default(),latest_manual_capture:0,last_application_skip:None,instance:instance.into(),next:0,pending:VecDeque::new(),last:None,in_flight:None,queue:VecDeque::new(),bytes:0,exclusions:vec![],acquired:None}
     }
     pub(crate) fn accept_manual_capture(&mut self, sequence: u64) -> bool {
         if sequence <= self.latest_manual_capture { return false; }

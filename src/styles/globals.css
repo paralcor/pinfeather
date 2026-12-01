@@ -90,6 +90,15 @@ body {
 .toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
 .toolbar h2 { margin: 0; font-size: 16px; }
 .toolbar p { margin: 0; }
+.hotkey-controls select {
+  padding: 6px 8px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  color: var(--foreground);
+  font: inherit;
+}
+.hotkey-controls select:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
 .search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap); }
 .search-label { font-size: 12px; font-weight: 500; color: var(--muted-foreground); }
 .search-input { flex: 1 1 220px; min-width: 0; padding: 7px 10px; border: 1px solid var(--input); border-radius: var(--radius-sm); background: var(--card); color: var(--foreground); font: inherit; }

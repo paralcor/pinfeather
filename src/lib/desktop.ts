@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { parseResidencySnapshot, type ResidencyControl } from "./residency";
 import { parseSettingsSnapshot, type SettingsControl } from "./settings";
+import { parseHotkeyBinding, parseHotkeySettingsSnapshot, type HotkeySettingsControl } from "./hotkey-settings";
 import { parseStartupCaptureSnapshot, type StartupCaptureControl } from "./startup-capture";
 import { parseManualPanelSnapshot, parseManualPanelSessionRequest, parseManualPanelCopyRequest, type ManualPanelSnapshot } from "./ipc";
 import { parseCopyClipTextRequest, parseCopyClipTextResult, parseCopyMergedTextRequest, parseCopyMergedTextResult, parsePngPreviewResult, type CopyClipTextResult, type CopyMergedTextResult, type PngPreview } from "./ipc";
@@ -31,6 +32,28 @@ export const nativeSettingsControl: SettingsControl = {
   async snapshot() { return settingsSnapshot(await invoke("get_settings_state")); },
   async subscribe(callback) { return listen("settings_changed", event => { const revision = parseRevisionEvent(event.payload, "revision"); if (revision.ok) callback(revision.value); }); },
   async apply(paths) { const request = { paths: checked(parseSetExcludedAppsRequest({ paths })) }; return settingsSnapshot(await invoke("apply_excluded_apps", { request })); },
+};
+
+function hotkeySnapshot(value: unknown) {
+  const snapshot = parseHotkeySettingsSnapshot(value);
+  if (!snapshot) throw new Error("无法读取快捷键状态。");
+  return snapshot;
+}
+
+export const nativeHotkeySettingsControl: HotkeySettingsControl = {
+  available: isTauri(),
+  async snapshot() { return hotkeySnapshot(await invoke("get_quick_panel_hotkey_state")); },
+  async subscribe(callback) {
+    return listen("quick-panel-hotkey-state-changed", event => {
+      const revision = parseRevisionEvent(event.payload, "revision");
+      if (revision.ok) callback(revision.value);
+    });
+  },
+  async apply(binding) {
+    const request = parseHotkeyBinding(binding);
+    if (!request) throw new Error("请选择支持的修饰键与字母键。");
+    return hotkeySnapshot(await invoke("apply_quick_panel_hotkey", { request }));
+  },
 };
 
 function startupCaptureSnapshot(value: unknown) {
