@@ -1,5 +1,7 @@
 # 片羽首轮任务清单：规格修订与单机纵向原型
 
+> 2026-12-02 当前状态：`main @ 6a713e0` 已落地 A1（同目录单实例唤醒、宿主退出进程回收与编辑器重连、热键即时换绑与冲突提示）、200% DPI 窄窗适配及快捷面板非 IME 状态按 `Esc` 直接收起。Windows 11 家庭中文版 x64（build 26200）已通过上述交互桌面验收、Store 1k/10k/100k Release 基准、真机 Hot50（59/59 成功，正式 50 次 P50 `50.74 ms` / P95 `53.79 ms`）与 Edge / VS Code / Windows Terminal / 微软拼音 / 配套编辑器 / 管理员目标负例手动矩阵。通用外部应用自动回贴保持延期；交互 Cold10、P4 交互内存转场、真实 UI 搜索分段耗时与 A5–A8 / 完整 T5 仍待补测，原始顶层进度保持 4/7。
+
 > 2026-11-04 当前状态：M1 短样本手动链路已通过本机有限现场，P2 首次独立键盘动作修复及退出检查器修复已获接受，范围见[最新有限证据](pinfeather_acceptance_plan.md#m1-manual-chain-20261104)。M2 最小范围已完成，见[收口记录与保留限制](pinfeather_acceptance_plan.md#m2-closeout)。M1 整体、完整 T5、跨应用/性能及首轮交付仍未完成；自动回贴延期，原首轮进度保持 4/7。下一步准备跨应用手动矩阵与 Release 测量，见[收尾顺序第4项](pinfeather_execution_tasks.md#manual-delivery-closeout)。提交状态以 Git 记录为准。
 
 > 当前手动交付沿用[输入、浏览与显式复制契约](pinfeather_explicit_copy_stage.md#manual-m1)，复制后面板保持打开；主窗口 X 在托盘可用时隐藏，否则保留可见入口，明确退出走统一关闭流程，见[M2 设计](pinfeather_m2_design.md)。面板 X/Esc/失焦隐藏。下文带日期的旧版本行为及失败证据保留，不外推到当前候选。
@@ -171,7 +173,7 @@ M2 最小范围已[收口](pinfeather_acceptance_plan.md#m2-closeout)；M1 短�
 | E08–E09 / T3 | 字面全文查询、稳定分页、UTF8分帧及迟到响应保护已有自动证据；普通Release真实WebView的6份合成文本搜索、预览、续读和重启通过，范围见[验收计划6.2节](pinfeather_acceptance_plan.md#62-e09-本机搜索与正文预览) |
 | 显式复制独立增量 | 实现、负责人独立离线验收及一次最小人工现场通过，见[阶段记录](pinfeather_explicit_copy_stage.md)及[验收计划6.4节](pinfeather_acceptance_plan.md#64-显式复制最小人工现场)；不计为T4或增加原4/7完成数，故障/兼容性矩阵未完成 |
 | 配套 Windows 原生编辑器 | 产品接入自动化、Astra 4 轮零阻塞复审及真机 6 场景隔离验收通过（2026-11-29，`run-20261129-145924`，同目录无参自动配对、双击无黑框、单实例复用、多副本隔离、水平滚动与拖拽选区、微软拼音组词拒捕与原位回贴/单步撤销/剪贴板哨兵不变、退出宿主后便签存活与重启收养、清退出零残留）。接入范围为单行便签（512 UTF-16 码元）、同目录配对、主窗口打开入口及面板显式回贴；`Enter` 仍只复制纯文本，普通外部应用保持安全降级，不计入原跨应用 T4/A1 或增加 4/7 进度 |
-| T4–T6、A1–A11剩余矩阵 | 快捷面板手动子集见[有限证据](pinfeather_acceptance_plan.md#m1-manual-chain-20261104)，M2 最小范围见[收口](pinfeather_acceptance_plan.md#m2-closeout)；通用跨应用自动回贴延期，完整 T5/性能及跨应用、快速复制/交错/占用/隐私标记等扩展矩阵仍待办，R2/R3及R6规模测量保持未关闭 |
+| T4–T6、A1–A11剩余矩阵 | 快捷面板手动子集见[有限证据](pinfeather_acceptance_plan.md#m1-manual-chain-20261104)，M2 最小范围见[收口](pinfeather_acceptance_plan.md#m2-closeout)；2026-12-02 在本机 Windows 11 Home 26200 x64 补充通过 A1（单实例/子进程回收/热键换绑/200% 缩放）、`Esc` 搜索态收起、Hot50（50 次测量 P50 50.74 ms / P95 53.79 ms）、Store 1k/10k/100k Release 基准与 Edge/VS Code/Windows Terminal/微软拼音/配套编辑器/管理员负例手动矩阵。通用外部应用自动回贴延期，交互 Cold10、P4 交互内存、UI 搜索分段耗时、完整 T5 及 A5–A8 等扩展矩阵仍待办，原始进度保持 4/7 |
 
 执行细分见[完整方案](pinfeather_implementation_plan.md)、[E00–E15任务卡](pinfeather_execution_tasks.md)和[验收计划](pinfeather_acceptance_plan.md)。当前负责人为 Codex gpt-6-astra/high，负责协调、独立审查与验收；执行者为 Codex gpt-6.1-sol/high，仅在明确任务范围内写入，交回后停写。同一范围仅一个写者；带日期的历史角色与执行证据保持原样。W3仍受IME可行性阻塞，人工关卡保持。
 
