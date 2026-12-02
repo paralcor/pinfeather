@@ -31,6 +31,96 @@ function selectedRows() { return screen.getAllByRole("button", { name: "查看�
 function keyGesture(target: HTMLElement,key:string){target.focus();fireEvent.keyDown(target,{key,code:key===" "?"Space":key});fireEvent.keyUp(target,{key,code:key===" "?"Space":key});}
 const arrowDown = { key: "ArrowDown", code: "ArrowDown" };
 
+describe("quick panel Escape", () => {
+  it.each(["search", "heading", "completed composition"])("hides from %s on Escape release", async target => {
+    const f = await panel();
+    const search = screen.getByLabelText("搜索历史正文");
+    expect(document.activeElement).toBe(search);
+    const focused = target === "heading" ? screen.getByRole("heading", { name: "片羽 · 快捷面板" }) : search;
+    focused.focus();
+    if (target === "completed composition") {
+      fireEvent.compositionStart(search);
+      fireEvent.compositionEnd(search);
+    }
+
+    const escape = { key: "Escape", code: "Escape" };
+    fireEvent.keyDown(focused, escape);
+    expect(f.hide).not.toHaveBeenCalled();
+    fireEvent.keyUp(focused, escape);
+    expect(f.hide).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it("lets a fresh hide button click dismiss after composition ends", async () => {
+    const f = await panel();
+    const search = screen.getByLabelText("搜索历史正文");
+    const button = screen.getByRole<HTMLButtonElement>("button", { name: "隐藏快捷面板" });
+    fireEvent.compositionStart(search);
+    expect(button.disabled).toBe(true);
+    pointerClick(button);
+    expect(f.hide).not.toHaveBeenCalled();
+
+    fireEvent.compositionEnd(search);
+    expect(button.disabled).toBe(false);
+    pointerClick(button);
+    expect(f.hide).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it.each(["search", "browse list"])("leaves Escape to an active composition in %s", async target => {
+    const f = await panel();
+    const search = screen.getByLabelText("搜索历史正文");
+    fireEvent.compositionStart(search);
+    const focused = target === "browse list" ? browse() : search;
+    const escape = { key: "Escape", code: "Escape" };
+    expect(fireEvent.keyDown(focused, escape)).toBe(true);
+    expect(fireEvent.keyUp(focused, escape)).toBe(true);
+    expect(f.hide).not.toHaveBeenCalled();
+  });
+
+  it.each([{ key: "Escape", isComposing: true }, { key: "Process", keyCode: 229 }])(
+    "leaves an IME $key with the physical Escape code to the browser on a button",
+    async imeKey => {
+      const f = await panel();
+      const button = screen.getByRole("button", { name: "隐藏快捷面板" });
+      button.focus();
+      const escape = { ...imeKey, code: "Escape" };
+      expect(fireEvent.keyDown(button, escape)).toBe(true);
+      expect(fireEvent.keyUp(button, escape)).toBe(true);
+      expect(f.hide).not.toHaveBeenCalled();
+    },
+  );
+
+  it("waits for an IME confirmation key to be released after composition ends", async () => {
+    const f = await panel();
+    const search = screen.getByLabelText("搜索历史正文");
+    const button = screen.getByRole<HTMLButtonElement>("button", { name: "隐藏快捷面板" });
+    fireEvent.compositionStart(search);
+    fireEvent.keyDown(search, { key: "Process", code: "Enter", keyCode: 229 });
+    fireEvent.compositionEnd(search);
+    const escape = { key: "Escape", code: "Escape" };
+    expect(fireEvent.keyDown(search, escape)).toBe(true);
+    expect(fireEvent.keyUp(search, escape)).toBe(true);
+    expect(button.disabled).toBe(true);
+    expect(f.hide).not.toHaveBeenCalled();
+
+    fireEvent.keyUp(search, { key: "Enter", code: "Enter" });
+    expect(button.disabled).toBe(false);
+    keyGesture(search, "Escape");
+    expect(f.hide).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it("rejects modified and repeated Escape presses", async () => {
+    const f = await panel();
+    const search = screen.getByLabelText("搜索历史正文");
+    const escape = { key: "Escape", code: "Escape" };
+    fireEvent.keyDown(search, { ...escape, ctrlKey: true });
+    fireEvent.keyUp(search, escape);
+    fireEvent.keyDown(search, escape);
+    fireEvent.keyDown(search, { ...escape, repeat: true });
+    fireEvent.keyUp(search, escape);
+    expect(f.hide).not.toHaveBeenCalled();
+  });
+});
+
 describe("search ArrowDown", () => {
   it.each(["Enter", " "])("lets the focused row preview button handle %j", async key => {
     const f = await panel();
@@ -226,9 +316,9 @@ describe("search ArrowDown", () => {
 });
 
 describe("C direct browse and full-text explicit copy",()=>{
- it("keeps search editable while the list owns independent navigation and Escape",async()=>{
-  const f=await panel(),list=browse(),search=screen.getByLabelText("搜索历史正文") as HTMLInputElement;expect(search.readOnly).toBe(false);search.focus();keyGesture(search,"Escape");expect(f.hide).not.toHaveBeenCalled();
-  keyGesture(list,"ArrowDown");expect(selectedRows()).toEqual(["false","true"]);keyGesture(list,"ArrowDown");expect(selectedRows()).toEqual(["false","true"]);keyGesture(list,"ArrowUp");expect(selectedRows()).toEqual(["true","false"]);keyGesture(list,"Escape");expect(f.hide).toHaveBeenCalledTimes(1);expect(f.writes).toHaveLength(0);
+ it.each(["search", "list"])("keeps search editable while browsing and hides on Escape from %s",async target=>{
+  const f=await panel(),list=browse(),search=screen.getByLabelText("搜索历史正文") as HTMLInputElement;expect(search.readOnly).toBe(false);
+  keyGesture(list,"ArrowDown");expect(selectedRows()).toEqual(["false","true"]);keyGesture(list,"ArrowDown");expect(selectedRows()).toEqual(["false","true"]);keyGesture(list,"ArrowUp");expect(selectedRows()).toEqual(["true","false"]);keyGesture(target === "search" ? search : list,"Escape");expect(f.hide).toHaveBeenCalledTimes(1);expect(f.writes).toHaveLength(0);
  });
  it.each(["copied","not_written","unknown"] as const)("copies stored ID with a partial preview and keeps %s truthful without duplicate",async outcome=>{
   const f=await panel();pointerClick(screen.getAllByRole("button",{name:"查看正文"})[1]);await screen.findByText("长正文仅首段");const list=screen.getByRole("list",{name:"历史条目"});
@@ -526,8 +616,13 @@ describe("manual panel sessions", () => {
     const search = screen.getByLabelText("搜索历史正文") as HTMLInputElement;
     expect(search.value).toBe(""); expect(search.readOnly).toBe(false); expect(document.activeElement).toBe(search);
     expect(selectedRows()).toEqual(["false", "false"]); expect(screen.queryByRole("button", { name: "返回搜索" })).toBeNull();
-    fireEvent.keyDown(search, { key: "Enter" }); fireEvent.keyDown(search, { key: "Escape" });
-    expect(f.histories.every(history => history.writes.length === 0)).toBe(true); expect(f.control.hide).not.toHaveBeenCalled();
+    keyGesture(search, "Enter");
+    expect(f.histories.every(history => history.writes.length === 0)).toBe(true);
+    const escape = { key: "Escape", code: "Escape" };
+    fireEvent.keyDown(search, escape);
+    expect(f.control.hide).not.toHaveBeenCalled();
+    fireEvent.keyUp(search, escape);
+    expect(f.control.hide).toHaveBeenCalledExactlyOnceWith(b);
   });
   it("shows presentation failures in main even while the hotkey remains registered", async () => { const f = controller(); f.control.snapshot = vi.fn(async () => ({ revision: "3", session_id: null, phase: "hidden", hotkey: "ready", error: "快捷面板聚焦失败。" } as ManualPanelSnapshot)); const h = fixture(); render(<App bridge={h.bridge} panelControl={f.control} />); expect(await screen.findByText("快捷面板聚焦失败。")).toBeTruthy(); });
   it("resets query/selection and discards old replies when the host opens a new session", async () => {
@@ -541,8 +636,8 @@ describe("manual panel sessions", () => {
     const old = f.histories[0].writes[0]; await act(async () => old.resolve({ request_id: old.requestId, clip_id: "1", outcome: "copied", reason: null })); expect(screen.queryByText("已复制，可手动粘贴。")).toBeNull();
     expect(f.control.ready).toHaveBeenCalledWith(a); expect(f.control.ready).toHaveBeenCalledWith(b);
     act(() => f.emit({ revision: "1", session_id: a, phase: "ready", hotkey: "ready", error: null }));
-    keyGesture(screen.getByLabelText("搜索历史正文"), "Escape"); expect(f.control.hide).not.toHaveBeenCalled();
-    keyGesture(browse(), "Escape"); expect(f.control.hide).toHaveBeenCalledWith(b);
+    keyGesture(screen.getByLabelText("搜索历史正文"), "Escape");
+    expect(f.control.hide).toHaveBeenCalledExactlyOnceWith(b);
   });
   it("unmounts the session on host hide and cleans its event subscription", async () => { const f = controller(); const mounted = render(<ManualPanel control={f.control} />); await screen.findByText("摘要1"); act(() => f.emit({ revision: "2", session_id: null, phase: "hidden", hotkey: "ready", error: null })); expect(screen.queryByLabelText("搜索历史正文")).toBeNull(); mounted.unmount(); expect(f.unsubscribe).toHaveBeenCalledTimes(1); });
   it("keeps the main entry available when hotkey registration fails", async () => { const f = controller(); f.control.snapshot = vi.fn(async () => ({ revision: "1", session_id: null, phase: "hidden", hotkey: "failed", error: "Ctrl+Alt+V 注册失败，可使用主窗口入口。" } as ManualPanelSnapshot)); const h = fixture(); render(<App bridge={h.bridge} panelControl={f.control} />); await screen.findByText("Ctrl+Alt+V 注册失败，可使用主窗口入口。"); const button = screen.getByRole("button", { name: "打开快捷面板" }) as HTMLButtonElement; expect(button.disabled).toBe(false); fireEvent.click(button); await waitFor(() => expect(f.control.open).toHaveBeenCalledTimes(1)); expect(h.writes).toHaveLength(0); });

@@ -22,14 +22,20 @@ export class ManualPanelInput {
   private query: CompositionQuery | null = null;
   private compositionEnded = false;
   private releasedImeConfirmation = false;
-  private seenIme = false;
   private held = new Map<string, HeldKey>();
   private overflow = false;
   private key: (PanelIntent & { key: string; identity: string }) | null = null;
   private pointer: (PanelIntent & { id: number }) | null = null;
   private click: PanelIntent | null = null;
-  get imeSeen() { return this.seenIme; }
   get composingSearch() { return this.query !== null; }
+  get hasKeyIntent() { return this.key !== null; }
+  get imeBlocksHide() {
+    if (this.composingSearch) return true;
+    for (const press of this.held.values()) {
+      if (press === "ime-confirmation" || press === "ended-confirmation") return true;
+    }
+    return false;
+  }
   invalidate() { this.key = null; this.pointer = null; this.click = null; }
   focusLeft(target: EventTarget) {
     if (this.key?.target === target || this.pointer?.target === target || this.click?.target === target) this.invalidate();
@@ -39,7 +45,6 @@ export class ManualPanelInput {
     this.compositionUpdate(query);
   }
   compositionUpdate(query?: CompositionQuery) {
-    this.seenIme = true;
     this.compositionEnded = false;
     this.releasedImeConfirmation = false;
     this.query ??= query ?? null;
@@ -63,7 +68,6 @@ export class ManualPanelInput {
     const confirmation = ime && (anonymous || unidentified || isConfirmation(event));
     const lateConfirmation = confirmation && (this.compositionEnded || this.held.get(id) === "ended-confirmation");
     if (ime) {
-      this.seenIme = true;
       // A candidate key can arrive after compositionend without starting another query.
       if (!lateConfirmation) this.compositionUpdate(query);
     } else {

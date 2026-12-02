@@ -151,6 +151,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const [settingsBlocked, setSettingsBlocked] = useState(settingsControl.available);
   const closing = residency.pending || (!!residency.snapshot && residency.snapshot.phase !== "running");
   const input = useMemo(() => new ManualPanelInput(), []);
+  const [imeBlocksHide, setImeBlocksHide] = useState(false);
   const focusVersion = useRef(0);
   const hidePending = useRef(false);
   const [mode, setMode] = useState<"search" | "browse">("search");
@@ -282,7 +283,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           state.status?.services.storage !== "ready" || state.status.state === "stopping") return null;
       return { action, target, context: `${model.copyIdentity()}:${item.id}:${!item.favorited}` };
     }
-    if (action === "hide" && input.imeSeen && !browsing) return null;
+    if (action === "hide" && input.imeBlocksHide) return null;
     return { action, target, context: model.copyIdentity()+(action==="paste"?`:${autoState?.revision}`:"") };
   }
   function control(target: EventTarget): { action: PanelAction; target: HTMLButtonElement; clipId?: string } | null {
@@ -297,11 +298,12 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     }
     return null;
   }
-  function listAction(target: HTMLElement, key: string): PanelAction | null {
+  function panelShortcut(target: HTMLElement, event: KeyboardEvent): PanelAction | null {
+    const { key, code } = event;
+    if (key === "Escape" || (code === "Escape" && isImeKey(event))) return "hide";
     if (!browsing) return null;
     if (key === "Enter" && target === listRef.current) return "copy";
     if (key === " " && target === listRef.current) return "toggle-merge";
-    if (key === "Escape" && listRef.current?.contains(target)) return "hide";
     return null;
   }
   async function hidePanel(afterCopy?: true) {
@@ -383,15 +385,34 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const favoriteDisabled = !actionsAllowed || (!!panel && !browsing) || view.favoriteBusy ||
     view.loading || !!view.error || status?.state === "stopping" || status?.services.storage !== "ready";
   return (
-    <main className="shell history-shell" onCompositionStartCapture={event => { if (panel) { input.compositionStart(compositionQuery(event.target)); newInput(); } }} onCompositionUpdateCapture={event => { if (panel) { input.compositionUpdate(compositionQuery(event.target)); newInput(); } }} onCompositionEndCapture={event => { if (panel) { const editor = searchRef.current; const query = input.compositionEnd(event.target === editor ? event.data : "", event.target === editor ? editor?.value : undefined); if (query !== null) updateQuery(query); } }} onKeyUpCapture={event => {
+    <main className="shell history-shell" onCompositionStartCapture={event => {
+      if (!panel) return;
+      input.compositionStart(compositionQuery(event.target));
+      setImeBlocksHide(input.imeBlocksHide);
+      newInput();
+    }} onCompositionUpdateCapture={event => {
+      if (!panel) return;
+      input.compositionUpdate(compositionQuery(event.target));
+      setImeBlocksHide(input.imeBlocksHide);
+      newInput();
+    }} onCompositionEndCapture={event => {
+      if (!panel) return;
+      const editor = searchRef.current;
+      const query = input.compositionEnd(event.target === editor ? event.data : "", event.target === editor ? editor?.value : undefined);
+      setImeBlocksHide(input.imeBlocksHide);
+      if (query !== null) updateQuery(query);
+    }} onKeyUpCapture={event => {
       if (!panel) return;
       const target = event.target as HTMLElement;
-      const fromList = listAction(target, event.key);
-      const ctrl = fromList === "hide" ? null : control(target);
-      const action = ctrl?.action ?? fromList;
+      const shortcut = panelShortcut(target, event.nativeEvent);
+      const ctrl = shortcut === "hide" ? null : control(target);
+      const action = ctrl?.action ?? shortcut;
       const candidate = intent(action, ctrl?.target ?? target, ctrl?.clipId);
       const accepted = input.keyUp(event.nativeEvent, candidate);
-      if (action || (input.composingSearch && target.closest("button") && (event.key === "Enter" || event.key === " "))) {
+      setImeBlocksHide(input.imeBlocksHide);
+      const handled = shortcut === "hide" ? accepted === "hide" :
+        action || (input.composingSearch && target.closest("button") && (event.key === "Enter" || event.key === " "));
+      if (handled) {
         event.preventDefault(); event.stopPropagation();
       }
       if (accepted === "copy" && !ctrl) void copyFromList(target);
@@ -401,14 +422,19 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       const key = event.key, ime = isImeKey(event.nativeEvent);
       const target = event.target as HTMLElement;
       if (ime) newInput();
-      const fromList = listAction(target, key);
-      const ctrl = fromList === "hide" ? null : control(target);
-      const action = ctrl?.action ?? fromList;
+      const shortcut = panelShortcut(target, event.nativeEvent);
+      const ctrl = shortcut === "hide" ? null : control(target);
+      const action = ctrl?.action ?? shortcut;
       const candidate = intent(action, ctrl?.target ?? target, ctrl?.clipId);
       const independentArrowDown = input.keyDown(
         event.nativeEvent, candidate, compositionQuery(event.target), browsing && ctrl?.action === "copy",
       );
-      if ((action && (key === "Enter" || key === " " || key === "Escape")) ||
+      setImeBlocksHide(input.imeBlocksHide);
+      if (shortcut === "hide") {
+        if (input.hasKeyIntent) { event.preventDefault(); event.stopPropagation(); }
+        return;
+      }
+      if ((action && (key === "Enter" || key === " ")) ||
           (input.composingSearch && target.closest("button") && (key === "Enter" || key === " "))) {
         event.preventDefault(); event.stopPropagation(); return;
       }
@@ -451,8 +477,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       const candidate = intent(ctrl.action, ctrl.target, ctrl.clipId);
       if (input.takeClick(event.detail, candidate)) perform(ctrl.action, candidate?.clipId);
     }}>
-      <header><h1 ref={titleRef} tabIndex={-1}>{panel ? "片羽 · 快捷面板" : "片羽"}</h1><p className="tagline">{readOnlyView ? "只读合成条目；浏览和选择不会复制或回贴。" : panel ? browsing ? "上下键选择，空格加入或取消合并，Enter 复制当前条目并收起。Esc 收起。" : "输入搜索词，按 ↓ 浏览结果" : "本地剪贴板历史"}</p>
-        {panel ? <button type="button" data-hide-action="true" disabled={!actionsAllowed || (input.imeSeen && !browsing)}>隐藏快捷面板</button> : <>
+      <header><h1 ref={titleRef} tabIndex={-1}>{panel ? "片羽 · 快捷面板" : "片羽"}</h1><p className="tagline">{readOnlyView ? "只读合成条目；浏览和选择不会复制或回贴。" : panel ? browsing ? "上下键选择，空格加入或取消合并，Enter 复制当前条目并收起。Esc 收起。" : "输入搜索词，按 ↓ 浏览结果。Esc 收起。" : "本地剪贴板历史"}</p>
+        {panel ? <button type="button" data-hide-action="true" disabled={!actionsAllowed || imeBlocksHide}>隐藏快捷面板</button> : <>
           <button type="button" disabled={closing || !panelControl.available || panelState.snapshot?.phase === "stopping" || panelState.snapshot?.phase === "unavailable"} onClick={() => void panelState.open()}>打开快捷面板</button>
           {!readOnlyView && editorControl.available && <NativeEditorAccess control={editorControl} closing={closing} />}
           {panelState.snapshot?.error && <p role="alert">{panelState.snapshot.error}</p>}
