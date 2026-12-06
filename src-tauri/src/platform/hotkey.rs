@@ -19,6 +19,7 @@ pub(crate) type SaveBinding = Box<dyn FnOnce(&mut dyn FnMut() -> bool) -> Contra
 pub(crate) trait HotkeyApi: Send {
     fn register(&mut self) -> Result<(), String>;
     fn poll(&mut self) -> Result<bool, String>;
+    fn trigger(&self) -> u32 { 0 }
     fn poll_measured(&mut self) -> Result<Vec<u64>, String> {
         if self.poll()? {
             use crate::measurement::Clock;
@@ -80,7 +81,7 @@ impl HotkeyOwner {
 
     pub(crate) fn start_product(
         binding: HotkeyBinding,
-        dispatch: Arc<dyn Fn() + Send + Sync>,
+        dispatch: Arc<dyn Fn(u32) + Send + Sync>,
         measured: Option<Arc<dyn Fn(Vec<u64>) + Send + Sync>>,
         failure: Arc<dyn Fn(String) + Send + Sync>,
     ) -> (Self, Result<(), String>) {
@@ -88,12 +89,12 @@ impl HotkeyOwner {
     }
 
     fn start_with_budget(api: Box<dyn HotkeyApi>, dispatch: Arc<dyn Fn() + Send + Sync>, failure: Arc<dyn Fn(String) + Send + Sync>, startup: Duration) -> (Self, Result<(), String>) {
-        Self::start_internal(api, dispatch, None, failure, startup, false)
+        Self::start_internal(api, Arc::new(move |_| dispatch()), None, failure, startup, false)
     }
 
     fn start_internal(
         mut api: Box<dyn HotkeyApi>,
-        dispatch: Arc<dyn Fn() + Send + Sync>,
+        dispatch: Arc<dyn Fn(u32) + Send + Sync>,
         measured: Option<Arc<dyn Fn(Vec<u64>) + Send + Sync>>,
         failure: Arc<dyn Fn(String) + Send + Sync>,
         startup: Duration,
@@ -132,7 +133,7 @@ impl HotkeyOwner {
                     // The measured panel uses empty polls to retire expired native tickets.
                     api.poll_measured().map(|ticks| callback(ticks)).err()
                 } else {
-                    api.poll().map(|pressed| { if pressed { dispatch(); } }).err()
+                    api.poll().map(|pressed| { if pressed { dispatch(api.trigger()); } }).err()
                 };
                 if let Some(error) = error {
                     flag.store(true, Ordering::Release);
@@ -299,6 +300,7 @@ fn dequeue_hotkeys(mut next: impl FnMut() -> Option<bool>, mut qpc: impl FnMut()
 }
 
 impl HotkeyApi for WindowsHotkey {
+    fn trigger(&self) -> u32 { self.active.map_or(0, |registration| registration.binding.key.virtual_key()) }
     fn register(&mut self) -> Result<(), String> {
         self.active = Some(self.reserve(self.initial).map_err(|error| {
             format!("{}可使用主窗口入口。", error.message)

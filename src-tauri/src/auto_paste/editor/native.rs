@@ -132,7 +132,17 @@ pub(crate) struct CopyOrigin {
     process: OwnedHandle,
 }
 
+impl WindowSample {
+    pub(crate) fn matches_target(&self, target: &crate::auto_paste::Target) -> bool {
+        same_window(self.window, target) && self.focus == target.focus
+    }
+}
+fn same_window(window: WindowIdentity, target: &crate::auto_paste::Target) -> bool {
+    window.hwnd == target.window && window.pid == target.pid && window.thread_id == target.tid &&
+        window.process_created == target.created
+}
 impl CopyOrigin {
+    pub(crate) fn matches_target(&self, target: &crate::auto_paste::Target) -> bool { same_window(self.window, target) }
     pub(crate) fn still_foreground(&self) -> bool {
         bound_process_matches(self.process.as_raw_handle(), self.window.process_created)
             && matches_copy_foreground(self.window)
@@ -167,6 +177,23 @@ fn focus_hwnd(window: WindowIdentity) -> Option<usize> {
     (tid == window.thread_id && pid == window.pid).then_some(info.hwndFocus as usize)
 }
 
+fn paired_editor_path(path: &str, expected: &str) -> io::Result<bool> {
+    if path == expected { return Ok(true); }
+    let leaf = |value: &str| Path::new(value).file_name().and_then(|name| name.to_str()).map(str::to_owned);
+    let actual = leaf(path).ok_or_else(denied)?;
+    let paired = leaf(expected).ok_or_else(denied)?;
+    if same_path(&actual, &paired)? { return Err(denied()); }
+    Ok(false)
+}
+
+#[test]
+fn desktop_routing_requires_the_exact_paired_editor_image() {
+    let pair = r"D:\paired\pinfeather-editor.exe";
+    assert!(paired_editor_path(pair,pair).unwrap());
+    assert!(!paired_editor_path(r"D:\ordinary\code.exe",pair).unwrap());
+    assert!(paired_editor_path(r"D:\elsewhere\Pinfeather-Editor.exe",pair).is_err());
+}
+
 pub(crate) fn sample_foreground(pair: &Pair, deadline: Instant) -> io::Result<ForegroundSample> {
     let expected = pair.editor.as_str();
     remaining(deadline)?;
@@ -179,11 +206,9 @@ pub(crate) fn sample_foreground(pair: &Pair, deadline: Instant) -> io::Result<Fo
     let window = WindowIdentity { hwnd: hwnd as usize, pid, thread_id, process_created };
     if !process_alive(raw) || !matches_copy_foreground(window) { return Err(denied()); }
     let path = process_path(raw)?;
-    if path != expected {
-        let leaf = |value: &str| Path::new(value).file_name().and_then(|name| name.to_str()).map(str::to_owned);
-        let (Some(actual), Some(expected)) = (leaf(&path), leaf(expected)) else { return Err(denied()); };
+    if !paired_editor_path(&path, expected)? {
         let origin = CopyOrigin { window, process };
-        if same_path(&actual, &expected)? || !origin.still_foreground() { return Err(denied()); }
+        if !origin.still_foreground() { return Err(denied()); }
         remaining(deadline)?;
         return Ok(ForegroundSample::Copy(origin));
     }

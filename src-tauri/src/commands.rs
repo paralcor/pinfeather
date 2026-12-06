@@ -274,7 +274,9 @@ pub async fn ready_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'
         let panel = panel.inner().clone();
         return tauri::async_runtime::spawn_blocking(move || panel.ready_native(session)).await.map_err(|_| join_failed())?;
     }
-    if panel.sessions.auto_presentation(&session)?.is_none(){return panel.sessions.ready(&session,&panel.window);}
+    if panel.sessions.auto_presentation(&session)?.is_none(){
+        return panel.sessions.ready_desktop(&session, &panel.window, &panel.auto_paste);
+    }
     let panel=panel.inner().clone();tauri::async_runtime::spawn_blocking(move||panel.ready_auto(session)).await.map_err(|_|join_failed())?
 }
 #[tauri::command]
@@ -500,7 +502,14 @@ pub(crate) fn auto_paste_state_for_window(
 
 #[tauri::command]
 pub async fn request_auto_paste_v1(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,runtime:tauri::State<'_,Arc<HostRuntime>>,request:serde_json::Value)->ContractResult<crate::auto_paste::Snapshot>{
+    run_panel_action(window, panel, runtime, request, false).await
+}
+#[tauri::command]
+pub async fn request_list_enter_v1(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,runtime:tauri::State<'_,Arc<HostRuntime>>,request:serde_json::Value)->ContractResult<crate::auto_paste::Snapshot>{
+    run_panel_action(window, panel, runtime, request, true).await
+}
+async fn run_panel_action(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,runtime:tauri::State<'_,Arc<HostRuntime>>,request:serde_json::Value,list:bool)->ContractResult<crate::auto_paste::Snapshot>{
     authorize_panel(&window)?;let request=crate::auto_paste::parse_request(&request)?;
     let panel=panel.inner().clone();let runtime=runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move||panel.auto_paste.request(&panel,runtime,&request)).await.map_err(|_|join_failed())?
+    tauri::async_runtime::spawn_blocking(move||panel.auto_paste.request(&panel,runtime,&request,list)).await.map_err(|_|join_failed())?
 }

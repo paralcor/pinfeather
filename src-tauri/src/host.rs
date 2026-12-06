@@ -366,6 +366,9 @@ impl SharedRuntime {
 
 impl HostRuntime {
     pub fn auto_paste_writer(self:&Arc<Self>,target:Arc<dyn crate::auto_paste::TargetValidity>)->Option<Box<dyn crate::auto_paste::PasteWrite>> {
+        self.acquire_paste_writer(Some(target))
+    }
+    pub(crate) fn acquire_paste_writer(self:&Arc<Self>,target:Option<Arc<dyn crate::auto_paste::TargetValidity>>)->Option<Box<dyn crate::auto_paste::PasteWrite>> {
         if self.shared.copy_stopping.load(Ordering::Acquire)||self.shared.copy_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){return None;}
         Some(Box::new(AutoPasteWriter{runtime:self.clone(),permit:Arc::new(WritePermit(self.shared.copy_busy.clone())),target}))
     }
@@ -1041,11 +1044,11 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySo
     receipt=attempt.receipt;attempt.result.map_err(CopyFailure::from)
     })();(result,receipt)
 }
-struct AutoPasteWriter {runtime:Arc<HostRuntime>,permit:Arc<WritePermit>,target:Arc<dyn crate::auto_paste::TargetValidity>}
+struct AutoPasteWriter {runtime:Arc<HostRuntime>,permit:Arc<WritePermit>,target:Option<Arc<dyn crate::auto_paste::TargetValidity>>}
 impl crate::auto_paste::PasteWrite for AutoPasteWriter {
     fn write(&mut self,clip:&str,baseline:u32,cancel:Arc<crate::auto_paste::Cancellation>)->Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>{
         use crate::auto_paste::ClipboardFact;
-        if !cancel.bind_target(self.target.clone())||!cancel.write_valid(){return Err(ClipboardFact::NotWritten);}
+        if self.target.as_ref().is_some_and(|target| !cancel.bind_target(target.clone())) || !cancel.write_valid(){return Err(ClipboardFact::NotWritten);}
         let request=parse_copy_clip_text_request(&serde_json::json!({"request_id":"auto-paste","clip_id":clip})).map_err(|_|ClipboardFact::NotWritten)?;
         let(tx,rx)=mpsc::sync_channel(1);
         let deadline=cancel.deadline();

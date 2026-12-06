@@ -168,21 +168,37 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const [autoBusy,setAutoBusy]=useState(false);
   const [autoError,setAutoError]=useState<string|null>(null);
   const autoPending=useRef(false);
+  const bridgeRef=useRef(bridge);bridgeRef.current=bridge;
+  const autoOp=useRef(0);
+  const applyAutoState=(next:AutoPasteSnapshot)=>setAutoState(old=>!old||BigInt(next.revision)>=BigInt(old.revision)?next:old);
   useEffect(()=>{
     let active=true;let off:(()=>void)|undefined;
-    setAutoState(null);setAutoError(null);
+    autoOp.current++;autoPending.current=false;setAutoBusy(false);setAutoState(null);setAutoError(null);
     const auto=bridge.autoPaste;
-    const accept=(next:AutoPasteSnapshot)=>{if(active)setAutoState(old=>!old||BigInt(next.revision)>=BigInt(old.revision)?next:old);};
-    if(auto)void(async()=>{try{off=await auto.subscribe(accept);if(!active){off();return;}accept(await auto.snapshot());}catch{if(active)setAutoState(null);}})();
+    const accept=(next:AutoPasteSnapshot)=>{if(active){setAutoError(null);applyAutoState(next);}};
+    if(auto)void(async()=>{try{off=await auto.subscribe(accept);if(!active){off();return;}accept(await auto.snapshot());}catch{if(active){setAutoState(null);setAutoError("无法读取自动回贴状态，可使用「复制纯文本」手动复制。");}}})();
     return()=>{active=false;off?.();};
   },[bridge]);
+  async function runAutoOperation(invokeOp: () => Promise<AutoPasteSnapshot>, uncertainMessage: string) {
+    const currentBridge = bridge;
+    if (autoPending.current || model.store.getState().copyBusy) return;
+    const op = ++autoOp.current;
+    autoPending.current = true; setAutoBusy(true); input.invalidate(); setAutoError(null);
+    try {
+      const next = await invokeOp();
+      if (bridgeRef.current === currentBridge && autoOp.current === op) applyAutoState(next);
+    } catch {
+      if (bridgeRef.current === currentBridge && autoOp.current === op) {
+        setAutoState(null); setAutoError(uncertainMessage);
+      }
+    } finally {
+      if (autoOp.current === op) { autoPending.current = false; setAutoBusy(false); }
+    }
+  }
   async function pasteText(){
-    const id=model.store.getState().selectedId;
-    if(!bridge.autoPaste||!id||!autoState?.eligible||autoPending.current)return;
-    autoPending.current=true;setAutoBusy(true);input.invalidate();setAutoError(null);
-    try{setAutoState(await bridge.autoPaste.request(`paste-${crypto.randomUUID()}`,id));}
-    catch{setAutoState(null);setAutoError("回贴结果不确定，请在原应用核对；不会自动重试。");}
-    finally{autoPending.current=false;setAutoBusy(false);}
+    const id=model.store.getState().selectedId;const auto=bridge.autoPaste;
+    if(!auto||!id||!autoState?.eligible)return;
+    await runAutoOperation(()=>auto.request(`paste-${crypto.randomUUID()}`,id),"回贴结果不确定，请在原应用核对；不会自动重试。");
   }
   useEffect(() => {
     const syncPageScroll = () => setShowBackToTop(window.scrollY > 200);
@@ -273,6 +289,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     if (action === "copy" || action === "copy-png" || action === "paste") {
       if (!browsing || state.loading || state.error || state.copyBusy || autoPending.current || !state.status || state.status.state === "stopping" || state.status.services.storage !== "ready") return null;
       if (action === "copy-png" && (!bridge.copyPng || state.pngPreview?.phase !== "ready")) return null;
+      if (action === "copy" && target === listRef.current && bridge.autoPaste?.requestListEnter && autoState === null) return null;
       if (action === "paste" && (!autoState?.eligible || !bridge.autoPaste)) return null;
       const format = action === "copy-png" ? "PNG" : "CF_UNICODETEXT";
       if (!state.summaries.some(item => item.id === state.selectedId && item.format_names.includes(format))) return null;
@@ -326,6 +343,20 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     ) {
       await hidePanel(true);
     }
+  }
+  async function activateFromList(target: HTMLElement) {
+    const listEnter = bridge.autoPaste?.requestListEnter;
+    if (!listEnter || autoState?.enabled === false) {
+      await copyFromList(target);
+      return;
+    }
+    if (!autoState) return;
+    const id = model.store.getState().selectedId;
+    if (!id) return;
+    await runAutoOperation(
+      () => listEnter(`enter-${crypto.randomUUID()}`, id),
+      "回贴或复制结果不确定，请先核对剪贴板或原应用；不会自动重试。",
+    );
   }
   function perform(action: PanelAction, clipId?: string) {
     if (action === "copy") void model.copyText();
@@ -415,7 +446,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       if (handled) {
         event.preventDefault(); event.stopPropagation();
       }
-      if (accepted === "copy" && !ctrl) void copyFromList(target);
+      if (accepted === "copy" && !ctrl) void activateFromList(target);
       else if (accepted) perform(accepted, candidate?.clipId);
     }} onKeyDownCapture={event => {
       if (!panel) return;
@@ -477,7 +508,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       const candidate = intent(ctrl.action, ctrl.target, ctrl.clipId);
       if (input.takeClick(event.detail, candidate)) perform(ctrl.action, candidate?.clipId);
     }}>
-      <header><h1 ref={titleRef} tabIndex={-1}>{panel ? "片羽 · 快捷面板" : "片羽"}</h1><p className="tagline">{readOnlyView ? "只读合成条目；浏览和选择不会复制或回贴。" : panel ? browsing ? "上下键选择，空格加入或取消合并，Enter 复制当前条目并收起。Esc 收起。" : "输入搜索词，按 ↓ 浏览结果。Esc 收起。" : "本地剪贴板历史"}</p>
+      <header><h1 ref={titleRef} tabIndex={-1}>{panel ? "片羽 · 快捷面板" : "片羽"}</h1><p className="tagline">{readOnlyView ? "只读合成条目；浏览和选择不会复制或回贴。" : panel ? browsing ? (bridge.autoPaste?.requestListEnter && !autoState ? (autoError ? "回贴状态暂不可用，可使用「复制纯文本」手动复制。Esc 收起。" : "正在确认回贴状态… Esc 收起。") : bridge.autoPaste?.requestListEnter && autoState?.eligible ? "上下键选择，空格加入或取消合并，Enter 回贴当前条目，Esc 收起。" : "上下键选择，空格加入或取消合并，Enter 复制当前条目并收起。Esc 收起。") : "输入搜索词，按 ↓ 浏览结果。Esc 收起。" : "本地剪贴板历史"}</p>
         {panel ? <button type="button" data-hide-action="true" disabled={!actionsAllowed || imeBlocksHide}>隐藏快捷面板</button> : <>
           <button type="button" disabled={closing || !panelControl.available || panelState.snapshot?.phase === "stopping" || panelState.snapshot?.phase === "unavailable"} onClick={() => void panelState.open()}>打开快捷面板</button>
           {!readOnlyView && editorControl.available && <NativeEditorAccess control={editorControl} closing={closing} />}
@@ -594,8 +625,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           {!imageOnly && !view.copyAvailable && <p className="notice">当前宿主不支持复制纯文本。</p>}
           {view.favoriteMessage && <p role="alert">{view.favoriteMessage}</p>}
           {view.copyMessage && <p role="status" aria-live="polite">{view.copyMessage}</p>}
-          {panel && <p role="status" aria-live="polite">{autoError??(autoState?autoPasteMessage(autoState):"当前宿主未提供自动回贴能力。")}</p>}
-          {!panel && panelControl.autoPasteState && <><button type="button" onClick={()=>void panelControl.autoPasteState?.().then(setAutoState).catch(()=>setAutoError("无法读取回贴状态。"))}>查看最近回贴状态</button>{(autoState||autoError)&&<p role="status" aria-live="polite">{autoError??(autoState?autoPasteMessage(autoState):"")}</p>}</>}
+          {panel && <p role="status" aria-live="polite">{autoError??(autoState?autoPasteMessage(autoState):bridge.autoPaste?"正在读取自动回贴状态…":"当前宿主未提供自动回贴能力。")}</p>}
+          {!panel && panelControl.autoPasteState && <><button type="button" onClick={()=>void panelControl.autoPasteState?.().then(next=>{setAutoError(null);applyAutoState(next);}).catch(()=>setAutoError("无法读取回贴状态。"))}>查看最近回贴状态</button>{(autoState||autoError)&&<p role="status" aria-live="polite">{autoError??(autoState?autoPasteMessage(autoState):"")}</p>}</>}
           {!view.selectedId ? <p className="notice">从列表中选择一条历史以预览正文。</p> : <>
             {hasPng && <>
               {!bridge.getPngPreview && <p className="notice">当前宿主无法预览 PNG。</p>}
@@ -621,7 +652,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
                   : <p className="notice" role="status">读取完毕。</p>)}
           </>}
         </section>
-        <p className="notice">列表只显示已提交的历史；未保存队列单独计数。隐私标记、内部写回及应用排除会跳过收录。{panel ? "面板收起后，在目标应用按 Ctrl+V 粘贴。" : "复制后请自行切回目标应用粘贴。"}</p>
+        <p className="notice">列表只显示已提交的历史；未保存队列单独计数。隐私标记、内部写回及应用排除会跳过收录。{panel ? (bridge.autoPaste?.requestListEnter && autoState?.eligible ? "目标可回贴时，按 Enter 或点击「回贴原应用」会回贴到原应用；其余情况按 Enter 仅复制。" : "面板收起后，在目标应用按 Ctrl+V 粘贴。") : "复制后请自行切回目标应用粘贴。"}</p>
       </>}
       {showBackToTop && <button type="button" className="back-to-top" disabled={!actionsAllowed || status?.state === "stopping"} onClick={backToTop}>返回顶部</button>}
     </main>

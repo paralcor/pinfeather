@@ -9,7 +9,7 @@ import { parseCopyClipTextRequest, parseCopyClipTextResult, parseCopyMergedTextR
 import { parseStatusResult, parseListClipsRequest, parseListClipsResult, parseGetClipTextRequest, parseGetClipTextResult, parseRevisionEvent, type StatusResult, type ListClipsResult, type ListCursor, type GetClipTextResult, type ContractResult } from "./ipc";
 import { parseSetExcludedAppsRequest, parseSetFavoriteRequest, parseSetFavoriteResult, parseFavoriteChange, type FavoriteChange, type SetFavoriteResult } from "./ipc";
 import { measurementEnabled, nativeMeasurement, type MeasurementTransport } from "./measurement";
-import { parseAutoPasteRequest,parseAutoPasteSnapshot,type AutoPasteControl } from "./auto-paste";
+import { parseAutoPasteRequest,parseAutoPasteSnapshot,type AutoPasteControl,type AutoPasteSnapshot } from "./auto-paste";
 import { parseNativeEditorOpenResult, parseNativeEditorState, type NativeEditorControl } from "./native-editor";
 
 export const nativeEditorControl: NativeEditorControl = {
@@ -128,12 +128,8 @@ export const nativePanelControl: ManualPanelControl = {
       ...nativeBridge,
       autoPaste: {
         async snapshot(){return autoSnapshot(await invoke("get_auto_paste_state_v1"));},
-        async request(requestId,clipId){
-          const request=parseAutoPasteRequest({session_id:session,request_id:requestId,clip_id:clipId});if(!request)throw new Error("invalid auto paste request");
-          const state=autoSnapshot(await invoke("request_auto_paste_v1",{request}));
-          if(state.session_id!==session||state.request_id!==null&&(state.request_id!==requestId||state.clip_id!==clipId)||state.request_id===null&&(state.phase!=="bound"||state.eligible))throw new Error("uncorrelated auto paste state");
-          return state;
-        },
+        async request(requestId,clipId){return runAutoPaste("request_auto_paste_v1",session,requestId,clipId);},
+        async requestListEnter(requestId,clipId){return runAutoPaste("request_list_enter_v1",session,requestId,clipId);},
         async subscribe(callback){return listen("auto_paste_changed",event=>{const value=parseAutoPasteSnapshot(event.payload);if(value)callback(value);});},
       },
       getPngPreview: (requestId, clipId) => getPngPreview(requestId, clipId, session),
@@ -145,6 +141,12 @@ export const nativePanelControl: ManualPanelControl = {
   },
 };
 function autoSnapshot(value:unknown){const state=parseAutoPasteSnapshot(value);if(!state)throw new Error("invalid auto paste state");return state;}
+async function runAutoPaste(command:"request_auto_paste_v1"|"request_list_enter_v1",session:string,requestId:string,clipId:string):Promise<AutoPasteSnapshot>{
+  const request=parseAutoPasteRequest({session_id:session,request_id:requestId,clip_id:clipId});if(!request)throw new Error("invalid auto paste request");
+  const state=autoSnapshot(await invoke(command,{request}));
+  if(state.session_id!==session||state.request_id!==null&&(state.request_id!==requestId||state.clip_id!==clipId)||state.request_id===null&&(state.phase!=="bound"||state.eligible))throw new Error("uncorrelated auto paste state");
+  return state;
+}
 function checked<T>(result: ContractResult<T>): T {
   if (!result.ok) throw new Error("无法读取宿主数据，请重试。");
   return result.value;

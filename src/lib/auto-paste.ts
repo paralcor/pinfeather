@@ -10,6 +10,7 @@ export interface AutoPasteSnapshot {
 export interface AutoPasteControl {
   snapshot():Promise<AutoPasteSnapshot>;
   request(requestId:string,clipId:string):Promise<AutoPasteSnapshot>;
+  requestListEnter?(requestId:string,clipId:string):Promise<AutoPasteSnapshot>;
   subscribe(callback:(value:AutoPasteSnapshot)=>void):Promise<()=>void>;
 }
 export function parseAutoPasteRequest(value:unknown):{session_id:string;request_id:string;clip_id:string}|null {
@@ -30,7 +31,8 @@ export function parseAutoPasteSnapshot(value:unknown):AutoPasteSnapshot|null {
   if(typeof v.revision!=="string"||!/^(0|[1-9][0-9]*)$/.test(v.revision)||BigInt(v.revision)>18446744073709551615n)return null;
   if(typeof v.enabled!=="boolean"||typeof v.eligible!=="boolean"||v.eligible&&!v.enabled)return null;
   if(!["idle","bound","running","terminal"].includes(v.phase as string)||!["not_written","written","changed","unknown"].includes(v.clipboard as string)||!["not_sent","zero","complete","partial","unknown"].includes(v.input as string))return null;
-  if(v.reason!==null&&!["permission_unknown","input_state_unknown","input_result_unknown","cancelled","clipboard_changed","clipboard_check_unknown","busy","target_changed","timeout","write_result_unknown","write_not_executed"].includes(v.reason as string))return null;
+  if(v.reason!==null&&!["copied","permission_unknown","input_state_unknown","input_result_unknown","cancelled","clipboard_changed","clipboard_check_unknown","busy","target_changed","timeout","write_result_unknown","write_not_executed"].includes(v.reason as string))return null;
+  if(v.reason==="copied"&&(v.phase!=="terminal"||v.clipboard!=="written"||v.input!=="not_sent"))return null;
   for(const name of ["session_id","operation_id"]){if(v[name]!==null&&(typeof v[name]!=="string"||!/^[a-fA-F0-9]{32}$/.test(v[name])))return null;}
   if(v.request_id!==null||v.clip_id!==null){if(!parseCopyClipTextRequest({request_id:v.request_id,clip_id:v.clip_id}).ok)return null;}
   const active=v.phase==="running"||v.phase==="terminal";
@@ -56,6 +58,7 @@ export function autoPasteMessage(value:AutoPasteSnapshot):string {
   if(value.clipboard==="unknown")return "剪贴板状态不确定，未继续自动回贴。";
   if(value.phase==="terminal"&&value.clipboard==="written"){
     if(value.input==="zero")return "已复制；系统未接收粘贴输入，请先核对剪贴板。";
+    if(value.reason==="copied")return "已复制，可手动粘贴。";
     let detail:string;
     switch(value.reason){
       case "target_changed":detail="原应用恢复或目标核验未通过";break;
@@ -66,6 +69,7 @@ export function autoPasteMessage(value:AutoPasteSnapshot):string {
     }
     return `已复制，未发送粘贴指令；${detail}，请先核对剪贴板。`;
   }
+  if(value.phase==="terminal"&&value.reason==="write_not_executed")return "未写入剪贴板，未发送粘贴指令。";
   if(value.phase==="terminal")return "回贴已取消，未发送粘贴指令。";
-  return value.eligible?"可独立选择回贴原应用；Enter 仍为复制。":"自动回贴未就绪，可继续浏览或明确复制。";
+  return value.eligible?"按 Enter 或点击「回贴原应用」回贴当前条目。":"当前目标不支持自动回贴；按 Enter 将仅复制当前条目。";
 }
