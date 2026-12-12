@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | 快捷面板 | 沿用主线 Enter 复制，配套编辑器保留原有显式回贴。通用回贴留在独立分支 | 自动回贴分支改变 Enter 的含义，尚缺真实桌面验收 |
 | 材料 | 文字、链接和代码按加入顺序保存副本，重复项独立，编辑、清空历史不影响已保存集合。PNG 独立导出 | 收藏依赖历史，无法承担长期独立编辑 |
-| 存储 | 在原 SQLite 库内独立存储集合和模板，版本 3。旧版备份只恢复已有历史与收藏。完整备份也含集合和模板 | 原备份是整库快照，同库存储避免两个文件恢复时版本错配 |
-| 渲染 | 纯文本按两个换行符连接，保留 Markdown 原文。仅解析模板，参数和材料始终按字面值插入 | 预览、复制、文件交付和工具读取须一致。禁止运行脚本和动态读取剪贴板 |
+| 存储 | 数据库版本 4。保留 v3 集合和模板，新增按历史 ID 关联的标签、保留规则和连续复制设置。恢复后两个自动开关均关闭 | 原备份是整库快照，同库存储避免两个文件恢复时版本错配 |
+| 渲染 | 纯文本按两个换行符连接，保留 Markdown 原文。动态值在用户主动预览时取一次，插入内容不再解析 | 不运行脚本。剪贴板变量必须主动读取。复制或导出消费同一次预览，动态结果不会开放给只读工具 |
 | 授权 | 桌面端主动开放一个已保存集合的纯文本快照。凭证仅在本次进程有效，修改材料库、撤销或退出后关闭 | 后台工具无需接触历史数据库。恢复备份不会复活旧授权 |
 | 协作 | 独立控制台程序通过本机管道向宿主请求，CLI 和 MCP 只能列出、读取或返回授权快照的 Markdown | 进程启动和协议握手不足以证明读取权限 |
 
@@ -19,10 +19,20 @@
 
 ## 实现与取舍
 
-- **保存和交付**　`store/library.rs` 在同库保存带修订号的有序快照，更新须与当前修订号一致。用完整文本副本换取来源删除后仍可使用的能力，按记录和总字节限制增长。单条历史、合并及追加前核对正文、预览和 Unicode 格式。旧库升级与备份恢复也会逐行核对，正常 v3 启动无需扫描全文。
+- **保存和交付**　`store/library.rs` 在同库保存带修订号的有序快照，更新须与当前修订号一致。用完整文本副本换取来源删除后仍可使用的能力，按记录和总字节限制增长。单条历史、合并及追加前核对正文、预览和 Unicode 格式。升级、恢复或启用自动清理时，启动前会逐条校验历史。关闭自动清理的现有 v4 库无需在普通启动时扫描全文。
 - **只读范围**　宿主只向当前 Windows 登录会话开放本机命名管道，每次请求都需有效令牌。授权只覆盖一个已保存、未应用模板的集合快照，避免把临时参数和无关历史一并交给工具。客户端不打开数据库。材料库写入请求在入队前撤销授权，回执丢失时也按已撤销处理。撤销无法收回已经传出的字节。
 - **MCP**　独立的 `pinfeather-cli` 使用 `rmcp 3.13.0`。测试覆盖 2024-11-05 与 2025-11-25 协商、参数错误、授权失效、背压和取消。每条输入至多 64 KiB，一个请求执行中时最多再排队八个请求。关闭输入后最多等待六秒排空，未完成时以非零状态退出。
 - **预览入口**　`--preview-data-dir` 独占参数，强制新实例暂停，拒绝已有联接和指向其他文件的硬链接。开发和历史恢复继续使用 `--data-dir`。使用试验目录时先检查本地路径，避免与日常库共用文件。
+
+### 日用功能与原方案的取舍
+
+- **历史管理**　自动清理默认关闭。暂停并等待队列清空后，先核对预览，再按一次性凭据应用。收藏受保护，集合保持独立。启用后的启动清理和入库淘汰由存储线程执行。删除事件使前端移除失效的选择和待合并项。标签保存在历史库中，支持条目编辑和全局改名。恢复流程详见[个人历史](pinfeather_personal_history.md)。
+- **启动**　读取排除设置和启动偏好后，存储线程先与宿主确认，再以只读方式核对已有的非空库。进入读写阶段和提交旧库升级前都会核对退出状态。超过 3 秒仍在检查时，主窗可在暂停状态下等待，完成后须手动开启收录。未确认排除设置和启动偏好的超时仍然阻止收录。启动时若要淘汰记录，在同一写事务复核历史、按精确 ID 分批删除，提交前与退出互斥判定，退出先获准则回滚。
+- **图片**　工作进程识别受支持的打包 DIB 和 DIBV5，解码校验后转成 PNG，沿用既有载荷、预览与导出接口。显式复制附带兼容位图。超限和不支持的编码不进入图片库。需要在真实来源和目标应用中另测透明度及格式选择。
+- **搜索**　普通查询保留字面子串语义。主窗支持最多 16 个词的全部或任一匹配、短语、标签、来源、类型与本地日期。SQLite 连接注册只供直接 SQL 使用的确定性函数，按行至多做一次 ASCII 小写折叠，词项逐个绑定。短中文词和特殊符号沿用字面匹配，本轮不增加 FTS5 持久索引。宿主给排队和查询共用 5 秒时限，过期时存储线程跳过请求或由 SQLite 进度回调中断扫描。
+- **视图**　主窗与快捷面板按页加载，用可见区域附近的行控制 DOM 规模。外观、密度和布局保存在 WebView 本地偏好中。集合看板复用带修订号的材料库，跨列移动与复制一次提交。标签仅属于历史。
+- **连续复制**　默认关闭。用剪贴板变化序列、进程、窗口、格式和内容判断，间隔为 180–1500 毫秒，无需键盘监听。[Windows 枚举](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumclipboardformats)也包含[可转换格式](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats)。有已保存的 Unicode 正文时允许附带 CF_TEXT、CF_OEMTEXT 和 [CF_LOCALE](https://learn.microsoft.com/en-us/windows/win32/dataxchg/standard-clipboard-formats)，有已保存的 PNG 时允许附带 CF_BITMAP 和 CF_PALETTE。两次遗漏集合须相同，其他遗漏和图片读取重试均跳过自动收藏。最近一次自动收藏可在主窗提示中撤销。自动收藏不改变显式复制或回贴。
+- **文本处理**　清洗和动态模板仅在普通主窗主动触发，预览最多保留 120 秒，核对后消费一次。剪贴板变量走单次受限文字读取，按来源与隐私规则拒绝不确定的读取。暂停收录时的主动读取仍需单独点击。原文、自动收录和只读接口不套用这些规则。变量与支持范围见[试用指南](../../PREVIEW.md)。
 
 ## 可复核的离线检查
 
@@ -32,9 +42,13 @@
 npm ci
 npm run typecheck
 npx vitest run src tools --testTimeout 25000
+node --test integrations/jupyterlab/editor-transport.test.mjs integrations/jupyterlab/edge-extension/broker.test.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml --features test-fixtures --lib --bins --test preview_offline --test personal_history_contract --test search_contract --test worker_protocol -- --test-threads=1
 cargo test --locked --manifest-path src-tauri/Cargo.toml --features test-fixtures --test preview_offline -- --ignored --test-threads=1
 cargo test --locked --release --manifest-path src-tauri/Cargo.toml --test preview_search_benchmark -- --ignored --nocapture
+cargo test --locked --release --manifest-path src-tauri/Cargo.toml --test advanced_search_benchmark -- --ignored --exact release_matrix --nocapture --test-threads=1
+cargo test --locked --release --features test-fixtures --manifest-path src-tauri/Cargo.toml --test advanced_search_benchmark -- --ignored --exact common_prefix_deadline --nocapture --test-threads=1
+cargo test --locked --release --features test-fixtures --manifest-path src-tauri/Cargo.toml --test advanced_search_benchmark -- --ignored retention_startup_deadline --nocapture --test-threads=1
 cargo test --locked --manifest-path pinfeather-cli/Cargo.toml
 python -B tools/cold_runs_test.py
 python -B tools/measure_launch_test.py
@@ -43,6 +57,8 @@ python -B tools/measure_launch_test.py
 ```
 
 `preview_offline` 用合成快照验证排队、写锁、关闭重试、内部来源识别和延迟读取。显式压力用例按 100、50、20、10 毫秒间隔各注入 100 条，关闭后复核 400 条内容和顺序。搜索基准核对 1k、10k 和 100k 的命中、每页摘要及顺序，保留首查、五次预热和三十次正式测量。100k 只测存储层，产品上限仍是 10k 条和 256 MiB。
+
+高级搜索基准另留至少 5 GiB 测试空间。`release_matrix` 覆盖 1k、10k、接近容量上限的 10k 和仅供压力测试的 100k，每档 14 组。逐页核对 ID、顺序与游标，计时仅覆盖存储层首页。`common_prefix_deadline` 用 255 字符的 16 个共同前缀词查询近满库，带 `test-fixtures` 时还会通过宿主队列和截止检查重复测试。该选项仅用于测试。`retention_startup_deadline` 分别测关闭规则、开启但无须清理、启动时过期 8,000 条的宿主返回和存储就绪时间，核对收藏、载荷、标签和外键。以上均不包含 WebView、真实输入和界面渲染时间。原生测量模式仍沿用基础搜索链路，禁用普通主窗的管理与高级搜索命令。
 
 ### 真实客户端与隔离宿主
 
