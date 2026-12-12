@@ -3,6 +3,7 @@ pub mod config;
 pub mod contracts;
 pub mod platform;
 pub mod store;
+mod render;
 pub mod runtime;
 pub mod host;
 mod host_activation;
