@@ -993,6 +993,7 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySo
     let synthetic=false;
     if !shared.native_writes&&!synthetic{return Err(ContractError::new(ErrorCode::PermissionUnknown,"native clipboard writes are disabled in synthetic tests").into());}
     let store = store.as_ref().ok_or_else(unavailable)?;
+    use crate::clipboard::origin::PreparedFormat;
     let (format, data) = match source {
         CopySource::Single(id, WriteFormat::Text) => {
             let clip = store.get(id)?.ok_or_else(|| ContractError::new(ErrorCode::NotFound, "clip not found"))?;
@@ -1000,19 +1001,19 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySo
                 .ok_or_else(|| ContractError::invalid_input("clip has no Unicode text"))?;
             crate::clipboard::capture::validate_payloads(std::slice::from_ref(&text))
                 .map_err(|_| ContractError::invalid_input("invalid clipboard text"))?;
-            (WriteFormat::Text, text.data)
+            (PreparedFormat::Text, text.data)
         }
         CopySource::Single(id, WriteFormat::Png) => {
             let data = store.get_png(id)?;
-            crate::png_clip::validate(&data)?;
-            (WriteFormat::Png, data)
+            let dib = crate::png_clip::dib::from_png(&data)?;
+            (PreparedFormat::Png { dib }, data)
         }
-        CopySource::Material(data) => (WriteFormat::Text, data),
+        CopySource::Material(data) => (PreparedFormat::Text, data),
         CopySource::MergedText(ids) => {
             if shared.state.lock().unwrap_or_else(|e| e.into_inner()).storage_failed {
                 return Err(unavailable().into());
             }
-            (WriteFormat::Text, store.get_merged_utf16_text(&ids)?)
+            (PreparedFormat::Text, store.get_merged_utf16_text(&ids)?)
         }
     };
     before_write()?;

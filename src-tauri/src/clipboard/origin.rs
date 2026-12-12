@@ -78,18 +78,17 @@ pub(crate) struct WriteAttempt {
 }
 #[derive(Clone, Copy)]
 pub(crate) enum WriteFormat { Text, Png }
-impl WriteFormat {
-    fn name(self) -> &'static str {
-        match self { Self::Text => "CF_UNICODETEXT", Self::Png => "PNG" }
-    }
+pub(crate) enum PreparedFormat {
+    Text,
+    Png { dib: Vec<u8> },
 }
 pub(crate) fn write_registered_text(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],text:&[u8],before_empty:impl FnOnce()->ContractResult<()>)->WriteAttempt {
-    write_registered_payload(api,owner,counter,marker,WriteFormat::Text,text,before_empty)
+    write_registered_payload(api,owner,counter,marker,PreparedFormat::Text,text,before_empty)
 }
 pub(crate) fn write_registered_text_checked(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],text:&[u8],before_empty:impl FnOnce(&mut dyn WriteApi)->ContractResult<()>,verify:bool)->WriteAttempt {
-    write_payload(api,owner,counter,marker,(WriteFormat::Text,text),before_empty,verify)
+    write_payload(api,owner,counter,marker,(PreparedFormat::Text,text),before_empty,verify)
 }
-pub(crate) fn write_registered_payload(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],format:WriteFormat,data:&[u8],before_empty:impl FnOnce()->ContractResult<()>)->WriteAttempt {
+pub(crate) fn write_registered_payload(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],format:PreparedFormat,data:&[u8],before_empty:impl FnOnce()->ContractResult<()>)->WriteAttempt {
     write_payload(api,owner,counter,marker,(format,data),|_|before_empty(),false)
 }
 fn write_payload(
@@ -97,7 +96,7 @@ fn write_payload(
     owner: usize,
     counter: u64,
     marker: &[u8; 28],
-    (format, data): (WriteFormat, &[u8]),
+    (format, data): (PreparedFormat, &[u8]),
     before_empty: impl FnOnce(&mut dyn WriteApi) -> ContractResult<()>,
     verify: bool,
 ) -> WriteAttempt {
@@ -110,7 +109,12 @@ fn write_payload(
             before_empty(api)?;
             may_have_written=true;
             api.empty()?;
-            for (name,bytes) in [(super::capture::INTERNAL,marker.as_slice()),(super::capture::HISTORY,&[0u8;4]),(super::capture::CLOUD,&[0u8;4]),(format.name(),data)] {
+            let (primary, extra) = match &format {
+                PreparedFormat::Text => ("CF_UNICODETEXT", None),
+                PreparedFormat::Png { dib } => ("PNG", Some(("CF_DIB", dib.as_slice()))),
+            };
+            let required = [(super::capture::INTERNAL,marker.as_slice()),(super::capture::HISTORY,&[0u8;4]),(super::capture::CLOUD,&[0u8;4]),(primary,data)];
+            for (name,bytes) in required.into_iter().chain(extra) {
                 let handle=api.allocate(bytes)?;
                 if let Err(error)=api.set(name,handle){api.free(handle);return Err(error);}
                 if name==super::capture::INTERNAL{marker_set=true;}

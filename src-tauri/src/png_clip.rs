@@ -7,6 +7,8 @@ use serde::Serialize;
 
 use crate::contracts::{ContractError, ContractResult, MAX_PNG_BYTES};
 
+pub(crate) mod dib;
+
 const MAX_SIDE: u32 = 8192;
 const MAX_PIXELS: u64 = 16_777_216;
 const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
@@ -146,6 +148,16 @@ pub(crate) fn validate(data: &[u8]) -> ContractResult<()> {
     decode(data, |_, _| Ok(()))
 }
 
+fn pixel_rgba(color_type: ColorType, pixel: &[u8]) -> ContractResult<[u8; 4]> {
+    Ok(match color_type {
+        ColorType::Grayscale => [pixel[0], pixel[0], pixel[0], 255],
+        ColorType::GrayscaleAlpha => [pixel[0], pixel[0], pixel[0], pixel[1]],
+        ColorType::Rgb => [pixel[0], pixel[1], pixel[2], 255],
+        ColorType::Rgba => [pixel[0], pixel[1], pixel[2], pixel[3]],
+        ColorType::Indexed => return Err(invalid_png()),
+    })
+}
+
 pub(crate) fn thumbnail(data: &[u8]) -> ContractResult<Thumbnail> {
     let mut thumbnail = None;
     decode(data, |frame, pixels| {
@@ -159,13 +171,7 @@ pub(crate) fn thumbnail(data: &[u8]) -> ContractResult<Thumbnail> {
             for x in 0..width {
                 let index = row + (x * frame.width / width) as usize * channels;
                 let pixel = &pixels[index..index + channels];
-                let color = match frame.color_type {
-                    ColorType::Grayscale => [pixel[0], pixel[0], pixel[0], 255],
-                    ColorType::GrayscaleAlpha => [pixel[0], pixel[0], pixel[0], pixel[1]],
-                    ColorType::Rgb => [pixel[0], pixel[1], pixel[2], 255],
-                    ColorType::Rgba => [pixel[0], pixel[1], pixel[2], pixel[3]],
-                    ColorType::Indexed => return Err(invalid_png()),
-                };
+                let color = pixel_rgba(frame.color_type, pixel)?;
                 rgba.extend_from_slice(&color);
             }
         }

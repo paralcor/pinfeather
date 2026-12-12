@@ -218,7 +218,18 @@ pub(crate) fn parse_snapshot(body: &[u8], deadline: std::time::Instant) -> Contr
     encode_request_message(&msg)?;
     if r.kind!="snapshot" || !(1..=5).contains(&r.attempts) || r.formats.len()>3 || r.omitted_formats.len()>MAX_FORMATS {return Err(bad());}
     let mut names=std::collections::BTreeSet::new();
-    if r.omitted_formats.iter().any(|n| n.is_empty() || n.chars().count()>256 || format_limit(n).is_some() || !names.insert(n)) {return Err(bad());}
+    if r.omitted_formats.iter().any(|n| n.is_empty() || n.chars().count()>256 || format_limit(n).is_some()
+        || matches!(n.as_str(), "CF_DIB" | "CF_DIBV5" | "win32:8" | "win32:17")
+        || !names.insert(n)) {return Err(bad());}
+    let omitted_images = r.omitted_formats.iter().filter(|name| name.starts_with("unsupported:"));
+    let mut omitted_count = 0;
+    for name in omitted_images {
+        if !matches!(name.as_str(), "unsupported:CF_DIB" | "unsupported:CF_DIBV5") { return Err(bad()); }
+        omitted_count += 1;
+    }
+    if omitted_count > 1 || (omitted_count == 1 && r.formats.iter().any(|f| f.name == "PNG")) {
+        return Err(bad());
+    }
     if r.owner.pid==Some(0) || (r.owner.pid.is_some() && r.owner.hwnd.is_none()) || (r.owner.process.is_some() && r.owner.pid.is_none())
         || r.owner.process.as_ref().is_some_and(|p|p.is_empty()||p.chars().count()>1024||p.contains('\0')) {return Err(bad());}
     if let Some(hwnd)=&r.owner.hwnd {

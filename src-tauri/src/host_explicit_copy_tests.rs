@@ -876,8 +876,13 @@ fn png_copy_writes_the_original_registered_format_and_remains_internal() {
     assert_outcome(f.runtime.copy_panel(&panel, &session, request(), WriteFormat::Png).unwrap(), CopyOutcome::Copied, None);
     let written = f.control.written.lock().unwrap();
     assert_eq!(written.transferred.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
-        vec![INTERNAL, HISTORY, CLOUD, "PNG"]);
+        vec![INTERNAL, HISTORY, CLOUD, "PNG", "CF_DIB"]);
     assert_eq!(written.transferred[3].1, png);
+    let dib = &written.transferred[4].1;
+    assert_eq!(dib.len(), 40 + 400 * 3);
+    assert_eq!(&dib[..4], &40u32.to_le_bytes());
+    assert_eq!(&dib[14..16], &24u16.to_le_bytes());
+    assert_eq!(&dib[40..], [66, 44, 22].repeat(400));
     assert_eq!(written.created, 1);
     let marker = written.transferred[0].1.clone();
     drop(written);
@@ -910,6 +915,23 @@ fn png_copy_reports_prewrite_rejection_and_postwrite_uncertainty() {
     assert_eq!(written.closed, 1);
     assert_eq!(written.freed, 1);
     assert!(written.owned.is_empty());
+}
+
+#[test]
+fn png_copy_reports_partial_write_and_releases_untransferred_dib() {
+    for (step, freed) in [(11, 0), (12, 1)] {
+        let png = crate::png_clip::sample_png(2, 1);
+        let f = fixture(vec![png_wire(&png)]);
+        f.control.fail.store(step, Ordering::Release);
+        assert_outcome(f.runtime.copy_clip(request(), WriteFormat::Png).unwrap(),
+            CopyOutcome::Unknown, Some(ErrorCode::InjectionFailed));
+        let written = f.control.written.lock().unwrap();
+        assert_eq!(written.transferred.len(), 4);
+        assert_eq!(written.transferred[3].1, png);
+        assert_eq!(written.closed, 1);
+        assert_eq!(written.freed, freed);
+        assert!(written.owned.is_empty());
+    }
 }
 
 #[test]

@@ -219,3 +219,357 @@ fn history_denied_internal_write_keeps_only_origin_metadata_for_parent_classific
     let response=run(&mut a);assert_eq!(response.reason,Some(CaptureReason::HistoryDenied));assert!(response.internal_origin.is_some());assert_eq!(response.owner.hwnd.as_deref(),Some("99"));assert!(response.formats.is_empty());assert!(!a.reads.contains(&13));
     let decoded=pinfeather_lib::clipboard::protocol::decode_snapshot(&serde_json::to_vec(&response).unwrap(),&request()).unwrap();assert_eq!(decoded.internal_origin,Some(vec![1;28]));
 }
+
+fn dib24() -> Vec<u8> {
+    let mut bytes = vec![0u8; 40];
+    bytes[0] = 40;
+    bytes[4] = 1;
+    bytes[8] = 2;
+    bytes[12] = 1;
+    bytes[14] = 24;
+    // BGR, bottom row first, with intentionally nonzero padding.
+    bytes.extend_from_slice(&[3, 2, 1, 99, 6, 5, 4, 77]);
+    bytes
+}
+
+#[test]
+fn dib_snapshot_keeps_mixed_text_and_exposes_only_canonical_png() {
+    use pinfeather_lib::clipboard::protocol::decode_snapshot;
+    let mut api = Api::new();
+    api.formats.push((8, "CF_DIB".into(), Ok(dib24())));
+    let snapshot = run(&mut api);
+    assert_eq!(snapshot.result, CaptureResult::Captured);
+    assert!(snapshot.omitted_formats.is_empty());
+    let decoded = decode_snapshot(&serde_json::to_vec(&snapshot).unwrap(), &request()).unwrap();
+    assert_eq!(decoded.payloads.len(), 2);
+    assert_eq!(decoded.payloads[0], text("same"));
+    assert_eq!(decoded.payloads[1].format_name, "PNG");
+    let data = &decoded.payloads[1].data;
+    let mut png = png::Decoder::new(std::io::Cursor::new(data)).read_info().unwrap();
+    let mut pixels = [0; 8];
+    let image = png.next_frame(&mut pixels).unwrap();
+    assert_eq!((image.width, image.height), (1, 2));
+    assert_eq!(image.color_type, png::ColorType::Rgba);
+    assert_eq!(pixels, [4, 5, 6, 255, 1, 2, 3, 255]);
+}
+
+#[test]
+fn dib_windows_ids_are_fixed_not_registered_names() {
+    use pinfeather_lib::clipboard::windows::RegisteredFormats;
+    let mut index = 0xc000;
+    let ids = RegisteredFormats::register(|_| { index += 1; index }).unwrap();
+    for (id, name) in [(8, "CF_DIB"), (17, "CF_DIBV5")] {
+        assert_eq!(ids.canonical_name(id), Some(name));
+        assert_eq!(ids.id_for(name), Some(id));
+        assert_eq!(format_limit(name), None);
+    }
+}
+
+fn dibv5() -> Vec<u8> {
+    let mut bytes = vec![0u8; 124];
+    bytes[0] = 124;
+    bytes[4] = 1;
+    bytes[8..12].copy_from_slice(&(-2i32).to_le_bytes());
+    bytes[12] = 1;
+    bytes[14] = 32;
+    bytes[16] = 3;
+    bytes[20] = 8;
+    // Standard BGRA masks, explicit alpha, sRGB, top down.
+    for i in [42, 45, 48, 55] { bytes[i] = 255; }
+    bytes[56..60].copy_from_slice(&0x73524742u32.to_le_bytes());
+    bytes.extend_from_slice(&[3, 2, 1, 0, 6, 5, 4, 127]);
+    bytes
+}
+
+fn dib_png(snapshot: &CaptureResponse) -> Vec<u8> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    assert_eq!(snapshot.result, CaptureResult::Captured);
+    let images = snapshot.formats.iter().filter(|f| f.name == "PNG").collect::<Vec<_>>();
+    assert_eq!(images.len(), 1);
+    STANDARD.decode(&images[0].data).unwrap()
+}
+
+#[test]
+fn dib_selection_prefers_valid_png_then_v5_and_retries_invalid_images_safely() {
+    let mut api = Api::new();
+    api.formats = vec![(8, "CF_DIB".into(), Ok(dib24())), (17, "CF_DIBV5".into(), Ok(dibv5()))];
+    let v5 = dib_png(&run(&mut api));
+    assert_eq!(api.reads, [17]);
+    let mut png = png::Decoder::new(std::io::Cursor::new(&v5)).read_info().unwrap();
+    let mut pixels = [0; 8];
+    png.next_frame(&mut pixels).unwrap();
+    assert_eq!(pixels, [1, 2, 3, 0, 4, 5, 6, 127]);
+
+    api.formats.push((0xc001, "PNG".into(), Ok(v5.clone())));
+    api.reads.clear();
+    assert_eq!(dib_png(&run(&mut api)), v5);
+    assert_eq!(api.reads, [0xc001]);
+    api.formats[2].2 = Ok(b"\x89PNG\r\n\x1a\n".to_vec());
+    assert_eq!(dib_png(&run(&mut api)), v5);
+    api.formats[1].2 = Ok(dib24()); // V5 ID requires a V5 header.
+    let rgb = dib_png(&run(&mut api));
+    assert_ne!(rgb, v5);
+    api.formats[0].2 = Err(CaptureReason::InvalidPayload);
+    let rejected = run(&mut api);
+    assert_eq!(rejected.result, CaptureResult::Failed);
+    assert!(rejected.formats.is_empty());
+}
+
+#[test]
+fn dib_reads_respect_exclusions_and_never_accept_fake_wire_formats() {
+    use pinfeather_lib::clipboard::protocol::decode_snapshot;
+    for name in [EXCLUDE, IGNORE, HISTORY] {
+        let mut api = Api::new();
+        api.formats.push((8, "CF_DIB".into(), Ok(dib24())));
+        api.marker(name, Ok(vec![0; 4]));
+        assert_eq!(run(&mut api).result, CaptureResult::Ignored);
+        assert!(!api.reads.contains(&8));
+    }
+    for name in ["CF_DIB", "CF_DIBV5", "win32:8", "win32:17"] {
+        let mut fake = run(&mut Api::new());
+        fake.omitted_formats.push(name.into());
+        assert!(decode_snapshot(&serde_json::to_vec(&fake).unwrap(), &request()).is_err());
+        fake.omitted_formats.clear();
+        fake.formats[0].name = name.into();
+        assert!(decode_snapshot(&serde_json::to_vec(&fake).unwrap(), &request()).is_err());
+    }
+}
+
+#[test]
+fn dib_rejects_bad_layouts_before_returning_any_image() {
+    let mut api = Api::new();
+    api.formats = vec![(17, "CF_DIBV5".into(), Ok(dibv5()))];
+    for (offset, bad) in [
+        (0, 108), (4, 0), (4, 8193), (4, u32::MAX), (8, 0), (8, 1 << 31),
+        (12, 32 << 16 | 2), (12, 16 << 16 | 1), (16, 4), (20, 7), (32, 2),
+        (40, 0), (40, 0xff00), (48, 0xee), (52, 0xff), (56, 0x4c494e4b),
+        (56, 0x4d424544), (108, 3), (112, 124), (116, 4), (120, 1),
+    ] {
+        let mut bytes = dibv5();
+        bytes[offset..offset + 4].copy_from_slice(&bad.to_le_bytes());
+        api.formats[0].2 = Ok(bytes);
+        assert_eq!(run(&mut api).reason, Some(CaptureReason::InvalidPayload), "offset {offset}, {bad}");
+    }
+    for end in 0..dibv5().len() {
+        api.formats[0].2 = Ok(dibv5()[..end].to_vec());
+        assert_eq!(run(&mut api).reason, Some(CaptureReason::InvalidPayload), "size {end}");
+    }
+}
+
+#[test]
+fn dib_rejects_numeric_and_named_format_mismatches() {
+    for (id, name) in [(0xc005, "CF_DIB"), (0xc006, "CF_DIBV5"), (8, "PNG"), (17, "CF_DIB")] {
+        let mut api = Api::new();
+        api.formats.push((id, name.into(), Ok(dib24())));
+        assert_eq!(run(&mut api).reason, Some(CaptureReason::ReadFailed));
+        assert!(api.reads.is_empty());
+    }
+}
+
+#[test]
+fn dib_fallback_rechecks_policy_and_resets_priority_when_sequence_changes() {
+    let mut api = Api::new();
+    api.formats.push((8, "CF_DIB".into(), Ok(dib24())));
+    api.formats.push((0xc001, "PNG".into(), Ok(vec![0])));
+    api.marker(HISTORY, Ok(1u32.to_le_bytes().to_vec()));
+    api.seq = VecDeque::from([10, 10, 10, 11, 11, 11, 11, 11, 11]);
+    let result = run(&mut api);
+    assert_eq!(result.sequence_locked, 11);
+    assert_eq!(result.attempts, 3);
+    assert_eq!(api.closes, 3);
+    assert_eq!(api.reads, [103, 0xc001, 13, 103, 0xc001, 13, 103, 8, 13]);
+    assert_eq!(result.formats.len(), 2);
+    assert_eq!(result.result, CaptureResult::Captured);
+}
+
+fn check_dib_pixel(bytes: Vec<u8>, expected: [u8; 4]) {
+    let mut api = Api::new();
+    api.formats.push((8, "CF_DIB".into(), Ok(bytes)));
+    let snapshot = run(&mut api);
+    assert_eq!(snapshot.result, CaptureResult::Captured);
+    assert_eq!(snapshot.formats.len(), 2);
+    assert_eq!(snapshot.formats[0].name, "CF_UNICODETEXT");
+    let image = dib_png(&snapshot);
+    let mut png = png::Decoder::new(std::io::Cursor::new(image)).read_info().unwrap();
+    let mut pixels = [0; 16];
+    png.next_frame(&mut pixels).unwrap();
+    assert_eq!(&pixels[..4], &expected);
+}
+
+fn indexed_dib(bits: u8, used: u32, byte: u8) -> Vec<u8> {
+    let mut bytes = dib24()[..40].to_vec();
+    bytes[8] = 1;
+    bytes[14] = bits;
+    bytes[32..36].copy_from_slice(&used.to_le_bytes());
+    let colors = if used == 0 { 1 << bits } else { used as usize };
+    bytes.resize(40 + colors * 4, 0);
+    bytes[44..48].copy_from_slice(&[3, 2, 1, 0]);
+    bytes.extend_from_slice(&[byte, 0xff, 0xff, 0xff]);
+    bytes
+}
+
+#[test]
+fn dib_palette_and_16_bit_preserve_mixed_text_and_normalized_png() {
+    for (bits, used, index) in [(1, 0, 0x80), (4, 2, 0x10), (8, 2, 1), (8, 0, 1)] {
+        check_dib_pixel(indexed_dib(bits, used, index), [1, 2, 3, 255]);
+    }
+    for (masks, pixel) in [
+        (vec![], 0x7c00u16),
+        (vec![0x7c00u32, 0x03e0, 0x001f], 0x7c00),
+        (vec![0xf800u32, 0x07e0, 0x001f], 0xf800),
+    ] {
+        let mut bytes = dib24()[..40].to_vec();
+        bytes[8] = 1;
+        bytes[14] = 16;
+        if !masks.is_empty() { bytes[16] = 3; }
+        bytes.extend(masks.into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend_from_slice(&pixel.to_le_bytes());
+        bytes.extend_from_slice(&[0xff, 0xff]);
+        check_dib_pixel(bytes, [255, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn dib_invalid_palette_size_index_and_padding_cannot_bypass_rejection() {
+    let mut api = Api::new();
+    let good = indexed_dib(8, 2, 1);
+    let mut oversized = good.clone();
+    oversized[32..36].copy_from_slice(&257u32.to_le_bytes());
+    for bad in [oversized, good[..47].to_vec(), good[..51].to_vec(), indexed_dib(8, 2, 2), indexed_dib(4, 2, 0x20)] {
+        api.formats.truncate(1);
+        api.formats.push((8, "CF_DIB".into(), Ok(bad)));
+        let snapshot = run(&mut api);
+        assert_eq!(snapshot.reason, Some(CaptureReason::InvalidPayload));
+        assert!(snapshot.formats.is_empty());
+    }
+}
+
+#[test]
+fn dib_v5_rgb_observes_explicit_alpha_but_not_plain_reserved_bytes() {
+    for (mask, expected) in [(0xff000000u32, [0, 127]), (0, [255, 255])] {
+        let mut bytes = dibv5();
+        bytes[16] = 0;
+        bytes[52..56].copy_from_slice(&mask.to_le_bytes());
+        let mut api = Api::new();
+        api.formats.push((17, "CF_DIBV5".into(), Ok(bytes)));
+        let image = dib_png(&run(&mut api));
+        let mut png = png::Decoder::new(std::io::Cursor::new(image)).read_info().unwrap();
+        let mut pixels = [0; 8];
+        png.next_frame(&mut pixels).unwrap();
+        assert_eq!([pixels[3], pixels[7]], expected);
+    }
+}
+
+#[test]
+fn dib_escaped_registered_names_cannot_collide_on_the_wire() {
+    use pinfeather_lib::clipboard::protocol::decode_snapshot;
+    let mut api = Api::new();
+    // A registered "CF_DIB" is escaped by WindowsClipboard::formats. Its
+    // escaped spelling and the numeric placeholder may also be registered.
+    for (id, name) in [(0xc001, "registered:CF_DIB"), (0xc002, "registered:CF_DIB"),
+        (0xc003, "registered:49153"), (0xc004, "win32:8")] {
+        api.formats.push((id, name.into(), Err(CaptureReason::ReadFailed)));
+    }
+    let response = run(&mut api);
+    assert_eq!(api.reads, [13]);
+    let snapshot = decode_snapshot(&serde_json::to_vec(&response).unwrap(), &request()).unwrap();
+    assert_eq!(snapshot.payloads, vec![text("same")]);
+    assert_eq!(snapshot.response.omitted_formats.len(), 4);
+}
+
+#[test]
+fn dib_uncommon_valid_masks_omit_only_the_image_but_cannot_hide_damage() {
+    use pinfeather_lib::clipboard::protocol::decode_snapshot;
+    let mut bytes = dibv5();
+    // Contiguous 10:10:10 RGB and 2-bit alpha. The preview doesn't decode this layout.
+    for (i, mask) in [0x3ff00000u32, 0x000ffc00, 0x000003ff, 0xc0000000].into_iter().enumerate() {
+        bytes[40 + i * 4..44 + i * 4].copy_from_slice(&mask.to_le_bytes());
+    }
+    let mut api = Api::new();
+    api.formats.push((17, "CF_DIBV5".into(), Ok(bytes.clone())));
+    let response = run(&mut api);
+    let parsed = decode_snapshot(&serde_json::to_vec(&response).unwrap(), &request()).unwrap();
+    assert_eq!(parsed.payloads, vec![text("same")]);
+    assert_eq!(parsed.response.omitted_formats, ["unsupported:CF_DIBV5"]);
+    api.formats.push((8, "CF_DIB".into(), Ok(dib24())));
+    let alternate = run(&mut api);
+    assert_eq!(alternate.formats.len(), 2);
+    assert!(alternate.omitted_formats.is_empty());
+    let mut fake = alternate;
+    fake.omitted_formats.push("unsupported:CF_DIB".into());
+    assert!(decode_snapshot(&serde_json::to_vec(&fake).unwrap(), &request()).is_err());
+
+    api.formats.truncate(2);
+    api.formats.push((0xc011, "PNG".into(), Ok(vec![0])));
+    assert_eq!(run(&mut api).reason, Some(CaptureReason::InvalidPayload));
+    api.formats.truncate(2);
+    for bad in [0x000003fdu32, 0x000007ff, 0] {
+        let mut broken = bytes.clone();
+        broken[48..52].copy_from_slice(&bad.to_le_bytes());
+        api.formats[1].2 = Ok(broken);
+        assert_eq!(run(&mut api).reason, Some(CaptureReason::InvalidPayload));
+    }
+    bytes.pop();
+    api.formats[1].2 = Ok(bytes);
+    assert_eq!(run(&mut api).reason, Some(CaptureReason::InvalidPayload));
+}
+
+#[test]
+fn dib_true_color_optimization_table_precedes_pixels_and_follows_masks() {
+    for (bits, compression, masks, pixel) in [
+        (16, 0, vec![], [0, 0x7c, 0, 0]),
+        (16, 3, vec![0xf800u32, 0x07e0, 0x1f], [0, 0xf8, 0, 0]),
+        (24, 0, vec![], [0, 0, 255, 0]),
+        (32, 0, vec![], [0, 0, 255, 0]),
+        (32, 3, vec![0xffu32, 0xff00, 0xff0000], [255, 0, 0, 0]),
+    ] {
+        for header in [40usize, 108, 124] {
+            let mut bytes = vec![0u8; header];
+            bytes[0] = header as u8;
+            bytes[4] = 1;
+            bytes[8] = 1;
+            bytes[12] = 1;
+            bytes[14] = bits;
+            bytes[16] = compression;
+            bytes[20] = 4;
+            bytes[32] = 2;
+            bytes[36] = 1;
+            for (i, mask) in masks.iter().enumerate() {
+                if header == 40 { bytes.extend_from_slice(&mask.to_le_bytes()); }
+                else { bytes[40 + 4 * i..44 + 4 * i].copy_from_slice(&mask.to_le_bytes()); }
+            }
+            // A blue then a green RGBQUAD. The actual pixel is red.
+            bytes.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0]);
+            bytes.extend_from_slice(&pixel);
+            check_dib_pixel(bytes.clone(), [255, 0, 0, 255]);
+            for (used, important, trim) in [(2u32, 1u32, 1), (2, 1, 5), (3, 1, 0),
+                (2, 3, 0), (u32::MAX, 0, 0), (0x40000000, 0, 0)] {
+                let mut bad = bytes[..bytes.len() - trim].to_vec();
+                bad[32..36].copy_from_slice(&used.to_le_bytes());
+                bad[36..40].copy_from_slice(&important.to_le_bytes());
+                let mut api = Api::new();
+                api.formats.push((8, "CF_DIB".into(), Ok(bad)));
+                let result = run(&mut api);
+                assert_eq!(result.reason, Some(CaptureReason::InvalidPayload));
+                assert!(result.formats.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn dib_v5_rgb_ignores_reverse_color_masks_independently_of_alpha() {
+    for (compression, alpha, expected) in [
+        (0, 0xff000000u32, [255, 0, 0, 128]),
+        (0, 0, [255, 0, 0, 255]),
+        (3, 0xff000000, [0, 0, 255, 128]),
+    ] {
+        let mut bytes = dibv5();
+        bytes[16] = compression;
+        bytes[40..44].copy_from_slice(&0xffu32.to_le_bytes());
+        bytes[48..52].copy_from_slice(&0xff0000u32.to_le_bytes());
+        bytes[52..56].copy_from_slice(&alpha.to_le_bytes());
+        bytes[124..128].copy_from_slice(&[0, 0, 255, 128]);
+        check_dib_pixel(bytes, expected);
+    }
+}

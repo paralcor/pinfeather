@@ -8,9 +8,9 @@ pub struct WindowsClipboard { opened: bool, registered:Option<RegisteredFormats>
 /// Runtime identifiers, not the spelling returned by an arbitrary producer.
 pub struct RegisteredFormats(Vec<(u32,&'static str)>);
 impl RegisteredFormats {
-    pub fn id_for(&self,name:&str)->Option<u32>{if name=="CF_UNICODETEXT"{Some(13)}else{self.0.iter().find(|(_,n)|*n==name).map(|(id,_)|*id)}}
+    pub fn id_for(&self,name:&str)->Option<u32>{self.0.iter().find(|(_,n)|*n==name).map(|(id,_)|*id)}
     pub fn register(mut register:impl FnMut(&str)->u32)->Result<Self,CaptureReason>{
-        let mut formats=Vec::new();
+        let mut formats=vec![(13, "CF_UNICODETEXT"), (8, "CF_DIB"), (17, "CF_DIBV5")];
         for name in ["HTML Format","PNG",EXCLUDE,HISTORY,CLOUD,IGNORE,INTERNAL] {
             let id=register(name);
             if !(0xc000..=0xffff).contains(&id)||formats.iter().any(|(key,_)|*key==id){return Err(CaptureReason::ReadFailed);}
@@ -18,7 +18,7 @@ impl RegisteredFormats {
         }
         Ok(Self(formats))
     }
-    pub fn canonical_name(&self,id:u32)->Option<&'static str>{if id==13 {Some("CF_UNICODETEXT")}else{self.0.iter().find(|(key,_)|*key==id).map(|(_,name)|*name)}}
+    pub fn canonical_name(&self,id:u32)->Option<&'static str>{self.0.iter().find(|(key,_)|*key==id).map(|(_,name)|*name)}
 }
 
 pub struct WindowsWriter {formats:RegisteredFormats,opened:bool}
@@ -233,7 +233,9 @@ impl ClipboardApi for WindowsClipboard {
                 let mut name=[0u16;257];let len=unsafe{GetClipboardFormatNameW(id,name.as_mut_ptr(),name.len() as i32)};
                 if len<=0 || len>256{return Err(CaptureReason::ReadFailed);}
                 let name=String::from_utf16(&name[..len as usize]).map_err(|_|CaptureReason::ReadFailed)?;
-                if name=="CF_UNICODETEXT" {"registered:CF_UNICODETEXT".into()}else{name}
+                if matches!(name.as_str(), "CF_UNICODETEXT" | "CF_DIB" | "CF_DIBV5" | "win32:8" | "win32:17") {
+                    format!("registered:{name}")
+                } else { name }
             }else{format!("win32:{id}")};
             result.push((id,name));
         }
@@ -248,9 +250,15 @@ impl ClipboardApi for WindowsClipboard {
             // A zero-sized HGLOBAL can also be a failed/invalid handle.
             if size==0 {return Err(CaptureReason::ReadFailed);}
             let ptr=GlobalLock(handle);if ptr.is_null(){return Err(CaptureReason::ReadFailed);}
-            let data=std::slice::from_raw_parts(ptr as *const u8,size).to_vec();
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, size);
+            let data = if matches!(id, 8 | 17) {
+                crate::png_clip::dib::copy_packed(bytes, id == 17)
+                    .ok_or(CaptureReason::InvalidPayload)
+            } else {
+                Ok(bytes.to_vec())
+            };
             GlobalUnlock(handle);
-            Ok(data)
+            data
         }
     }
 }
