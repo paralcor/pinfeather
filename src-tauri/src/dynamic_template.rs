@@ -211,8 +211,10 @@ fn extract(
         .ok_or_else(denied)?;
     let words: Vec<u16> = text
         .data
-        .chunks_exact(2)
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u16::from_le_bytes(*p))
         .take_while(|word| *word != 0)
         .collect();
     let body = String::from_utf16(&words).map_err(|_| denied())?;

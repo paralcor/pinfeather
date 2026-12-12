@@ -196,95 +196,6 @@ impl Filters {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expired_search_is_discarded_before_start_or_mid_scan_without_poisoning_writes() {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-        let mut store = Store::open_in_memory().unwrap();
-        // Plenty of valid rows for more than one SQLite progress callback.
-        for i in 0..80 {
-            store
-                .insert(&crate::store::Snapshot {
-                    capture_id: format!("item-{i}"),
-                    captured_at_ms: i,
-                    source_process: None,
-                    source_confidence: crate::store::SourceConfidence::Unknown,
-                    omitted_formats: vec![],
-                    payloads: vec![crate::store::Payload {
-                        format_name: "CF_UNICODETEXT".into(),
-                        data: vec![65, 0, 0, 0],
-                    }],
-                })
-                .unwrap();
-        }
-        let req =
-            parse_list_clips_request(&serde_json::json!({"request_id":"1","query":"missing"}))
-                .unwrap();
-        let expired = || true;
-        let err = store
-            .search_while_current(&req, &Filters::default(), expired)
-            .unwrap_err();
-        assert_eq!(err.code, crate::contracts::ErrorCode::Timeout);
-        // Independently count visited rows. A timeout only checked after a
-        // complete scan would otherwise look like a successful interruption.
-        let visits = Arc::new(AtomicUsize::new(0));
-        let rows = visits.clone();
-        store
-            .conn
-            .create_scalar_function("pf_all", -1, FunctionFlags::SQLITE_UTF8, move |_| {
-                rows.fetch_add(1, Ordering::Relaxed);
-                Ok(false)
-            })
-            .unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let count = calls.clone();
-        let err = store
-            .search_while_current(&req, &Filters::default(), move || {
-                count.fetch_add(1, Ordering::SeqCst) >= 2
-            })
-            .unwrap_err();
-        assert_eq!(err.code, crate::contracts::ErrorCode::Timeout);
-        let total = calls.load(Ordering::SeqCst);
-        assert!(total >= 3);
-        let interrupted = visits.swap(0, Ordering::Relaxed);
-        assert!((1..80).contains(&interrupted), "visited {interrupted} rows");
-        assert!(store.conn.is_autocommit());
-        assert!(store.set_favorite(1, true, 10).unwrap().0);
-        assert_eq!(store.usage().unwrap().favorites, 1);
-        assert!(store.list_recent(&req).unwrap().summaries.is_empty());
-        assert_eq!(visits.load(Ordering::Relaxed), 80);
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            total,
-            "no callback leaks into later reads or writes"
-        );
-    }
-
-    #[test]
-    fn connection_local_matching_rejects_views_and_preserves_binary_unicode() {
-        let db = Store::open_in_memory().unwrap();
-        let conn = &db.conn;
-        let query = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, bool>(0));
-        assert!(query("SELECT pf_all('A甲é😄',1,'a','甲','é😄')").unwrap());
-        assert!(!query("SELECT pf_all('A甲é😄',1,'a','甲','É😄')").unwrap());
-        assert!(query("SELECT pf_any('x_%',0,'ABC','_%')").unwrap());
-        assert!(!query("SELECT pf_any(NULL,0,'甲')").unwrap());
-        assert!(query("SELECT pf_any(1,0,'甲')").is_err());
-        assert!(query("SELECT pf_all('a',1)").is_err());
-        assert!(query("SELECT pf_all(CAST(x'80' AS TEXT),1,'a')").is_err());
-        conn.execute_batch("CREATE VIEW unsafe_filter AS SELECT pf_any('x',0,'x')")
-            .unwrap();
-        assert!(query("SELECT * FROM unsafe_filter").is_err());
-        assert!(query("SELECT pf_any('x',0,'x')").unwrap());
-    }
-}
-
 impl Store {
     pub(crate) fn search_while_current(
         &self,
@@ -304,8 +215,7 @@ impl Store {
         let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
         // Only the storage thread uses this connection. Disarm before commit or
         // rollback, even if SQLite interrupted a statement or validation failed.
-        let check = expired.clone();
-        tx.progress_handler(128, Some(move || check()))
+        tx.progress_handler(128, Some(expired.clone()))
             .map_err(sql_error)?;
         let page = Self::read_page(&tx, request, filters);
         tx.progress_handler(0, None::<fn() -> bool>)
@@ -444,5 +354,94 @@ impl Store {
         }
         parse_list_clips_result(&serde_json::to_value(&result).map_err(|_| unavailable())?)
             .map_err(|_| unavailable())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_search_is_discarded_before_start_or_mid_scan_without_poisoning_writes() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        // Plenty of valid rows for more than one SQLite progress callback.
+        for i in 0..80 {
+            store
+                .insert(&crate::store::Snapshot {
+                    capture_id: format!("item-{i}"),
+                    captured_at_ms: i,
+                    source_process: None,
+                    source_confidence: crate::store::SourceConfidence::Unknown,
+                    omitted_formats: vec![],
+                    payloads: vec![crate::store::Payload {
+                        format_name: "CF_UNICODETEXT".into(),
+                        data: vec![65, 0, 0, 0],
+                    }],
+                })
+                .unwrap();
+        }
+        let req =
+            parse_list_clips_request(&serde_json::json!({"request_id":"1","query":"missing"}))
+                .unwrap();
+        let expired = || true;
+        let err = store
+            .search_while_current(&req, &Filters::default(), expired)
+            .unwrap_err();
+        assert_eq!(err.code, crate::contracts::ErrorCode::Timeout);
+        // Independently count visited rows. A timeout only checked after a
+        // complete scan would otherwise look like a successful interruption.
+        let visits = Arc::new(AtomicUsize::new(0));
+        let rows = visits.clone();
+        store
+            .conn
+            .create_scalar_function("pf_all", -1, FunctionFlags::SQLITE_UTF8, move |_| {
+                rows.fetch_add(1, Ordering::Relaxed);
+                Ok(false)
+            })
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let err = store
+            .search_while_current(&req, &Filters::default(), move || {
+                count.fetch_add(1, Ordering::SeqCst) >= 2
+            })
+            .unwrap_err();
+        assert_eq!(err.code, crate::contracts::ErrorCode::Timeout);
+        let total = calls.load(Ordering::SeqCst);
+        assert!(total >= 3);
+        let interrupted = visits.swap(0, Ordering::Relaxed);
+        assert!((1..80).contains(&interrupted), "visited {interrupted} rows");
+        assert!(store.conn.is_autocommit());
+        assert!(store.set_favorite(1, true, 10).unwrap().0);
+        assert_eq!(store.usage().unwrap().favorites, 1);
+        assert!(store.list_recent(&req).unwrap().summaries.is_empty());
+        assert_eq!(visits.load(Ordering::Relaxed), 80);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            total,
+            "no callback leaks into later reads or writes"
+        );
+    }
+
+    #[test]
+    fn connection_local_matching_rejects_views_and_preserves_binary_unicode() {
+        let db = Store::open_in_memory().unwrap();
+        let conn = &db.conn;
+        let query = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, bool>(0));
+        assert!(query("SELECT pf_all('A甲é😄',1,'a','甲','é😄')").unwrap());
+        assert!(!query("SELECT pf_all('A甲é😄',1,'a','甲','É😄')").unwrap());
+        assert!(query("SELECT pf_any('x_%',0,'ABC','_%')").unwrap());
+        assert!(!query("SELECT pf_any(NULL,0,'甲')").unwrap());
+        assert!(query("SELECT pf_any(1,0,'甲')").is_err());
+        assert!(query("SELECT pf_all('a',1)").is_err());
+        assert!(query("SELECT pf_all(CAST(x'80' AS TEXT),1,'a')").is_err());
+        conn.execute_batch("CREATE VIEW unsafe_filter AS SELECT pf_any('x',0,'x')")
+            .unwrap();
+        assert!(query("SELECT * FROM unsafe_filter").is_err());
+        assert!(query("SELECT pf_any('x',0,'x')").unwrap());
     }
 }

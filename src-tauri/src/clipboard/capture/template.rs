@@ -41,7 +41,7 @@ pub(in crate::clipboard) fn capture_template(
         let outcome = if response.sequence_locked != request.expected_sequence {
             Err(CaptureReason::SequenceChanged)
         } else {
-            read_text(request, api, &expired)
+            read_text(request, api, expired)
         };
         response.sequence_after = api.sequence();
         if api.close().is_err() {

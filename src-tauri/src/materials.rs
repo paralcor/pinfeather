@@ -140,14 +140,33 @@ impl HostRuntime {
         Ok(result)
     }
 
-    pub(super) fn copy_before(&self, text: &str, expires: Option<Instant>, policy_epoch: Option<i64>) -> ContractResult<()> {
-        let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    pub(super) fn copy_before(
+        &self,
+        text: &str,
+        expires: Option<Instant>,
+        policy_epoch: Option<i64>,
+    ) -> ContractResult<()> {
+        let bytes: Vec<u8> = text
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
         if bytes.len() > MAX_TEXT_FORMAT_BYTES {
-            return Err(ContractError::new(ErrorCode::CapacityExceeded, "clipboard text too large"));
+            return Err(ContractError::new(
+                ErrorCode::CapacityExceeded,
+                "clipboard text too large",
+            ));
         }
         let budget = Instant::now() + COPY_BUDGET;
         let deadline = expires.map_or(budget, |at| at.min(budget));
-        let rx = self.queue_copy(CopySource::Material { data: bytes, policy_epoch }, deadline)
+        let rx = self
+            .queue_copy(
+                CopySource::Material {
+                    data: bytes,
+                    policy_epoch,
+                },
+                deadline,
+            )
             .map_err(|e| e.error)?;
         wait_for_copy(rx, COPY_BUDGET).map_err(|failure| copy_error(failure, deadline, expires))?;
         Ok(())
@@ -166,9 +185,14 @@ impl HostRuntime {
 fn copy_error(failure: CopyFailure, deadline: Instant, expires: Option<Instant>) -> ContractError {
     if failure.may_have_written {
         ContractError::new(ErrorCode::Timeout, "copy outcome unknown")
-    } else if failure.error.code == ErrorCode::Timeout && Some(deadline) == expires && Instant::now() >= deadline {
+    } else if failure.error.code == ErrorCode::Timeout
+        && Some(deadline) == expires
+        && Instant::now() >= deadline
+    {
         ContractError::new(ErrorCode::TargetChanged, "preview expired before copy")
-    } else { failure.error }
+    } else {
+        failure.error
+    }
 }
 
 #[test]
@@ -176,8 +200,14 @@ fn an_ordinary_material_copy_timeout_is_not_a_stale_preview() {
     let now = Instant::now();
     let timeout = || CopyFailure::from(ContractError::new(ErrorCode::Timeout, "expired"));
     assert_eq!(copy_error(timeout(), now, None).code, ErrorCode::Timeout);
-    assert_eq!(copy_error(timeout(), now, Some(now + COPY_BUDGET)).code, ErrorCode::Timeout);
-    assert_eq!(copy_error(timeout(), now, Some(now)).code, ErrorCode::TargetChanged);
+    assert_eq!(
+        copy_error(timeout(), now, Some(now + COPY_BUDGET)).code,
+        ErrorCode::Timeout
+    );
+    assert_eq!(
+        copy_error(timeout(), now, Some(now)).code,
+        ErrorCode::TargetChanged
+    );
     let mut unknown = timeout();
     unknown.may_have_written = true;
     assert_eq!(copy_error(unknown, now, Some(now)).code, ErrorCode::Timeout);

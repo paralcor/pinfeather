@@ -47,9 +47,10 @@ fn parts<'a>(
         if literal.contains("}}")
             || key.is_empty()
             || key.chars().count() > 40
-            || !builtin(key) && !key.chars().all(|c| {
-                c.is_ascii_alphanumeric() || c == '_' || ('\u{4e00}'..='\u{9fff}').contains(&c)
-            })
+            || !builtin(key)
+                && !key.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || c == '_' || ('\u{4e00}'..='\u{9fff}').contains(&c)
+                })
         {
             return Err(invalid());
         }
@@ -143,7 +144,10 @@ pub(crate) fn render_snapshot<'a>(
             Some(MATERIAL) => append(&mut out, &material),
             Some("@date") => append(&mut out, snapshot.ok_or_else(invalid)?.date),
             Some("@time") => append(&mut out, snapshot.ok_or_else(invalid)?.time),
-            Some("@clipboard") => append(&mut out, snapshot.and_then(|s| s.clipboard).ok_or_else(invalid)?),
+            Some("@clipboard") => append(
+                &mut out,
+                snapshot.and_then(|s| s.clipboard).ok_or_else(invalid)?,
+            ),
             Some(name) => {
                 used.insert(name);
                 append(&mut out, params.get(name).ok_or_else(invalid)?)
@@ -186,14 +190,32 @@ mod tests {
         assert!(validate_template(body).is_ok());
         assert!(render(["text"], Some(body), &Params::new()).is_err());
         assert_eq!(dynamic_slots(body).unwrap(), Some(true));
-        let captured = Snapshot { date:"2026-12-12", time:"09:07:04", clipboard:Some("{{@time}}") };
-        assert_eq!(render_snapshot(["text"],Some(body),&Params::new(),Some(&captured)).unwrap(),
-            "2026-12-12 09:07:04 {{@time}} {{@time}} text");
-        assert!(render_snapshot(["x"],Some(body),&Params::from([("@date".into(),"override".into())]),Some(&captured)).is_err());
+        let captured = Snapshot {
+            date: "2026-12-12",
+            time: "09:07:04",
+            clipboard: Some("{{@time}}"),
+        };
+        assert_eq!(
+            render_snapshot(["text"], Some(body), &Params::new(), Some(&captured)).unwrap(),
+            "2026-12-12 09:07:04 {{@time}} {{@time}} text"
+        );
+        assert!(render_snapshot(
+            ["x"],
+            Some(body),
+            &Params::from([("@date".into(), "override".into())]),
+            Some(&captured)
+        )
+        .is_err());
         assert!(validate_template("{{@file}} {{材料}}").is_err());
         assert!(validate_template("{{@date}}").is_err());
-        let params = Params::from([("date".into(),"manual".into()),("clipboard".into(),"literal".into())]);
-        assert_eq!(render(["M"],Some("{{date}} {{clipboard}} {{材料}}"),&params).unwrap(),"manual literal M");
+        let params = Params::from([
+            ("date".into(), "manual".into()),
+            ("clipboard".into(), "literal".into()),
+        ]);
+        assert_eq!(
+            render(["M"], Some("{{date}} {{clipboard}} {{材料}}"), &params).unwrap(),
+            "manual literal M"
+        );
     }
 
     #[test]

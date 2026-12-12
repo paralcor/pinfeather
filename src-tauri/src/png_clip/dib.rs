@@ -1,7 +1,10 @@
 //! Packed Win32 bitmaps are transient. Only PNG crosses the worker boundary.
 use std::io::{self, Write};
 
-use super::{decode, invalid_png, pixel_rgba, ContractResult, MAX_DECODE_BYTES, MAX_PIXELS, MAX_PNG_BYTES, MAX_SIDE};
+use super::{
+    decode, invalid_png, pixel_rgba, ContractResult, MAX_DECODE_BYTES, MAX_PIXELS, MAX_PNG_BYTES,
+    MAX_SIDE,
+};
 
 const INFO: usize = 40;
 const V4: usize = 108;
@@ -10,14 +13,23 @@ pub(crate) const MAX_DIB_BYTES: usize = MAX_DECODE_BYTES + V5 + 15; // HGLOBAL a
 
 enum Layout<'a> {
     UnsupportedMasks,
-    Indexed { bits: usize, palette: &'a [u8] },
-    Rgb16 { green_bits: u32 },
-    TrueColor { step: usize, rgb: [usize; 3], alpha: bool },
+    Indexed {
+        bits: usize,
+        palette: &'a [u8],
+    },
+    Rgb16 {
+        green_bits: u32,
+    },
+    TrueColor {
+        step: usize,
+        rgb: [usize; 3],
+        alpha: bool,
+    },
 }
 
 impl Layout<'_> {
     fn convert(&self, source: &[u8], row: &mut [u8]) -> Option<()> {
-        let dst = row.chunks_exact_mut(4);
+        let dst = row.as_chunks_mut::<4>().0.iter_mut();
         match *self {
             Self::UnsupportedMasks => return None,
             Self::Indexed { bits, palette } => {
@@ -31,19 +43,29 @@ impl Layout<'_> {
             }
             Self::Rgb16 { green_bits } => {
                 let green_mask = (1 << green_bits) - 1;
-                for (pixel, bytes) in dst.zip(source.chunks_exact(2)) {
-                    let value = u16::from_le_bytes([bytes[0], bytes[1]]);
+                for (pixel, bytes) in dst.zip(source.as_chunks::<2>().0) {
+                    let value = u16::from_le_bytes(*bytes);
                     let scale = |n: u16, max: u16| ((n * 255 + max / 2) / max) as u8;
                     pixel.copy_from_slice(&[
                         scale((value >> (5 + green_bits)) & 31, 31),
                         scale((value >> 5) & green_mask, green_mask),
-                        scale(value & 31, 31), 255,
+                        scale(value & 31, 31),
+                        255,
                     ]);
                 }
             }
-            Self::TrueColor { step, rgb: [r, g, b], alpha } => {
+            Self::TrueColor {
+                step,
+                rgb: [r, g, b],
+                alpha,
+            } => {
                 for (pixel, src) in dst.zip(source.chunks_exact(step)) {
-                    pixel.copy_from_slice(&[src[r], src[g], src[b], if alpha { src[3] } else { 255 }]);
+                    pixel.copy_from_slice(&[
+                        src[r],
+                        src[g],
+                        src[b],
+                        if alpha { src[3] } else { 255 },
+                    ]);
                 }
             }
         }
@@ -66,17 +88,23 @@ struct Bitmap<'a> {
 fn valid_masks(bits: usize, masks: [u32; 3], alpha: u32) -> bool {
     let mut assigned = 0;
     for mask in masks.into_iter().chain((alpha != 0).then_some(alpha)) {
-        if mask == 0 || (bits == 16 && mask > 0xffff) || mask & assigned != 0 { return false; }
+        if mask == 0 || (bits == 16 && mask > 0xffff) || mask & assigned != 0 {
+            return false;
+        }
         let run = mask >> mask.trailing_zeros();
-        if run & run.wrapping_add(1) != 0 { return false; }
+        if run & run.wrapping_add(1) != 0 {
+            return false;
+        }
         assigned |= mask;
     }
     true
 }
 
 fn parse(bytes: &[u8], require_v5: bool) -> Option<Bitmap<'_>> {
-    if !(INFO..=MAX_DIB_BYTES).contains(&bytes.len()) { return None; }
-    let word = |i: usize| u32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
+    if !(INFO..=MAX_DIB_BYTES).contains(&bytes.len()) {
+        return None;
+    }
+    let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
     let header = word(0) as usize;
     if !matches!(header, INFO | V4 | V5) || header > bytes.len() || (require_v5 && header != V5) {
         return None;
@@ -84,17 +112,27 @@ fn parse(bytes: &[u8], require_v5: bool) -> Option<Bitmap<'_>> {
     let width = word(4);
     let signed_height = word(8) as i32;
     let height = signed_height.unsigned_abs();
-    if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height)
-        || u64::from(width) * u64::from(height) > MAX_PIXELS {
+    if !(1..=MAX_SIDE).contains(&width)
+        || !(1..=MAX_SIDE).contains(&height)
+        || u64::from(width) * u64::from(height) > MAX_PIXELS
+    {
         return None;
     }
     let planes_and_bits = word(12);
-    if planes_and_bits as u16 != 1 { return None; }
+    if planes_and_bits as u16 != 1 {
+        return None;
+    }
     // No linked or embedded color profiles.
-    if header >= V4 && !matches!(word(56), 0 | 0x73524742 | 0x57696e20) { return None; }
+    if header >= V4 && !matches!(word(56), 0 | 0x73524742 | 0x57696e20) {
+        return None;
+    }
     // Accept the four Win32 rendering intents and zero (unspecified).
-    if header == V5 && (!matches!(word(108), 0 | 1 | 2 | 4 | 8)
-        || word(112) != 0 || word(116) != 0 || word(120) != 0) {
+    if header == V5
+        && (!matches!(word(108), 0 | 1 | 2 | 4 | 8)
+            || word(112) != 0
+            || word(116) != 0
+            || word(120) != 0)
+    {
         return None;
     }
 
@@ -104,7 +142,9 @@ fn parse(bytes: &[u8], require_v5: bool) -> Option<Bitmap<'_>> {
     let used = word(32) as usize;
     let important = word(36) as usize;
     let alpha = if header >= V4 { word(52) } else { 0 };
-    if compression != 3 && alpha != 0 && (bits != 32 || alpha != 0xff000000) { return None; }
+    if compression != 3 && alpha != 0 && (bits != 32 || alpha != 0xff000000) {
+        return None;
+    }
 
     // BI_BITFIELDS stores three DWORDs after INFO, inline masks in V4/V5.
     let masks = if compression == 3 && header == INFO {
@@ -119,9 +159,14 @@ fn parse(bytes: &[u8], require_v5: bool) -> Option<Bitmap<'_>> {
     let layout = match (bits, compression) {
         (1 | 4 | 8, 0) => {
             let colors = if used == 0 { 1 << bits } else { used };
-            if colors > 1 << bits || important > colors { return None; }
+            if colors > 1 << bits || important > colors {
+                return None;
+            }
             offset += colors * 4;
-            Layout::Indexed { bits, palette: bytes.get(header..offset)? }
+            Layout::Indexed {
+                bits,
+                palette: bytes.get(header..offset)?,
+            }
         }
         (16, 0) => Layout::Rgb16 { green_bits: 5 },
         (16, 3) => match masks {
@@ -130,12 +175,24 @@ fn parse(bytes: &[u8], require_v5: bool) -> Option<Bitmap<'_>> {
             _ if valid_masks(bits, masks, alpha) => Layout::UnsupportedMasks,
             _ => return None,
         },
-        (24, 0) => Layout::TrueColor { step: 3, rgb: [2, 1, 0], alpha: false },
+        (24, 0) => Layout::TrueColor {
+            step: 3,
+            rgb: [2, 1, 0],
+            alpha: false,
+        },
         // BI_RGB bytes are BGR, even if a V4/V5 header has stale RGB masks.
         // Honor an explicit alpha byte independently of the color masks.
-        (32, 0) => Layout::TrueColor { step: 4, rgb: [2, 1, 0], alpha: alpha != 0 },
+        (32, 0) => Layout::TrueColor {
+            step: 4,
+            rgb: [2, 1, 0],
+            alpha: alpha != 0,
+        },
         (32, 3) => {
-            let color = |rgb| Layout::TrueColor { step: 4, rgb, alpha: alpha != 0 };
+            let color = |rgb| Layout::TrueColor {
+                step: 4,
+                rgb,
+                alpha: alpha != 0,
+            };
             match masks {
                 [0xff0000, 0xff00, 0xff] if matches!(alpha, 0 | 0xff000000) => color([2, 1, 0]),
                 [0xff, 0xff00, 0xff0000] if matches!(alpha, 0 | 0xff000000) => color([0, 1, 2]),
@@ -149,17 +206,26 @@ fn parse(bytes: &[u8], require_v5: bool) -> Option<Bitmap<'_>> {
     // It contributes to the pixel offset, never to the row length or pixel values.
     let prefix = bytes.get(..offset)?;
     if bits >= 16 {
-        if important > used || used as u64 > (1u64 << bits) { return None; }
+        if important > used || used as u64 > (1u64 << bits) {
+            return None;
+        }
         offset = offset.checked_add(used.checked_mul(4)?)?;
     }
     // The dimension and pixel caps above bound all row arithmetic, including padding.
     let stride = (width as usize * bits).div_ceil(32) * 4;
     let len = stride * height as usize;
-    if word(20) != 0 && word(20) as usize != len { return None; }
+    if word(20) != 0 && word(20) as usize != len {
+        return None;
+    }
     let pixels = bytes.get(offset..offset.checked_add(len)?)?;
     Some(Bitmap {
-        width, height, top_down: signed_height < 0, stride, layout,
-        pixels, prefix,
+        width,
+        height,
+        top_down: signed_height < 0,
+        stride,
+        layout,
+        pixels,
+        prefix,
     })
 }
 
@@ -168,7 +234,8 @@ fn parse(bytes: &[u8], require_v5: bool) -> Option<Bitmap<'_>> {
 pub(crate) fn copy_packed(bytes: &[u8], require_v5: bool) -> Option<Vec<u8>> {
     let image = parse(bytes, require_v5)?;
     let mut copy = Vec::new();
-    copy.try_reserve_exact(image.prefix.len() + image.pixels.len()).ok()?;
+    copy.try_reserve_exact(image.prefix.len() + image.pixels.len())
+        .ok()?;
     copy.extend_from_slice(image.prefix);
     if !matches!(image.layout, Layout::Indexed { .. }) {
         copy[32..40].fill(0);
@@ -189,12 +256,16 @@ impl Write for PngOutput {
         if needed > self.0.capacity() {
             // Vec's default doubling can exceed the payload cap on the final chunk.
             let capacity = needed.next_power_of_two().min(MAX_PNG_BYTES);
-            self.0.try_reserve_exact(capacity - self.0.len()).map_err(io::Error::other)?;
+            self.0
+                .try_reserve_exact(capacity - self.0.len())
+                .map_err(io::Error::other)?;
         }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) enum Conversion {
@@ -204,7 +275,9 @@ pub(crate) enum Conversion {
 
 pub(crate) fn to_png(bytes: &[u8], require_v5: bool) -> Option<Conversion> {
     let image = parse(bytes, require_v5)?;
-    if matches!(image.layout, Layout::UnsupportedMasks) { return Some(Conversion::Unsupported); }
+    if matches!(image.layout, Layout::UnsupportedMasks) {
+        return Some(Conversion::Unsupported);
+    }
     let mut out = PngOutput::default();
     let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
     encoder.set_color(png::ColorType::Rgba);
@@ -214,7 +287,11 @@ pub(crate) fn to_png(bytes: &[u8], require_v5: bool) -> Option<Conversion> {
     // Stream one scanline at a time: the input can already occupy 64 MiB.
     let mut row = vec![0; image.width as usize * 4];
     for y in 0..image.height {
-        let source_y = if image.top_down { y } else { image.height - 1 - y };
+        let source_y = if image.top_down {
+            y
+        } else {
+            image.height - 1 - y
+        };
         let start = source_y as usize * image.stride;
         let source = &image.pixels[start..start + image.stride];
         image.layout.convert(source, &mut row)?;
@@ -232,7 +309,8 @@ pub(crate) fn from_png(data: &[u8]) -> ContractResult<Vec<u8>> {
     decode(data, |frame, pixels| {
         let stride = (frame.width as usize * 3).next_multiple_of(4);
         let size = stride * frame.height as usize;
-        dib.try_reserve_exact(INFO + size).map_err(|_| invalid_png())?;
+        dib.try_reserve_exact(INFO + size)
+            .map_err(|_| invalid_png())?;
         dib.resize(INFO + size, 0);
         dib[..4].copy_from_slice(&(INFO as u32).to_le_bytes());
         dib[4..8].copy_from_slice(&frame.width.to_le_bytes());
@@ -241,8 +319,14 @@ pub(crate) fn from_png(data: &[u8]) -> ContractResult<Vec<u8>> {
         dib[14..16].copy_from_slice(&24u16.to_le_bytes());
         dib[20..24].copy_from_slice(&(size as u32).to_le_bytes());
         let channels = frame.color_type.samples();
-        for (src, dst) in pixels.chunks_exact(frame.line_size).zip(dib[INFO..].rchunks_exact_mut(stride)) {
-            for (pixel, bgr) in src.chunks_exact(channels).zip(dst.chunks_exact_mut(3)) {
+        for (src, dst) in pixels
+            .chunks_exact(frame.line_size)
+            .zip(dib[INFO..].rchunks_exact_mut(stride))
+        {
+            for (pixel, bgr) in src
+                .chunks_exact(channels)
+                .zip(dst.as_chunks_mut::<3>().0.iter_mut())
+            {
                 let [r, g, b, a] = pixel_rgba(frame.color_type, pixel)?;
                 bgr.copy_from_slice(&[b, g, r].map(|c| {
                     let alpha = u32::from(a);
@@ -283,13 +367,16 @@ mod tests {
         bytes[12] = 1;
         bytes[14] = 24;
         let mut state = 1u32;
-        for chunk in bytes[INFO..].chunks_exact_mut(4) {
+        for chunk in bytes[INFO..].as_chunks_mut::<4>().0 {
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
             chunk.copy_from_slice(&state.to_le_bytes());
         }
-        assert_eq!(copy_packed(&bytes, false).map(|data| data.len()), Some(bytes.len()));
+        assert_eq!(
+            copy_packed(&bytes, false).map(|data| data.len()),
+            Some(bytes.len())
+        );
         assert!(to_png(&bytes, false).is_none());
     }
 
@@ -311,12 +398,18 @@ mod tests {
             bytes.extend(pixel);
             let expected = bytes.len();
             bytes.extend([0xee; 8]);
-            assert_eq!(copy_packed(&bytes, false).map(|data| data.len()), Some(expected));
-            let Some(Conversion::Png(png)) = to_png(&bytes, false) else { panic!("expected PNG"); };
+            assert_eq!(
+                copy_packed(&bytes, false).map(|data| data.len()),
+                Some(expected)
+            );
+            let Some(Conversion::Png(png)) = to_png(&bytes, false) else {
+                panic!("expected PNG");
+            };
             decode(&png, |_, data| {
                 assert_eq!(data, [10, 20, 30, 255]);
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
         }
     }
 
@@ -329,7 +422,11 @@ mod tests {
         bytes[12] = 1;
         bytes[14] = 16;
         bytes[16] = 3;
-        bytes.extend([0xf800u32, 0x07e0, 0x001f].into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend(
+            [0xf800u32, 0x07e0, 0x001f]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
         let prefix = bytes.clone();
         bytes[32..36].copy_from_slice(&65536u32.to_le_bytes());
         bytes[36] = 1;
@@ -357,7 +454,9 @@ mod tests {
         let mut encoder = png::Encoder::new(&mut png, 1, 2);
         encoder.set_color(png::ColorType::Rgba);
         let mut writer = encoder.write_header().unwrap();
-        writer.write_image_data(&[9, 8, 7, 0, 255, 0, 0, 128]).unwrap();
+        writer
+            .write_image_data(&[9, 8, 7, 0, 255, 0, 0, 128])
+            .unwrap();
         writer.finish().unwrap();
         let dib = from_png(&png).unwrap();
         assert_eq!(copy_packed(&dib, false).map(|data| data.len()), Some(48));
