@@ -1,5 +1,7 @@
 import { LibraryDialog, PngExport, type HistoryPick } from "./LibraryDialog";
 import { HistoryManagement } from "./HistoryManagement";
+import { HistoryList } from "./HistoryList";
+import { AppearanceSettings, useAppearance } from "./Appearance";
 import { nativeManagement, type ManagementRequest } from "./lib/history-management";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
@@ -29,13 +31,12 @@ function HistoryItem({ item, selected, disabled, onSelect, merge, pick }: {
   const text = item.format_names.includes("CF_UNICODETEXT");
   const previewButton = <button type="button" aria-pressed={selected} disabled={disabled} onClick={() => onSelect(item.id)}>{item.kind === "png" ? "查看图片" : "查看正文"}</button>;
   return (
-    <li data-history-id={item.id}>
+    <>
       <p className="preview">{item.preview || (item.kind === "png" ? "已保存 PNG 样本" : "已保存非文本内容")}</p>
       <p className="item-meta">
-        <time dateTime={validTime ? date.toISOString() : undefined}>{validTime ? date.toLocaleString() : "时间超出可显示范围"}</time>
-        <span>{item.format_names.join(" · ")}</span>
-        <span>{Math.ceil(item.payload_bytes / 1024)} KiB</span>
-        {item.favorited && <span>★ 已收藏</span>}
+        {item.favorited && <span className="favorite-mark">★ 已收藏</span>}
+        <time dateTime={validTime ? date.toISOString() : undefined} title={validTime ? date.toLocaleString() : undefined}>{validTime ? date.toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "时间超出可显示范围"}</time>
+        <span>{item.kind === "png" ? "PNG" : item.kind === "link" ? "链接" : "文本"}</span>
         <span>{item.source_confidence === "unknown" ? "来源未知" : "来源已核对"}</span>
       </p>
       {merge ? <div className="history-row-actions">
@@ -51,7 +52,7 @@ function HistoryItem({ item, selected, disabled, onSelect, merge, pick }: {
           {pick.index >= 0 ? `已选 #${pick.index + 1}` : "选入集合"}
         </label>
       </div> : previewButton}
-    </li>
+    </>
   );
 }
 
@@ -178,6 +179,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const [samples, setSamples] = useState<SearchSample[]>([]);
   const timingsTsv = useMemo(() => samples.length ? searchTimingsTsv(samples) : "", [samples]);
   const libraryEnabled = !panel && !readOnlyView && bridge.available && !bridge.measurement;
+  const display = useAppearance(!readOnlyView && bridge.available && !bridge.measurement);
+  const settingsRef = useRef<HTMLHeadingElement>(null);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [selection, setPicks] = useState<HistoryPick[] | { verifyFavorites: string[] }>([]);
   const picks = Array.isArray(selection) ? selection : [];
@@ -239,9 +242,6 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     window.scrollTo({ top: 0, behavior: "instant" });
     titleRef.current?.focus({ preventScroll: true });
   }
-  useLayoutEffect(() => {
-    if (viewportRef.current) viewportRef.current.scrollTop = 0;
-  }, [view.query, view.listRevision]);
   function revealSelection(id: string | null) {
     const viewport = viewportRef.current;
     const row = listRef.current?.querySelector<HTMLElement>(`[data-history-id="${id}"]`);
@@ -451,7 +451,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const favoriteDisabled = !actionsAllowed || (!!panel && !browsing) || view.favoriteBusy ||
     view.loading || !!view.error || status?.state === "stopping" || status?.services.storage !== "ready";
   return (
-    <main className="shell history-shell" onCompositionStartCapture={event => {
+    <main className="shell history-shell" data-panel={panel ? display.appearance.panel : undefined} onCompositionStartCapture={event => {
       if (timeSearch && event.target === searchRef.current) {
         composingQuery.current = true;
         model.cancelSearchTiming();
@@ -527,10 +527,13 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       if (ime || event.repeat || closing) { if (target.closest("button")) event.preventDefault(); event.stopPropagation(); return; }
       if (browsing && (key === "ArrowUp" || key === "ArrowDown") && target.closest(".history-list") !== null) {
         input.invalidate();
-        event.preventDefault(); const index = view.summaries.findIndex(item => item.id === view.selectedId);
+        event.preventDefault();
+        const anchor = target.closest<HTMLElement>("[data-history-id]")?.dataset.historyId ?? view.selectedId;
+        const index = view.summaries.findIndex(item => item.id === anchor);
         const next = index < 0 ? (key === "ArrowDown" ? 0 : view.summaries.length - 1) : Math.max(0, Math.min(view.summaries.length - 1, index + (key === "ArrowDown" ? 1 : -1)));
         if (view.summaries[next]) {
           const id = view.summaries[next].id;
+          if (target !== listRef.current) listRef.current?.focus({ preventScroll: true });
           model.selectClip(id);
           if (id === view.selectedId) revealSelection(id);
         }
@@ -556,6 +559,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           <button type="button" disabled={closing || !panelControl.available || panelState.snapshot?.phase === "stopping" || panelState.snapshot?.phase === "unavailable"} onClick={() => void panelState.open()}>打开快捷面板</button>
           {libraryEnabled && <button type="button" className="library-entry" disabled={mergeEditingDisabled}
             onClick={() => setLibraryOpen(true)}>集合与模板</button>}
+          {!view.hostMissing && <button type="button" onClick={() => settingsRef.current?.focus()}>设置</button>}
           {!readOnlyView && editorControl.available && <NativeEditorAccess control={editorControl} closing={closing} />}
           {panelState.snapshot?.error && <p role="alert">{panelState.snapshot.error}</p>}
           {panelState.error && <p role="alert">{panelState.error}</p>}
@@ -567,7 +571,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         </>}
       </header>
       {view.hostMissing ? <p className="notice" role="status">需要桌面宿主。请从片羽桌面程序打开此界面。</p> : <>
-        <section className="status-card" aria-label="收录状态">
+        <section className="status-card capture-bar" aria-label="收录状态">
           <div className="toolbar"><p role="status" aria-live="polite">{label}</p>
             {!panel && status && <dl className="counts">{historyCount}</dl>}
             {!panel && <button disabled={closing || !status || captureChanging || (!status.capture.user_enabled && settingsBlocked) || (status.state === "stopping" && !retryCapture)} onClick={() => void (retryCapture ? model.toggle() : model.setEnabled(!status?.capture.user_enabled))}>{captureChanging ? "正在更改…" : retryCapture ? "重试保存" : status?.capture.user_enabled ? "暂停收录" : "开始收录"}</button>}
@@ -591,13 +595,20 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             </div>
           </details>}
         </section>
-        {!panel && startupCaptureControl.available && <StartupCaptureSettings control={startupCaptureControl} closing={closing || status?.state === "stopping"} />}
-        {!panel && !readOnlyView && hotkeyControl.available && <HotkeySettings control={hotkeyControl} closing={closing} />}
-        {!panel && <ExclusionSettings control={settingsControl} closing={closing} onApplied={() => void model.refresh(false)} onBlocked={setSettingsBlocked} />}
-        {!panel && <HistoryManagement control={nativeManagement} ready={!closing && !!status && !status.capture.user_enabled && status.queue.items === 0 && status.services.storage === "ready" && !view.copyBusy && !view.loading} items={status?.history.items ?? 0} favorites={status?.history.favorites ?? 0} historyRevision={status?.history.revision ?? "0"} selectedId={view.selectedId} selectedFavorited={selectedItem?.favorited ?? false} onChanged={afterRemoval} onUnconfirmed={afterRemoval} />}
         {view.error && <p className="error" role="alert">{view.error}</p>}
-        <section aria-labelledby="history-heading" aria-busy={view.loading}>
-          <div className="toolbar"><h2 id="history-heading">最近历史</h2><button disabled={!actionsAllowed || view.loading} onClick={() => { if (actionsAllowed) void model.refresh(); }}>刷新</button></div>
+        <div className="history-workspace">
+        <div className="history-column">
+        <section className="history-results" aria-labelledby="history-heading" aria-busy={view.loading}>
+          <div className="toolbar">
+            <h2 id="history-heading">最近历史</h2>
+            {libraryEnabled && <div className="layout-switch" role="group" aria-label="列表样式">
+              <button type="button" aria-pressed={display.appearance.history === "rows"} onClick={() => display.update({ history: "rows" })}>列表</button>
+              <button type="button" aria-pressed={display.appearance.history === "cards"} onClick={() => display.update({ history: "cards" })}>卡片</button>
+            </div>}
+            <button disabled={!actionsAllowed || view.loading} onClick={() => { if (actionsAllowed) void model.refresh(); }}>刷新</button>
+            {libraryEnabled && <AppearanceSettings {...display} />}
+          </div>
+          {display.unsaved && <p role="status">外观更改仅在当前窗口生效。</p>}
           <div className="search-bar">
             <label className="search-label" htmlFor="history-search">搜索历史正文</label>
             <input ref={searchRef} id="history-search" className="search-input" type="search" value={view.query} onChange={event => updateQuery(event.target.value, (event.nativeEvent as InputEvent).isComposing)}
@@ -629,16 +640,27 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             : searching
             ? <p className="notice" role="status">没有匹配的历史正文。</p>
             : status?.services.storage === "ready" && <p className="notice" role="status">暂无历史。开始收录后，在其他应用中复制内容。</p>)}
-          <div ref={viewportRef} className="history-viewport" role="region" aria-label="历史列表滚动区域">
-          <ol ref={listRef} className="history-list" tabIndex={panel ? browsing ? 0 : -1 : undefined} aria-label="历史条目">{view.summaries.map(item => <HistoryItem key={item.id} item={item} selected={view.selectedId === item.id} disabled={!actionsAllowed || view.loading} onSelect={id => panel ? enterBrowse(id) : model.selectClip(id)} merge={panel ? {
+          <HistoryList viewportRef={viewportRef} listRef={listRef} tabIndex={panel ? browsing ? 0 : -1 : undefined}
+            items={view.summaries} selectedId={view.selectedId} query={view.query} revision={view.listRevision}
+            onFirst={panel ? () => {
+              if (!browsing || !enterBrowse(view.summaries[0]?.id)) returnToSearch();
+            } : undefined}
+            disabled={!actionsAllowed || view.loading || status?.state === "stopping"}
+            density={display.appearance.density} layout={panel ? "rows" : display.appearance.history}>
+          {item => <HistoryItem item={item} selected={view.selectedId === item.id} disabled={!actionsAllowed || view.loading} onSelect={id => panel ? enterBrowse(id) : model.selectClip(id)} merge={panel ? {
             index: view.mergeItems.findIndex(row => row.id === item.id), disabled: mergeEditingDisabled || view.loading || !!view.error,
           } : undefined} pick={libraryEnabled ? {
             index: picks.findIndex(p => p.id === item.id),
             disabled: mergeEditingDisabled || view.loading || !!view.error || (picks.length === 100 && !picks.some(p => p.id === item.id)),
             toggle: () => togglePick(item),
-          } : undefined} />)}</ol>
-          </div>
-          {view.cursor && <button disabled={!actionsAllowed || view.loading} onClick={() => { if (actionsAllowed) void model.more(); }}>加载更多</button>}
+          } : undefined} />}
+          </HistoryList>
+          {view.cursor && <button disabled={!actionsAllowed || view.loading} onClick={event => {
+            if (!actionsAllowed || view.loading) return;
+            // Transfer focus before the button is disabled. A late page must not steal it back.
+            if (browsing && document.activeElement === event.currentTarget) listRef.current?.focus({ preventScroll: true });
+            void model.more();
+          }}>加载更多</button>}
         </section>
         {panel && view.mergeItems.length > 0 && <section className="merge-card" aria-labelledby="merge-heading">
           <div className="toolbar">
@@ -673,6 +695,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         </section>}
         {panel && view.mergeError && <p className="error" role="alert">{view.mergeError}</p>}
         {panel && view.mergeCopyMessage && <p className="notice" role="status" aria-live="polite">{view.mergeCopyMessage}</p>}
+        </div>
         <section className="preview-card" aria-labelledby="preview-heading">
           <div className="toolbar">
             <h2 id="preview-heading">{hasPng ? "内容预览" : "正文预览"}</h2>
@@ -705,7 +728,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             </>}
             {view.previewLoading && <p role="status">正在读取正文…</p>}
             {view.previewError && <p className="error" role="alert">{view.previewError}</p>}
-            {view.previewText !== "" && <pre className="preview-body">{view.previewText}</pre>}
+            {view.previewText !== "" && <pre className="preview-body" tabIndex={0}>{view.previewText}</pre>}
             {view.previewError
               ? <button type="button" onClick={() => (view.previewNextOffset === null ? model.retryPreview() : model.morePreview())}>{view.previewNextOffset === null ? "重试读取正文" : "重试继续读取正文"}</button>
               : view.previewNextOffset !== null
@@ -713,9 +736,23 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
                 : !imageOnly && !view.previewLoading && (view.previewText === ""
                   ? <p className="notice">无可预览正文。</p>
                   : <p className="notice" role="status">读取完毕。</p>)}
+            {selectedItem && <dl className="preview-details">
+              <div><dt>来源进程</dt><dd><bdi>{selectedItem.source_confidence === "owner" && selectedItem.source_process || "来源未知"}</bdi></dd></div>
+              <div><dt>收录时间</dt><dd>{Number.isFinite(new Date(selectedItem.captured_at_ms).getTime()) ? new Date(selectedItem.captured_at_ms).toLocaleString() : "时间超出可显示范围"}</dd></div>
+              <div><dt>保存格式</dt><dd>{selectedItem.format_names.join(" · ")}</dd></div>
+              <div><dt>大小</dt><dd>{Math.ceil(selectedItem.payload_bytes / 1024)} KiB</dd></div>
+            </dl>}
           </>}
         </section>
+        </div>
         <p className="notice">列表只显示已提交的历史；未保存队列单独计数。隐私标记、内部写回及应用排除会跳过收录。{panel ? "面板收起后，在目标应用按 Ctrl+V 粘贴。" : "复制后请自行切回目标应用粘贴。"}</p>
+        {!panel && <section className="workspace-settings" aria-labelledby="settings-heading">
+          <h2 id="settings-heading" tabIndex={-1} ref={settingsRef}>设置</h2>
+          {startupCaptureControl.available && <StartupCaptureSettings control={startupCaptureControl} closing={closing || status?.state === "stopping"} />}
+          {!readOnlyView && hotkeyControl.available && <HotkeySettings control={hotkeyControl} closing={closing} />}
+          <ExclusionSettings control={settingsControl} closing={closing} onApplied={() => void model.refresh(false)} onBlocked={setSettingsBlocked} />
+          <HistoryManagement control={nativeManagement} ready={!closing && !!status && !status.capture.user_enabled && status.queue.items === 0 && status.services.storage === "ready" && !view.copyBusy && !view.loading} items={status?.history.items ?? 0} favorites={status?.history.favorites ?? 0} historyRevision={status?.history.revision ?? "0"} selectedId={view.selectedId} selectedFavorited={selectedItem?.favorited ?? false} onChanged={afterRemoval} onUnconfirmed={afterRemoval} />
+        </section>}
       </>}
       {libraryEnabled && libraryOpen && <LibraryDialog picks={picks} onAdded={() => setPicks([])}
         onClose={() => setLibraryOpen(false)} closing={mergeEditingDisabled} copyBusy={!!view.copyBusy} />}
