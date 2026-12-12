@@ -404,6 +404,7 @@ enum InitPermit<'p> {
 }
 
 fn initialize_or_check(conn: &mut Connection, permit: InitPermit<'_>) -> ContractResult<()> {
+    search::register(conn)?;
     conn.busy_timeout(Duration::from_millis(250)).map_err(sql_error)?;
     conn.pragma_update(None, "foreign_keys", true).map_err(sql_error)?;
     conn.pragma_update(None, "synchronous", "FULL").map_err(sql_error)?;

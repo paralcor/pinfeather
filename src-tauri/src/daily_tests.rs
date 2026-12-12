@@ -78,6 +78,33 @@ fn apply(rt: &HostRuntime, items: i64) {
 }
 
 #[test]
+fn expired_list_request_releases_storage_for_the_next_capture() {
+    let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    rt.queries
+        .try_send(Query::List(
+            load(&rt),
+            Filters::default(),
+            Instant::now(),
+            tx,
+        ))
+        .unwrap();
+    rt.shared.wake.notify_all();
+    let error = rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Timeout);
+    rt.set_enabled(true).unwrap();
+    input(&rt, 1, 1000, "after timeout", 10);
+    assert_eq!(
+        rt.list(load(&rt)).unwrap().summaries[0].preview,
+        "after timeout"
+    );
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+#[test]
 fn protected_full_history_refuses_without_freezing_the_unsaved_queue() {
     let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
     apply(&rt, 1);

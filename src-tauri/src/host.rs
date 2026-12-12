@@ -149,7 +149,7 @@ enum Query {
     SetFavorite(SetFavoriteRequest, Instant, SyncSender<ContractResult<SetFavoriteResult>>),
     CleanBody(i64,SyncSender<ContractResult<String>>),
     Daily(daily::Request,Instant,SyncSender<ContractResult<daily::Response>>),
-    List(ListClipsRequest,Filters,SyncSender<ContractResult<ListClipsResult>>),
+    List(ListClipsRequest,Filters,Instant,SyncSender<ContractResult<ListClipsResult>>),
     Copy(CopySource,Instant,WritePermit,SyncSender<WriteReply>),
     Text(GetClipTextRequest,SyncSender<ContractResult<GetClipTextResult>>),
     Png(i64, Instant, SyncSender<ContractResult<Vec<u8>>>),
@@ -760,7 +760,13 @@ impl HostRuntime {
     }
     pub fn search(&self,request:ListClipsRequest,filters:Filters)->ContractResult<ListClipsResult>{
         if self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).stopping{return Err(ContractError::new(ErrorCode::Busy,"runtime is stopping"));}
-        let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::List(request,filters,tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();rx.recv_timeout(Duration::from_secs(5)).map_err(|_|ContractError::new(ErrorCode::Timeout,"history query timed out"))?
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.queries.try_send(Query::List(request, filters, deadline, tx))
+            .map_err(|_| ContractError::new(ErrorCode::Busy, "history query queue is full"))?;
+        self.shared.wake.notify_all();
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| ContractError::new(ErrorCode::Timeout, "history query timed out"))?
     }
     pub fn get_clip_text(&self,request:GetClipTextRequest)->ContractResult<GetClipTextResult>{
         let request=parse_get_clip_text_request(&serde_json::json!({"request_id":request.request_id,"clip_id":request.clip_id,"offset":request.offset}))?;
@@ -977,7 +983,7 @@ impl HostRuntime {
         result
     }
     #[cfg(feature="test-fixtures")]
-    pub fn queue_test_query(&self,request:ListClipsRequest)->ContractResult<Receiver<ContractResult<ListClipsResult>>>{let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::List(request,Filters::default(),tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();Ok(rx)}
+    pub fn queue_test_query(&self,request:ListClipsRequest)->ContractResult<Receiver<ContractResult<ListClipsResult>>>{let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::List(request,Filters::default(),Instant::now()+Duration::from_secs(5),tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();Ok(rx)}
     #[cfg(feature="test-fixtures")]
     pub fn queue_test_text_query(&self,request:GetClipTextRequest)->ContractResult<Receiver<ContractResult<GetClipTextResult>>>{let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::Text(request,tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();Ok(rx)}
     #[cfg(feature="test-fixtures")]
@@ -1288,7 +1294,11 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
                 let _=reply.send(result);
             }
             Ok(Query::Daily(request,deadline,reply))=>{let _=reply.send(daily::on_storage(shared,store,request,deadline));}
-            Ok(Query::List(request,filters,reply))=>{let _=reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s|s.search_recent(&request,&filters)));}
+            Ok(Query::List(request, filters, deadline, reply)) => {
+                let _ = reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s| {
+                    s.search_while_current(&request, &filters, move || Instant::now() >= deadline)
+                }));
+            }
             Ok(Query::Text(request,reply))=>{let _=reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s|s.get_clip_text(&request)));}
             Ok(Query::EditorText(id, cancel, reply)) => {
                 let result = if cancel.valid() {

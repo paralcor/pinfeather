@@ -5,7 +5,7 @@ use crate::contracts::{
     ContractError, ContractResult, ListClipsRequest, ListClipsResult, ListCursor,
     JS_SAFE_INTEGER_MAX, MAX_PAGE_JSON_BYTES,
 };
-use rusqlite::{params_from_iter, types::Value};
+use rusqlite::{functions::FunctionFlags, params_from_iter, types::Value, Connection};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -36,6 +36,48 @@ pub struct Filters {
     pub tag: String,
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
+}
+
+/// These functions live only on the current connection. The arguments are
+/// the original body, a fold flag, and up to 16 bound literal substrings.
+/// Avoid repeating SQLite lower/instr over a long body for every term.
+pub(super) fn register(conn: &Connection) -> ContractResult<()> {
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_DIRECTONLY;
+    for (name, any) in [("pf_any", true), ("pf_all", false)] {
+        conn.create_scalar_function(name, -1, flags, move |ctx| {
+            if !(3..=18).contains(&ctx.len()) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let Some(text) = ctx
+                .get_raw(0)
+                .as_str_or_null()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?
+            else {
+                return Ok(false);
+            };
+            let folded;
+            let body = if ctx.get::<bool>(1)? {
+                folded = text.to_ascii_lowercase();
+                folded.as_str()
+            } else {
+                text
+            };
+            for i in 2..ctx.len() {
+                let term = ctx
+                    .get_raw(i)
+                    .as_str()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                if body.contains(term) == any {
+                    return Ok(any);
+                }
+            }
+            Ok(!any)
+        })
+        .map_err(sql_error)?;
+    }
+    Ok(())
 }
 
 fn invalid() -> ContractError {
@@ -134,31 +176,161 @@ impl Filters {
             values.push(at.into());
         }
         let terms = self.terms(query)?;
-        for (i, term) in terms.iter().enumerate() {
-            sql.push_str(if i == 0 {
-                " AND ("
-            } else if self.mode == Mode::Any {
-                " OR "
-            } else {
-                " AND "
-            });
-            if term.bytes().any(|ch| ch.is_ascii_alphabetic()) {
-                sql.push_str("instr(lower(c.text_full),?)>0");
-            } else {
-                sql.push_str("instr(c.text_full,?)>0");
-            }
-            values.push(term.to_ascii_lowercase().into());
-        }
         if !terms.is_empty() {
+            sql.push_str(if self.mode == Mode::Any {
+                " AND pf_any(c.text_full,?"
+            } else {
+                " AND pf_all(c.text_full,?"
+            });
+            let fold = terms
+                .iter()
+                .any(|term| term.bytes().any(|ch| ch.is_ascii_alphabetic()));
+            values.push(Value::Integer(i64::from(fold)));
+            for term in terms {
+                sql.push_str(",?");
+                values.push(term.to_ascii_lowercase().into());
+            }
             sql.push(')');
         }
         Ok(sql)
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_search_is_discarded_before_start_or_mid_scan_without_poisoning_writes() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        // Plenty of valid rows for more than one SQLite progress callback.
+        for i in 0..80 {
+            store
+                .insert(&crate::store::Snapshot {
+                    capture_id: format!("item-{i}"),
+                    captured_at_ms: i,
+                    source_process: None,
+                    source_confidence: crate::store::SourceConfidence::Unknown,
+                    omitted_formats: vec![],
+                    payloads: vec![crate::store::Payload {
+                        format_name: "CF_UNICODETEXT".into(),
+                        data: vec![65, 0, 0, 0],
+                    }],
+                })
+                .unwrap();
+        }
+        let req =
+            parse_list_clips_request(&serde_json::json!({"request_id":"1","query":"missing"}))
+                .unwrap();
+        let expired = || true;
+        let err = store
+            .search_while_current(&req, &Filters::default(), expired)
+            .unwrap_err();
+        assert_eq!(err.code, crate::contracts::ErrorCode::Timeout);
+        // Independently count visited rows. A timeout only checked after a
+        // complete scan would otherwise look like a successful interruption.
+        let visits = Arc::new(AtomicUsize::new(0));
+        let rows = visits.clone();
+        store
+            .conn
+            .create_scalar_function("pf_all", -1, FunctionFlags::SQLITE_UTF8, move |_| {
+                rows.fetch_add(1, Ordering::Relaxed);
+                Ok(false)
+            })
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let err = store
+            .search_while_current(&req, &Filters::default(), move || {
+                count.fetch_add(1, Ordering::SeqCst) >= 2
+            })
+            .unwrap_err();
+        assert_eq!(err.code, crate::contracts::ErrorCode::Timeout);
+        let total = calls.load(Ordering::SeqCst);
+        assert!(total >= 3);
+        let interrupted = visits.swap(0, Ordering::Relaxed);
+        assert!((1..80).contains(&interrupted), "visited {interrupted} rows");
+        assert!(store.conn.is_autocommit());
+        assert!(store.set_favorite(1, true, 10).unwrap().0);
+        assert_eq!(store.usage().unwrap().favorites, 1);
+        assert!(store.list_recent(&req).unwrap().summaries.is_empty());
+        assert_eq!(visits.load(Ordering::Relaxed), 80);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            total,
+            "no callback leaks into later reads or writes"
+        );
+    }
+
+    #[test]
+    fn connection_local_matching_rejects_views_and_preserves_binary_unicode() {
+        let db = Store::open_in_memory().unwrap();
+        let conn = &db.conn;
+        let query = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, bool>(0));
+        assert!(query("SELECT pf_all('A甲é😄',1,'a','甲','é😄')").unwrap());
+        assert!(!query("SELECT pf_all('A甲é😄',1,'a','甲','É😄')").unwrap());
+        assert!(query("SELECT pf_any('x_%',0,'ABC','_%')").unwrap());
+        assert!(!query("SELECT pf_any(NULL,0,'甲')").unwrap());
+        assert!(query("SELECT pf_any(1,0,'甲')").is_err());
+        assert!(query("SELECT pf_all('a',1)").is_err());
+        assert!(query("SELECT pf_all(CAST(x'80' AS TEXT),1,'a')").is_err());
+        conn.execute_batch("CREATE VIEW unsafe_filter AS SELECT pf_any('x',0,'x')")
+            .unwrap();
+        assert!(query("SELECT * FROM unsafe_filter").is_err());
+        assert!(query("SELECT pf_any('x',0,'x')").unwrap());
+    }
+}
+
 impl Store {
+    pub(crate) fn search_while_current(
+        &self,
+        request: &ListClipsRequest,
+        filters: &Filters,
+        expired: impl Fn() -> bool + Clone + Send + 'static,
+    ) -> ContractResult<ListClipsResult> {
+        let timeout = || {
+            ContractError::new(
+                crate::contracts::ErrorCode::Timeout,
+                "history query timed out",
+            )
+        };
+        if expired() {
+            return Err(timeout());
+        }
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        // Only the storage thread uses this connection. Disarm before commit or
+        // rollback, even if SQLite interrupted a statement or validation failed.
+        let check = expired.clone();
+        tx.progress_handler(128, Some(move || check()))
+            .map_err(sql_error)?;
+        let page = Self::read_page(&tx, request, filters);
+        tx.progress_handler(0, None::<fn() -> bool>)
+            .map_err(sql_error)?;
+        if expired() {
+            return Err(timeout());
+        }
+        let page = page?;
+        tx.commit().map_err(sql_error)?;
+        Ok(page)
+    }
+
     pub fn search_recent(
         &self,
+        request: &ListClipsRequest,
+        filters: &Filters,
+    ) -> ContractResult<ListClipsResult> {
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        let page = Self::read_page(&tx, request, filters)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(page)
+    }
+
+    fn read_page(
+        tx: &Connection,
         request: &ListClipsRequest,
         filters: &Filters,
     ) -> ContractResult<ListClipsResult> {
@@ -166,7 +338,6 @@ impl Store {
             "request_id": request.request_id, "query": request.query, "limit": request.limit,
             "cursor": request.cursor, "favorites_only": request.favorites_only
         }))?;
-        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
         let upper: i64 = if let Some(c) = &request.cursor {
             positive_id_as_i64(&c.upper_id)
         } else {
@@ -247,7 +418,6 @@ impl Store {
         }
         drop(rows);
         drop(statement);
-        tx.commit().map_err(sql_error)?;
         // Never rescan the table to decide whether the last cursor exists.
         loop {
             result.next_cursor = if more {
