@@ -75,7 +75,13 @@ export const nativeStartupCaptureControl: StartupCaptureControl = {
   },
 };
 
+import { searchHistory } from "./search";
+import { MAX_HISTORY_ITEMS, parsePositiveId } from "./ipc";
+
 export interface DesktopBridge {
+  search?: typeof searchHistory;
+  onPruned?(callback: (ids: Set<string>) => void): Promise<() => void>;
+  onAutoFavorite?(callback: (clipId: string) => void): Promise<() => void>;
   autoPaste?:AutoPasteControl;
   available: boolean;
   measurement?: MeasurementTransport;
@@ -213,6 +219,29 @@ async function setFavorite(requestId: string, clipId: string, favorited: boolean
   return checked(parseSetFavoriteResult(await invoke("set_clip_favorite", { request: payload }), request));
 }
 export const nativeBridge: DesktopBridge = {
+  search: searchHistory,
+  async onPruned(callback) {
+    return listen("history_pruned", ({ payload }) => {
+      if (!payload || typeof payload !== "object" || !("clip_ids" in payload)
+        || Object.keys(payload).length !== 1 || !Array.isArray(payload.clip_ids)
+        || !payload.clip_ids.length || payload.clip_ids.length > MAX_HISTORY_ITEMS) return;
+      const ids = new Set<string>();
+      for (const raw of payload.clip_ids) {
+        const id = parsePositiveId(raw);
+        if (!id.ok || ids.has(id.value)) return;
+        ids.add(id.value);
+      }
+      callback(ids);
+    });
+  },
+  async onAutoFavorite(callback) {
+    return listen("double_copy_favorite", ({ payload }) => {
+      if (payload && typeof payload === "object" && "clip_id" in payload) {
+        const id = parsePositiveId(payload.clip_id);
+        if (id.ok) callback(id.value);
+      }
+    });
+  },
   available: isTauri(),
   get measurement() { return isTauri() && measurementEnabled() ? nativeMeasurement : undefined; },
   async status() { return checked(parseStatusResult(await invoke("get_status"))); },

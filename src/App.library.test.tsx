@@ -453,6 +453,169 @@ it("cannot revive a deleted pick through a pre-timeout response even after a fai
   expect(button("加入集合（2 条）")).toBeTruthy();
 });
 
+it("prunes stale picks across searches and an open dialog without dropping surviving picks", async () => {
+  let prune: ((ids: Set<string>) => void) | undefined;
+  const onPruned = async (listener: (ids: Set<string>) => void) => { prune = listener; return () => {}; };
+  const api = { ...bridge, onPruned, list: async (id: string, _cursor: unknown, query = "") => ({
+    request_id: id, summaries: query ? [rows[1]] : rows, normalized_query: query, next_cursor: null,
+  }) };
+  render(<App bridge={api} />);
+  fireEvent.click(await screen.findByLabelText("选入集合 · 历史 1"));
+  fill("搜索历史正文", "2");
+  fireEvent.click(await screen.findByLabelText("选入集合 · 历史 2"));
+  click("加入集合（2 条）");
+  await screen.findByLabelText("当前集合");
+  expect(screen.getByText("摘要1")).toBeTruthy();
+  act(() => prune?.(new Set(["1", "500"])));
+  expect(screen.queryByText("摘要1")).toBeNull();
+  click("加入当前集合");
+  expect(invoke.mock.lastCall![1].request.clip_ids).toEqual(["2"]);
+  await screen.findByRole("alert");
+});
+
+it("keeps an active tag draft when a new capture arrives and drops it if the edited clip is pruned", async () => {
+  const listeners: Record<string, () => void> = {};
+  let prune: ((ids: Set<string>) => void) | undefined;
+  const api = { ...bridge,
+    subscribe: async (name: string, callback: () => void) => { listeners[name] = callback; return () => {}; },
+    onPruned: async (callback: (ids: Set<string>) => void) => { prune = callback; return () => {}; },
+  };
+  invoke.mockImplementation(async (_name, {request}) => request.op === "clip_tags"
+    ? {op:"clip_tags", value:{clip_id:"1", tags:[]}} : {op:"tags", value:[]});
+  render(<App bridge={api} />);
+  fireEvent.click((await screen.findAllByRole("button", { name: "查看正文" }))[0]);
+  await screen.findByText("完整1");
+  click("编辑标签");
+  await screen.findByLabelText("新标签");
+  fill("新标签", "草稿");
+  await act(async () => listeners.history_changed());
+  expect((screen.getByLabelText("新标签") as HTMLInputElement).value).toBe("草稿");
+  act(() => prune?.(new Set(["1"])));
+  expect(screen.queryByLabelText("新标签")).toBeNull();
+  expect(screen.queryByText("完整1")).toBeNull();
+});
+
+it("undoes the exact Double Copy id outside the current search without toggling the selected row", async () => {
+  let star!: (id: string) => void;
+  const setFavorite = vi.fn<NonNullable<DesktopBridge["setFavorite"]>>(async (request_id, clip_id, favorited) =>
+    ({request_id,clip_id,favorited,revision:"2",changed:true}));
+  render(<App bridge={{ ...bridge, setFavorite, onAutoFavorite:async listener => { star=listener; return () => {}; } }} />);
+  fireEvent.click((await screen.findAllByRole("button", {name:"查看正文"}))[0]);
+  await screen.findByText("完整1");
+  act(() => star("999"));
+  click("撤销自动收藏");
+  await waitFor(() => expect(setFavorite).toHaveBeenCalledWith(expect.any(String), "999", false));
+  expect(screen.getByText("完整1")).toBeTruthy();
+  expect(screen.queryByRole("button", {name:"撤销自动收藏"})).toBeNull();
+});
+
+it.each(["confirmed","timeout","read_failed"])("holds the tag draft if history_changed arrives before the rename reply (%s)", async mode => {
+  let changed!: () => void;
+  let finish!: () => void;
+  let name = "旧名";
+  const tags = () => ({op:"tags",value:[{name,count:1}]});
+  const api: DesktopBridge = { ...bridge,
+    subscribe: async (event, listener) => { if(event==="history_changed") changed=listener; return ()=>{}; },
+    search: async (request_id,_cursor,normalized_query,_favorites,filters)=>({
+      request_id,normalized_query,next_cursor:null,summaries:filters.tag===name?[rows[0]]:[],
+    }),
+  };
+  invoke.mockImplementation(async (_cmd,{request})=>{
+    if (request.op==="tags") {
+      if (name==="新名" && mode==="read_failed") throw new Error("cannot verify tags");
+      return tags();
+    }
+    if (request.op==="clip_tags") return {op:"clip_tags",value:{clip_id:"1",tags:[name]}};
+    if (request.op==="rename_tag") return new Promise((resolve,reject)=>{
+      name=request.replacement;
+      finish=()=>mode==="confirmed" ? resolve(tags()) : reject({code:"timeout"});
+    });
+    throw new Error("unexpected invocation "+request.op);
+  });
+  render(<App bridge={api}/>);
+  await screen.findByText("摘要1");
+  click("高级搜索");
+  click("选择标签");
+  fireEvent.click(await screen.findByRole("button",{name:"筛选 旧名，1 条"}));
+  click("应用筛选");
+  fireEvent.click(await screen.findByRole("button",{name:"查看正文"}));
+  await screen.findByText("完整1");
+  click("编辑标签");
+  await screen.findByLabelText("新标签");
+  fill("新标签","尚未添加");
+  click("高级搜索");
+  click("选择标签");
+  fireEvent.click(await screen.findByRole("button",{name:"管理此标签"}));
+  fill("新的标签名","新名");
+  click("重命名");
+  click("确认重命名");
+  await act(async()=>changed());
+  await act(async()=>finish());
+  expect((screen.getByLabelText("新标签") as HTMLInputElement).value).toBe("尚未添加");
+  if(mode==="read_failed")expect(screen.queryByText("#旧名")).toBeNull();
+  else expect(screen.getByText("#新名")).toBeTruthy();
+  if(mode!=="confirmed") expect(screen.getByText(/保存结果未确认/)).toBeTruthy();
+  expect(invoke.mock.calls.filter(([,payload])=>payload.request.op==="rename_tag")).toHaveLength(1);
+});
+
+it("retires the automatic undo if a user changes the same favorite again", async () => {
+  let star!: (id: string) => void;
+  let rev=0;
+  const setFavorite=vi.fn<NonNullable<DesktopBridge["setFavorite"]>>(async (request_id,clip_id,favorited)=>
+    ({request_id,clip_id,favorited,revision:String(++rev),changed:true}));
+  const api: DesktopBridge = { ...bridge,setFavorite,onAutoFavorite:async cb=>{star=cb;return ()=>{};},
+    list:async id=>({request_id:id,normalized_query:"",next_cursor:null,summaries:[{...rows[0],favorited:true}]}) };
+  render(<App bridge={api}/>);
+  fireEvent.click(await screen.findByRole("button",{name:"查看正文"}));
+  await screen.findByText("完整1");
+  act(()=>star("1"));
+  expect(button("撤销自动收藏")).toBeTruthy();
+  click("取消收藏");
+  await screen.findByRole("button",{name:"收藏"});
+  click("收藏");
+  await screen.findByRole("button",{name:"取消收藏"});
+  expect(screen.queryByRole("button",{name:"撤销自动收藏"})).toBeNull();
+  expect(setFavorite).toHaveBeenCalledTimes(2);
+});
+
+it("keeps surviving picks when a confirmed retention change prunes only the oldest row", async () => {
+  const paused: StatusResult={...status,state:"paused",queue:{items:0,bytes:0},
+    capture:{...status.capture,user_enabled:false,admission_open:false}};
+  let prune!: (ids:Set<string>)=>void;
+  const api={...bridge,status:async()=>paused,
+    onPruned:async (cb:(ids:Set<string>)=>void)=>{prune=cb;return ()=>{};}};
+  const policy={enabled:true,max_days:0,max_items:2,max_payload_bytes:268435456};
+  invoke.mockImplementation(async (_name,{request})=>{
+    if(request.op==="load")return {op:"settings",value:{policy,double_copy:false}};
+    if(request.op==="preview")return {op:"preview",value:{token:"8f19fb24-c951-4df6-8d9e-2f970115e270",policy,
+      remove_items:1,remove_bytes:8,can_apply:true,usage:{items:3,payload_bytes:24,favorites:0}}};
+    if(request.op==="apply"){prune(new Set(["1"]));return {op:"applied",value:{items:2,payload_bytes:16,favorites:0}};}
+    throw new Error("unexpected request");
+  });
+  render(<App bridge={api}/>);
+  fireEvent.click(await screen.findByLabelText("选入集合 · 历史 1"));
+  fireEvent.click(screen.getByLabelText("选入集合 · 历史 2"));
+  click("展开规则");
+  fireEvent.click(await screen.findByRole("button",{name:"预览保留规则"}));
+  fireEvent.click(await screen.findByRole("button",{name:"确认应用并永久删除"}));
+  await screen.findByText(/已保存规则，本次清理 1 条/);
+  expect(button("加入集合（1 条）")).toBeTruthy();
+  expect((screen.getByLabelText("选入集合 · 历史 2") as HTMLInputElement).checked).toBe(true);
+});
+
+it("retains ordered library picks when enabling Double Copy", async () => {
+  const paused: StatusResult = { ...status, state:"paused", queue:{items:0,bytes:0},
+    capture:{...status.capture,user_enabled:false,admission_open:false} };
+  const policy = {enabled:false,max_days:0,max_items:10000,max_payload_bytes:268435456};
+  invoke.mockImplementation(async (_name,{request}) => ({op:"settings",value:{policy,double_copy:!!request.enabled}}));
+  render(<App bridge={{ ...bridge, status: async () => paused }} />);
+  fireEvent.click(await screen.findByLabelText("选入集合 · 历史 2"));
+  click("展开规则");
+  fireEvent.click(await screen.findByLabelText("连续复制收藏"));
+  await screen.findByText("已开启连续复制收藏。");
+  expect(button("加入集合（1 条）")).toBeTruthy();
+});
+
 it("omits all material actions in measurement mode including PNG export", async () => {
   const api: DesktopBridge = { ...bridge, measurement: {
     start: async () => ({ schema: 1, run_id: "test", attempt: "1", window: "1", session: null, model: "1" }),

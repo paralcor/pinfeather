@@ -1,0 +1,18 @@
+.advanced-search, .filter-body, .filter-fields { display: grid; min-width: 0; gap: var(--gap); }
+.filter-summary, .clip-actions, .auto-favorite { display: flex; align-items: center; flex-wrap: wrap; gap: var(--gap); }
+.filter-summary > span { min-width: 0; flex: 1 1 84px; overflow-wrap: anywhere; color: var(--primary); }
+.filter-summary [aria-expanded="true"] { background: var(--selected); border-color: var(--selected-border); }
+.filter-body { padding: calc(var(--pad) + 2px); border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
+.filter-fields { grid-template-columns: repeat(auto-fit, minmax(min(132px, 100%), 1fr)); }
+.filter-fields label { display: grid; min-width: 0; gap: 4px; color: var(--muted-foreground); }
+.filter-fields .filter-source { grid-column: 1 / -1; }
+.filter-fields input, .filter-fields select {
+  min-width: 0; width: 100%; font: inherit; border: 1px solid var(--input); border-radius: var(--radius-sm);
+  color: var(--foreground); background: var(--background); padding: 5px 6px;
+}
+.filter-body p:not(.error) { margin: 0; line-height: 1.6; color: var(--muted-foreground); }
+.filter-summary .filter-apply { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+.clip-actions .history-tools { flex: 1 1 auto; }
+.clip-actions .history-tools:has([aria-expanded="true"]) { flex-basis: 100%; }
+.auto-favorite { padding: var(--pad); border-radius: var(--radius); background: var(--selected); }
+.auto-favorite > span { flex: auto; min-width: 0; overflow-wrap: anywhere; }

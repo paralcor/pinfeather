@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { LibraryEditor, replaceCollection, type Edit } from "./LibraryEditor";
+import { CollectionBoard } from "./CollectionBoard";
+import { DynamicTemplatePreview } from "./DynamicTemplatePreview";
 import {
-  deliver, exportPng, libraryError, parameters, requestLibrary, revoke, shareStatus, validText,
+  deliver, discardDynamic, exportPng, finishDynamic, libraryError, requestLibrary, revoke, shareStatus, templateFields, validText,
   type Delivery, type Library, type LibraryWrite,
 } from "./lib/library";
 import "./styles/library.css";
@@ -34,6 +36,8 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
   const dialog = useRef<HTMLDialogElement>(null);
   const [library, setLibrary] = useState<Library | null>(null);
   const [collectionId, setCollectionId] = useState("");
+  const [board, setBoard] = useState(false);
+  const [boardItem, setBoardItem] = useState("");
   const [templateId, setTemplateId] = useState("");
   const [params, setParams] = useState<Record<string, string>>({});
   const [edit, setEdit] = useState<Edit | null>(null);
@@ -50,7 +54,8 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
   const visibilityEpoch = useRef(0);
   const collection = library?.collections.find(c => c.id === collectionId);
   const template = library?.templates.find(t => t.id === templateId);
-  const inputs = template ? parameters(template.body)! : [];
+  const fields = template ? templateFields(template.body) : null;
+  const inputs = fields?.inputs ?? [];
   const canPreview = !!collection?.items.length && inputs.every(name => Object.hasOwn(params, name) && validText(params[name], 32));
 
   useLayoutEffect(() => {
@@ -94,6 +99,12 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
     setDiscard(false);
     setEdit(next);
   }
+  function selectCollection(id: string, item = "") {
+    resetOutput();
+    if (collectionId !== id) setParams({});
+    setCollectionId(id);
+    setBoardItem(item);
+  }
   function dismiss() {
     if (pending.current) return;
     if (edit) setDiscard(true);
@@ -111,7 +122,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
     catch (error) { setError(libraryError(error)); }
     finally { pending.current = false; setBusy(""); }
   }
-  function write(request: LibraryWrite, next?: { collection?: string; template?: string }) {
+  function write(request: LibraryWrite, next?: { collection?: string; template?: string; item?: string }) {
     void run("正在保存…", async () => {
       const saved = await requestLibrary(request).catch(async error => {
         // The host revokes before attempting the write, but may refuse a busy request even earlier.
@@ -122,6 +133,10 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
       setShared(null);
       startEdit(null);
       if (next?.collection !== undefined) setCollectionId(next.collection);
+      if (next?.item !== undefined) setBoardItem(next.item);
+      else if (board && edit?.kind === "材料" && edit.index === undefined) {
+        setBoardItem(saved.collections.find(c => c.id === collectionId)?.items.at(-1)?.id ?? "");
+      }
       if (next?.template !== undefined) setTemplateId(next.template);
       setParams({});
       if (request.op === "append") onAdded();
@@ -137,7 +152,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
     write({ op: "save", library: replaceCollection(library, { ...collection, items }) });
   }
   function output(op: Delivery) {
-    if (!library || !collection || edit || !canPreview || (op !== "preview" && !preview)) return;
+    if (!library || !collection || fields?.dynamic || edit || !canPreview || (op !== "preview" && !preview)) return;
     if (op === "share" && (templateId || !confirming || !consent)) return;
     void run("正在处理…", async () => {
       if (op === "share") {
@@ -158,6 +173,17 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
       }
     });
   }
+  function outputDynamic(op: "copy" | "export", ticket: string) {
+    void run("正在处理…", async () => {
+      try {
+        const path = await finishDynamic(op, ticket);
+        setMessage(op === "copy" ? "已复制结果。" : "已导出至 " + path);
+      } catch (error) {
+        discardDynamic(ticket);
+        throw error;
+      }
+    });
+  }
   function revokeAccess() {
     void run("正在撤销…", async () => {
       await revoke();
@@ -171,6 +197,12 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
     onCancel={event => { event.preventDefault(); dismiss(); }}>
     <div className="library-head">
       <h2 id="library-title">集合与模板</h2>
+      {library && !edit && !token && !confirming && <div className="layout-switch" role="group" aria-label="集合视图">
+        <button type="button" aria-pressed={!board} disabled={closing || !!busy}
+          onClick={() => { if (board) { resetOutput(); setBoard(false); } }}>单个集合</button>
+        <button type="button" aria-pressed={board} disabled={closing || !!busy}
+          onClick={() => { if (!board) { resetOutput(); setBoard(true); } }}>集合看板</button>
+      </div>}
       <button aria-label="关闭集合与模板" disabled={!!busy && !!library} onClick={dismiss}>关闭</button>
     </div>
     <fieldset disabled={closing || !!busy} className="library-content">
@@ -206,13 +238,14 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
           <button onClick={() => { setConfirming(false); setConsent(false); }}>取消</button>
           <button className="library-primary" disabled={!consent} onClick={() => output("share")}>确认授权</button>
         </div>
-      </div> : <div className="library-grid">
+      </div> : board ? <CollectionBoard library={library} collection={collection} itemId={boardItem}
+        disabled={closing || !!busy} select={selectCollection} edit={startEdit}
+        save={(next, selection) => write({ op: "save", library: next }, selection)} />
+      : <div className="library-grid">
         <section className="library-column" aria-label="集合材料">
           <div className="library-actions">
             <label className="library-grow">当前集合
-              <select value={collectionId} disabled={!collection} onChange={e => {
-                resetOutput(); setCollectionId(e.target.value); setParams({});
-              }}>
+              <select value={collectionId} disabled={!collection} onChange={e => selectCollection(e.target.value)}>
                 {!collection && <option value="">尚无集合</option>}
                 {library.collections.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
@@ -275,6 +308,10 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
                 <span className="error">请输入非空白内容，最多 32 KiB。</span>}
             </label>)}
           </> : <p className="library-hint">按材料顺序拼接，每两条之间留一个空行。</p>}
+          {template && fields?.dynamic ? <DynamicTemplatePreview
+            output={{ revision: library.revision, collection_id: collectionId, template_id: template.id, params }}
+            clipboard={fields.clipboard} canPreview={canPreview} copyBusy={copyBusy} disabled={closing || !!busy}
+            clearFeedback={resetOutput} finish={outputDynamic} /> : <>
           <div className="library-actions">
             <h3 className="library-grow">Markdown</h3>
             <button className="library-primary" disabled={!canPreview} onClick={() => output("preview")}>预览结果</button>
@@ -292,6 +329,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
           </> : <div className="library-empty">
             <p>{!collection?.items.length ? "添加材料后即可预览、复制或导出。" : "预览后可复制或导出 Markdown 文件。"}</p>
           </div>}
+          </>}
         </section>
       </div>)}
     </fieldset>

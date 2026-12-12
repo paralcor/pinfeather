@@ -88,6 +88,8 @@
 .library-editor { width: min(100%, 600px); margin: 0 auto; }
 .library-editor > .library-actions { justify-content: flex-end; }
 .library-editor > .library-actions > .library-danger { margin-right: auto; }
+.library-editor .template-slots { justify-content: flex-start; gap: 6px; }
+.library-editor .template-slots button { padding: 4px 8px; font-size: 12px; }
 .library label:not(.library-consent) { display: grid; gap: 6px; font-weight: 600; }
 .library-actions:has(select) { align-items: flex-end; }
 .library :is(select, textarea, input:not([type="checkbox"])) {

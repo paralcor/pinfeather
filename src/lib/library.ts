@@ -18,20 +18,30 @@ export function validText(value: unknown, kib: number): value is string {
   return typeof value === "string" && /[^\p{White_Space}]/u.test(value) && !value.includes("\0") && bytes.encode(value).length <= kib * 1024;
 }
 
-// Only discover input fields here. The host renders the actual Markdown.
-export function parameters(body: string): string[] | null {
+// Only classify slots here. Values come from the host on an explicit preview request.
+export function templateFields(body: string) {
   if (!validText(body, 32)) return null;
   const names = new Set<string>();
+  const dynamic = new Set<string>();
   const [prefix, ...slots] = body.split("{{");
   if (prefix.includes("}}")) return null;
   for (const slot of slots) {
     const parts = slot.split("}}");
     const name = parts[0].replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
-    if (parts.length !== 2 || !/^[A-Za-z0-9_\u4e00-\u9fff]{1,40}$/.test(name)) return null;
+    if (parts.length !== 2) return null;
+    if (name === "@date" || name === "@time" || name === "@clipboard") {
+      dynamic.add(name);
+      continue;
+    }
+    if (!/^[A-Za-z0-9_\u4e00-\u9fff]{1,40}$/.test(name)) return null;
     names.add(name);
   }
   if (!names.delete("材料") || names.size > 64) return null;
-  return [...names];
+  return { inputs: [...names], dynamic: dynamic.size > 0, clipboard: dynamic.has("@clipboard") };
+}
+
+export function parameters(body: string): string[] | null {
+  return templateFields(body)?.inputs ?? null;
 }
 
 function fields(value: unknown, keys: string): value is Record<string, unknown> {
@@ -81,6 +91,35 @@ export async function deliver(op: Delivery, output: Output) {
   return { text: raw.text, token: raw.token as string | null, path: raw.path as string | null };
 }
 
+const ticketFormat = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export async function previewDynamic(output: Output & { template_id: string }, readClipboard: boolean) {
+  const raw = await invoke("dynamic_template_v1", {
+    request: { op: "preview", ...output, read_clipboard: readClipboard },
+  });
+  if (!raw || typeof raw !== "object" || !("ticket" in raw) || typeof raw.ticket !== "string"
+      || !ticketFormat.test(raw.ticket)) throw new Error("invalid preview ticket");
+  const ticket = raw.ticket;
+  if (!("text" in raw) || !fields(raw, "text,ticket") || !validText(raw.text, 1024)) {
+    discardDynamic(ticket);
+    throw new Error("invalid dynamic preview");
+  }
+  return { text: raw.text, ticket };
+}
+
+export async function finishDynamic(op: "copy" | "export" | "discard", ticket: string) {
+  const raw = await invoke("dynamic_template_v1", { request: { op, ticket } });
+  if (!fields(raw, "path") || (op === "export"
+    ? typeof raw.path !== "string" || !raw.path.endsWith(".md")
+    : raw.path !== null)) throw new Error("invalid dynamic receipt");
+  return raw.path as string | null;
+}
+
+export function discardDynamic(ticket: string) {
+  // Disposal is best effort: the host also enforces one use and an independent expiry.
+  void finishDynamic("discard", ticket).catch(() => {});
+}
+
 export async function shareStatus() {
   const name = await invoke("share_status_v1");
   if (name !== null && !validName(name)) throw new Error("invalid status");
@@ -106,6 +145,8 @@ export function libraryError(error: unknown, png = false) {
     case "invalid_input": return png ? "PNG 无效或已损坏。" : "请检查名称、正文和模板参数，空白内容无法使用。";
     case "not_found": return "条目已不存在，请重新选择。";
     case "busy": return "操作繁忙，请稍后再试。";
+    case "permission_unknown": return "当前内容不允许读取，或无法确认读取权限。";
+    case "clipboard_changed": return "剪贴板已变化，请核对后重新预览。";
     default: return "操作结果未确认，请核对后再试。";
   }
 }

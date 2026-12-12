@@ -1,5 +1,8 @@
 import { LibraryDialog, PngExport, type HistoryPick } from "./LibraryDialog";
 import { HistoryManagement } from "./HistoryManagement";
+import { AdvancedSearch } from "./AdvancedSearch";
+import { ClipTagsEditor, HistoryPreferences } from "./HistoryTools";
+import { CleanText } from "./CleanText";
 import { HistoryList } from "./HistoryList";
 import { AppearanceSettings, useAppearance } from "./Appearance";
 import { nativeManagement, type ManagementRequest } from "./lib/history-management";
@@ -153,7 +156,19 @@ function NativeEditorAccess({ control, closing }: { control: NativeEditorControl
 }
 
 export default function App({ bridge = nativeBridge, panel, panelControl = nativePanelControl, residencyControl = nativeResidencyControl, settingsControl = nativeSettingsControl, hotkeyControl = nativeHotkeySettingsControl, startupCaptureControl = nativeStartupCaptureControl, editorControl = nativeEditorControl, readOnlyView = false }: { bridge?: DesktopBridge; panel?: { hide(afterCopy?: true): void | Promise<void> }; panelControl?: ManualPanelControl; residencyControl?: ResidencyControl; settingsControl?: SettingsControl; hotkeyControl?: HotkeySettingsControl; startupCaptureControl?: StartupCaptureControl; editorControl?: NativeEditorControl; readOnlyView?: boolean }) {
-  const model = useMemo(() => createHistoryModel(bridge), [bridge]);
+  const libraryEnabled = !panel && !readOnlyView && bridge.available && !bridge.measurement;
+  const [autoFavoriteId, setAutoFavoriteId] = useState<string | null>(null);
+  const [selection, setPicks] = useState<HistoryPick[] | { verifyFavorites: string[] }>([]);
+  const model = useMemo(() => createHistoryModel(bridge, libraryEnabled ? {
+    onFavoriteChanged(id) {
+      setAutoFavoriteId(current => current === id ? null : current);
+    },
+    onPruned(ids) {
+      setPicks(previous => Array.isArray(previous) ? previous.filter(p => !ids.has(p.id))
+        : { verifyFavorites: previous.verifyFavorites.filter(id => !ids.has(id)) });
+      setAutoFavoriteId(current => current && ids.has(current) ? null : current);
+    },
+  } : undefined), [bridge, libraryEnabled]);
   const view = useStore(model.store);
   useEffect(() => model.start(), [model]);
   const panelState = useManualPanel(panelControl, !panel);
@@ -178,11 +193,20 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const composingQuery = useRef(false);
   const [samples, setSamples] = useState<SearchSample[]>([]);
   const timingsTsv = useMemo(() => samples.length ? searchTimingsTsv(samples) : "", [samples]);
-  const libraryEnabled = !panel && !readOnlyView && bridge.available && !bridge.measurement;
   const display = useAppearance(!readOnlyView && bridge.available && !bridge.measurement);
+  useEffect(() => {
+    if (!libraryEnabled || !bridge.onAutoFavorite) return;
+    let active = true;
+    const off = bridge.onAutoFavorite(id => { if (active) setAutoFavoriteId(id); }).catch(() => null);
+    return () => { active = false; void off.then(dispose => dispose?.()); };
+  }, [bridge, libraryEnabled]);
+  useEffect(() => {
+    if (!autoFavoriteId) return;
+    const timer = setTimeout(() => setAutoFavoriteId(null), 12000);
+    return () => clearTimeout(timer);
+  }, [autoFavoriteId]);
   const settingsRef = useRef<HTMLHeadingElement>(null);
   const [libraryOpen, setLibraryOpen] = useState(false);
-  const [selection, setPicks] = useState<HistoryPick[] | { verifyFavorites: string[] }>([]);
   const picks = Array.isArray(selection) ? selection : [];
   function afterRemoval(request: Exclude<ManagementRequest, { action: "backup" }>) {
     model.refreshAfterRemoval();
@@ -442,6 +466,11 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     </dl>
   );
   const selectedItem = view.summaries.find(item => item.id === view.selectedId);
+  const historyRevision = status?.history.revision ?? "0";
+  const maintenanceReady = !!status && !closing && !status.capture.user_enabled && status.queue.items === 0 &&
+    status.services.storage === "ready" && !view.copyBusy && !view.loading;
+  const undoDisabled = !actionsAllowed || !bridge.setFavorite || view.favoriteBusy ||
+    status?.state === "stopping" || status?.services.storage !== "ready";
   const selectedFormats = selectedItem?.format_names;
   const copyHasText = selectedFormats?.includes("CF_UNICODETEXT") ?? false;
   const hasPng = selectedFormats?.includes("PNG") ?? false;
@@ -621,6 +650,17 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             }}>只看收藏</button>
             {panel && (browsing ? <button key="return-search" type="button" onClick={returnToSearch}>返回搜索</button> : <button key="enter-browse" type="button" disabled={!actionsAllowed || view.loading || !!view.error || view.summaries.length === 0} onClick={() => enterBrowse()}>浏览结果</button>)}
           </div>
+          {libraryEnabled && bridge.search && <AdvancedSearch value={view.filters} revision={historyRevision}
+            disabled={mergeEditingDisabled} apply={model.setFilters} beforeTagChange={model.beginTagChange} />}
+          {libraryEnabled && autoFavoriteId && <div className="auto-favorite" role="status">
+            <span>已收藏连续复制的内容。</span>
+            <button type="button" disabled={undoDisabled} onClick={() => {
+              if (undoDisabled) return;
+              void model.setFavorite(autoFavoriteId);
+              setAutoFavoriteId(null);
+            }}>撤销自动收藏</button>
+            <button type="button" onClick={() => setAutoFavoriteId(null)}>知道了</button>
+          </div>}
           {timeSearch && samples.length > 0 && <details>
             <summary>搜索耗时 · 最近 {samples.length} 次</summary>
             <p className="notice">仅记录当前主窗已可交互的非空搜索，最多保留 {searchSampleLimit} 条。各列依次为防抖、派发等待、查询往返、渲染及总耗时，单位为毫秒。</p>
@@ -707,6 +747,11 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             }}>{selectedItem.favorited ? "取消收藏" : "收藏"}</button>}
             {view.selectedId && <button type="button" disabled={!actionsAllowed} onClick={() => { if (!actionsAllowed) return; model.selectClip(null); if (browsing) listRef.current?.focus({ preventScroll: true }); }}>{hasPng ? "关闭预览" : "关闭正文预览"}</button>}
           </div>
+          {libraryEnabled && selectedItem && <div className="clip-actions">
+            <ClipTagsEditor key={selectedItem.id} id={selectedItem.id} revision={historyRevision} disabled={favoriteDisabled}
+              onChanged={() => void model.refresh(!!view.filters?.tag, true)} />
+            {copyHasText && <CleanText id={selectedItem.id} disabled={copyDisabled || !!view.error} revision={historyRevision} />}
+          </div>}
           {!imageOnly && !view.copyAvailable && <p className="notice">当前宿主不支持复制纯文本。</p>}
           {view.favoriteMessage && <p role="alert">{view.favoriteMessage}</p>}
           {view.copyMessage && <p role="status" aria-live="polite">{view.copyMessage}</p>}
@@ -751,7 +796,16 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           {startupCaptureControl.available && <StartupCaptureSettings control={startupCaptureControl} closing={closing || status?.state === "stopping"} />}
           {!readOnlyView && hotkeyControl.available && <HotkeySettings control={hotkeyControl} closing={closing} />}
           <ExclusionSettings control={settingsControl} closing={closing} onApplied={() => void model.refresh(false)} onBlocked={setSettingsBlocked} />
-          <HistoryManagement control={nativeManagement} ready={!closing && !!status && !status.capture.user_enabled && status.queue.items === 0 && status.services.storage === "ready" && !view.copyBusy && !view.loading} items={status?.history.items ?? 0} favorites={status?.history.favorites ?? 0} historyRevision={status?.history.revision ?? "0"} selectedId={view.selectedId} selectedFavorited={selectedItem?.favorited ?? false} onChanged={afterRemoval} onUnconfirmed={afterRemoval} />
+          {libraryEnabled && <HistoryPreferences revision={historyRevision} ready={maintenanceReady}
+            disabled={mergeEditingDisabled || status?.services.storage !== "ready"} onApplied={removed => {
+              // Committed removals have an exact history_pruned event. Only an
+              // unconfirmed destructive operation invalidates all cached picks.
+              if (removed === "unknown") {
+                setPicks([]);
+                model.refreshAfterRemoval();
+              } else void model.refresh(removed, true);
+            }} />}
+          <HistoryManagement control={nativeManagement} ready={maintenanceReady} items={status?.history.items ?? 0} favorites={status?.history.favorites ?? 0} historyRevision={status?.history.revision ?? "0"} selectedId={view.selectedId} selectedFavorited={selectedItem?.favorited ?? false} onChanged={afterRemoval} onUnconfirmed={afterRemoval} />
         </section>}
       </>}
       {libraryEnabled && libraryOpen && <LibraryDialog picks={picks} onAdded={() => setPicks([])}

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { parameters, validText, type Collection, type Library, type Template } from "./lib/library";
 
 export type Edit =
@@ -23,6 +23,25 @@ export function LibraryEditor({ edit, library, cancel, save }: {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const invalidName = !item && (!name.trim() || Array.from(name.trim()).length > 80);
   const invalidBody = template ? !parameters(body) : item && !validText(body, 256);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const caret = useRef<number | null>(null);
+  function insert(slot: string) {
+    const field = editor.current;
+    if (!field) return;
+    const position = field.selectionStart;
+    const next = body.slice(0, position) + slot + body.slice(field.selectionEnd);
+    field.focus();
+    if (next === body) field.setSelectionRange(position + slot.length, position + slot.length);
+    else {
+      caret.current = position + slot.length;
+      setBody(next);
+    }
+  }
+  useLayoutEffect(() => {
+    if (caret.current === null) return;
+    editor.current?.setSelectionRange(caret.current, caret.current);
+    caret.current = null;
+  }, [body]);
 
   function apply(remove: boolean) {
     if (remove ? !confirmDelete || !existing : invalidName || invalidBody) return;
@@ -55,9 +74,18 @@ export function LibraryEditor({ edit, library, cancel, save }: {
     </>}
     {(item || template) && <>
       <label>{edit.kind}正文
-        <textarea autoFocus={item} rows={8} value={body} autoComplete="off" spellCheck={false}
+        <textarea ref={editor} autoFocus={item} rows={8} value={body} autoComplete="off" spellCheck={false}
           onChange={e => setBody(e.target.value)} />
       </label>
+      {template && <>
+        <div className="library-actions template-slots" role="group" aria-label="插入占位符">
+          <button type="button" onClick={() => insert("{{材料}}")}>插入材料</button>
+          <button type="button" onClick={() => insert("{{@date}}")}>插入日期</button>
+          <button type="button" onClick={() => insert("{{@time}}")}>插入时间</button>
+          <button type="button" onClick={() => insert("{{@clipboard}}")}>插入剪贴板</button>
+        </div>
+        <p className="library-hint">{"{{@date}} 和 {{@time}} 在预览时取本地日期（YYYY-MM-DD）和时间（HH:mm:ss）。{{@clipboard}} 仅在点击读取并预览时获取文字，模板只保存占位符。"}</p>
+      </>}
       <p className="library-hint">{template
         ? "必填。用 {{材料}} 插入集合，其他参数如 {{主题}} 在预览前填写。最多 32 KiB。"
         : "可粘贴文本、链接或代码，每条最多 256 KiB。"}</p>

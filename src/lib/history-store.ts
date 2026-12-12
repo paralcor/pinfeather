@@ -1,11 +1,12 @@
 import { createStore } from "zustand/vanilla";
+import { noFilters, sameFilters, type SearchFilters } from "./search";
 import type { ClipSummary, CopyMergedTextResult, FavoriteChange, ListClipsResult, ListCursor, PngPreview, StatusResult } from "./ipc";
 import { MAX_MERGE_CLIP_IDS, MAX_PREVIEW_SCALARS, MIN_MERGE_CLIP_IDS, normalizeQuery, parseGetClipTextRequest, parseGetClipTextResult, parseCopyClipTextResult, parseCopyMergedTextResult } from "./ipc";
 import { readableError, type DesktopBridge } from "./desktop";
 import type { Identity, Receipt, SearchInput, SearchSample } from "./measurement";
 type PngPreviewState = { phase: "loading" } | { phase: "ready"; image: PngPreview } | { phase: "failed"; message: string };
 type CaptureChange = { action: "start"; afterRevision: string } | { action: "retry" | "pause" };
-export interface HistoryState { status: StatusResult | null; summaries: ClipSummary[]; listRevision: number; cursor: ListCursor | null; loading: boolean; changing: CaptureChange | false; error: string | null; hostMissing: boolean; query: string; favoritesOnly: boolean; favoriteBusy: boolean; favoriteMessage: string | null; selectedId: string | null; previewText: string; previewLoading: boolean; previewError: string | null; previewNextOffset: number | null; pngPreview: PngPreviewState | null; copyBusy: "text" | "png" | "merged" | false; copyMessage: string | null; copyAvailable: boolean;
+export interface HistoryState { status: StatusResult | null; summaries: ClipSummary[]; listRevision: number; cursor: ListCursor | null; loading: boolean; changing: CaptureChange | false; error: string | null; hostMissing: boolean; query: string; filters: SearchFilters | null; favoritesOnly: boolean; favoriteBusy: boolean; favoriteMessage: string | null; selectedId: string | null; previewText: string; previewLoading: boolean; previewError: string | null; previewNextOffset: number | null; pngPreview: PngPreviewState | null; copyBusy: "text" | "png" | "merged" | false; copyMessage: string | null; copyAvailable: boolean;
   mergeItems: MergeItem[];
   mergeRevision: number;
   mergeCopyMessage: string | null;
@@ -46,7 +47,10 @@ export function isDrainingCaptureQueue(status: StatusResult | null) {
 const QUERY_DEBOUNCE_MS = 50;
 const MAX_LIST_CALLS = 2;
 const MAX_PREVIEW_CALLS = 2;
-export function createHistoryModel(bridge: DesktopBridge) {
+export function createHistoryModel(bridge: DesktopBridge, library?: {
+  onPruned(ids: ReadonlySet<string>): void;
+  onFavoriteChanged(id: string): void;
+}) {
   const measurement = bridge.measurement;
   let measuredIdentity: Identity | null = null;
   let measuredStart: Promise<Identity> | null = null;
@@ -81,7 +85,7 @@ export function createHistoryModel(bridge: DesktopBridge) {
       void measuredSerial.catch(() => { committedReceipt = null; });
     }
   }
-  const store = createStore<HistoryState>(() => ({ status: null, summaries: [], listRevision: 0, cursor: null, loading: false, changing: false, error: null, hostMissing: !bridge.available, query: "", favoritesOnly: false, favoriteBusy: false, favoriteMessage: null, selectedId: null, previewText: "", previewLoading: false, previewError: null, previewNextOffset: null, pngPreview: null, copyBusy: false, copyMessage: null, copyAvailable: bridge.available && typeof bridge.copyText === "function", ...emptyMerge }));
+  const store = createStore<HistoryState>(() => ({ status: null, summaries: [], listRevision: 0, cursor: null, loading: false, changing: false, error: null, hostMissing: !bridge.available, query: "", filters: null, favoritesOnly: false, favoriteBusy: false, favoriteMessage: null, selectedId: null, previewText: "", previewLoading: false, previewError: null, previewNextOffset: null, pngPreview: null, copyBusy: false, copyMessage: null, copyAvailable: bridge.available && typeof bridge.copyText === "function", ...emptyMerge }));
   let active = false, ready = false, lifetime = 0, generation = 0, request = 0;
   let timer: ReturnType<typeof setTimeout> | null = null, wantPage1 = false, statusBusy = false, statusAgain = false;
   let selection = 0, previewRequest = 0;
@@ -91,6 +95,7 @@ export function createHistoryModel(bridge: DesktopBridge) {
   // null once the first status response has established the startup baseline.
   let listStartedBeforeFirstStatus: boolean | null = false;
   let listEpoch = 0;
+  let changingTag: { tag: string; generation: number } | null = null;
   // Rebuild the loaded range through its previous last key, then honor a pending append.
   let favoriteRefresh: { anchor: ClipSummary | null; resumeAppend: boolean } | null = null;
   let unconfirmedFavorite: { clipId: string; desired: boolean } | null = null;
@@ -146,6 +151,7 @@ export function createHistoryModel(bridge: DesktopBridge) {
   }
   function pump() {
     if (!active || !ready || !bridge.available || !wantPage1) return;
+    if (changingTag?.generation === generation && store.getState().filters?.tag === changingTag.tag) return;
     // Single dispatch gate: every path (timer, old-call settle, refresh, status
     // compensation) must honour the pending debounce instead of jumping ahead.
     if (timer !== null) return;
@@ -205,7 +211,7 @@ export function createHistoryModel(bridge: DesktopBridge) {
     reconcile: typeof favoriteRefresh = null,
   ) {
     const epoch = listEpoch;
-    const favoritesOnly = store.getState().favoritesOnly;
+    const { favoritesOnly, filters } = store.getState();
     const ownsList = () => owns(token, gen) && epoch === listEpoch;
     const appendPatches = cursor ? new Map<string, boolean>() : null;
     inflight.push({ token, gen, appendPatches });
@@ -221,7 +227,10 @@ export function createHistoryModel(bridge: DesktopBridge) {
     async function fetchPage(next: ListCursor | null): Promise<ListClipsResult> {
       const id = `${next ? "more" : "page1"}-${++request}`;
       let result: ListClipsResult;
-      if (measurement && identityPromise) {
+      if (filters) {
+        if (!bridge.search) throw new Error("此宿主未提供高级搜索。");
+        result = await bridge.search(id, next, normalized, favoritesOnly, filters);
+      } else if (measurement && identityPromise) {
         try {
           await invalidated;
           const identity = await identityPromise;
@@ -281,7 +290,8 @@ export function createHistoryModel(bridge: DesktopBridge) {
         if (search === timing) cancelSearchTiming();
         committedReceipt = null;
         if (reconcile === favoriteRefresh) favoriteRefresh = null;
-        store.setState({ error: readableError(error) });
+        const invalidTerms = filters && typeof error === "object" && error && "code" in error && error.code === "invalid_input";
+        store.setState({ error: invalidTerms ? "请检查筛选条件和成对的英文双引号，关键词最多 16 个。" : readableError(error) });
       }
     } finally {
       releaseSlot(token, gen);
@@ -335,6 +345,7 @@ export function createHistoryModel(bridge: DesktopBridge) {
   }
   function applyFavoriteChange(change: FavoriteChange & { changed?: boolean }) {
     const revision = BigInt(change.revision);
+    library?.onFavoriteChanged(change.clip_id);
     if (knownHistoryRevision !== null && revision < knownHistoryRevision) return;
     const advanced = knownHistoryRevision === null || revision > knownHistoryRevision;
     const missed = knownHistoryRevision !== null && revision > knownHistoryRevision + 1n;
@@ -358,13 +369,16 @@ export function createHistoryModel(bridge: DesktopBridge) {
     }
     if (advanced) void refreshStatus();
   }
-  async function setFavorite() {
+  // A Double Copy notification can refer to a row outside the active filter.
+  // Undo always clears that exact favorite and never changes the selection.
+  async function setFavorite(undoId?: string) {
     const state = store.getState();
     const selected = state.summaries.find(row => row.id === state.selectedId);
-    if (!active || !ready || !selected || !bridge.setFavorite || state.favoriteBusy || state.loading ||
+    const clipId = undoId ?? selected?.id;
+    if (!active || !ready || !clipId || !bridge.setFavorite || state.favoriteBusy || (!undoId && state.loading) ||
         state.status?.services.storage !== "ready" || state.status.state === "stopping") return;
     const token = lifetime, sel = selection, gen = generation;
-    const clipId = selected.id, desired = !selected.favorited;
+    const desired = undoId ? false : !selected?.favorited;
     unconfirmedFavorite = null;
     store.setState({ favoriteBusy: true, favoriteMessage: null });
     try {
@@ -374,7 +388,7 @@ export function createHistoryModel(bridge: DesktopBridge) {
       if (!active || token !== lifetime) return;
       const { summaries, favoritesOnly } = store.getState();
       const current = summaries.find(row => row.id === clipId);
-      const removedFromFavorites = !current && state.favoritesOnly && favoritesOnly && gen === generation && !desired;
+      const removedFromFavorites = !undoId && !current && state.favoritesOnly && favoritesOnly && gen === generation && !desired;
       if (current?.favorited === desired || removedFromFavorites) return;
       if (typeof error === "object" && error !== null && "code" in error && error.code === "timeout") {
         if (sel === selection) {
@@ -410,14 +424,14 @@ export function createHistoryModel(bridge: DesktopBridge) {
         if (knownHistoryRevision === null || missedRevision) knownHistoryRevision = revision;
         const missedHistory = previous !== null && (status.history.items !== previous.history.items || status.history.payload_bytes !== previous.history.payload_bytes);
         acceptStatus(status);
-        if (missedHistory) {
+        if (missedHistory && !(library && store.getState().selectedId)) {
           favoriteRefresh = null;
           invalidateMeasurement();
           clearSelection();
           store.setState({ cursor: null });
           wantPage1 = true;
           void pump();
-        } else if (missedRevision || startupListNeedsRefresh) {
+        } else if (missedHistory || missedRevision || startupListNeedsRefresh) {
           refreshFavoriteRows();
         }
       } while (statusAgain && active && token === lifetime);
@@ -451,14 +465,44 @@ export function createHistoryModel(bridge: DesktopBridge) {
       timer = null; wantPage1 = true; void pump();
     }, QUERY_DEBOUNCE_MS);
   }
+  function beginTagChange(tag: string) {
+    if (!active || store.getState().filters?.tag !== tag) return;
+    // The storage thread emits history_changed before returning the rename.
+    // Until the RPC settles, results for the former tag cannot prove that a
+    // selected clip has disappeared. Explicit prune events still take effect.
+    const change = { tag, generation };
+    changingTag = change;
+    listEpoch++;
+    store.setState({ cursor: null });
+    return () => {
+      if (changingTag !== change) return;
+      changingTag = null;
+      if (active && change.generation === generation && store.getState().filters?.tag === tag) refreshFavoriteRows();
+    };
+  }
+  function setFilters(filters: SearchFilters | null, reason?: "retarget") {
+    if (filters && (!bridge.search || measurement)) return;
+    const current = store.getState();
+    if (sameFilters(filters ?? noFilters, current.filters ?? noFilters)) return;
+    const next = filters && !sameFilters(filters, noFilters) ? { ...filters } : null;
+    if (reason === "retarget" && current.selectedId && current.filters?.tag &&
+        sameFilters({ ...current.filters, tag: next?.tag ?? "" }, next ?? noFilters)) {
+      // A committed rename preserves membership. Keep the editor (and its
+      // conflict warning) alive while replacing the old cursor.
+      store.setState({ filters: next });
+      refreshFavoriteRows();
+    } else restartFilter(current.favoritesOnly, next);
+  }
   function setFavoritesOnly(favoritesOnly: boolean) {
-    if (favoritesOnly === store.getState().favoritesOnly) return;
+    if (favoritesOnly !== store.getState().favoritesOnly) restartFilter(favoritesOnly, store.getState().filters);
+  }
+  function restartFilter(favoritesOnly: boolean, filters: SearchFilters | null) {
     generation += 1;
     favoriteRefresh = null;
     invalidateMeasurement();
     clearSelection();
     clearTimer();
-    store.setState({ favoritesOnly, summaries: [], cursor: null });
+    store.setState({ favoritesOnly, filters, summaries: [], cursor: null });
     wantPage1 = true;
     pump();
   }
@@ -469,10 +513,13 @@ export function createHistoryModel(bridge: DesktopBridge) {
     store.setState({ summaries: [], cursor: null, loading: true });
     void refresh();
   }
-  async function refresh(history = true): Promise<void> {
+  async function refresh(history = true, background = false): Promise<void> {
     if (!active || !bridge.available) return;
     void refreshStatus();
     if (history) {
+      // Reconcile the same immutable row across capture and tag events. This
+      // keeps the editor mounted, even for a selection on a later page.
+      if (background && library && store.getState().selectedId) return refreshFavoriteRows();
       favoriteRefresh = null;
       invalidateMeasurement();
       clearSelection();
@@ -553,8 +600,23 @@ export function createHistoryModel(bridge: DesktopBridge) {
           if (!active || token !== lifetime) { off(); return; }
           disposers.push(off);
         }
+        if (bridge.onPruned && !measurement) {
+          const off = await bridge.onPruned(ids => {
+            if (!active || token !== lifetime) return;
+            // Invalidate any earlier read before dropping snippets, even if the
+            // replacement list fails. A subsequent history_changed refills it.
+            listEpoch++;
+            const state = store.getState();
+            store.setState({ summaries: state.summaries.filter(row => !ids.has(row.id)), cursor: null });
+            if (state.selectedId && ids.has(state.selectedId)) clearSelection();
+            if (state.mergeItems.some(row => ids.has(row.id))) updateMerge(state.mergeItems.filter(row => !ids.has(row.id)));
+            library?.onPruned(ids);
+          });
+          if (!active || token !== lifetime) { off(); return; }
+          disposers.push(off);
+        }
         for (const name of ["history_changed", "status_changed"] as const) {
-          const off = await bridge.subscribe(name, () => { if (active && token === lifetime) void refresh(name === "history_changed"); });
+          const off = await bridge.subscribe(name, () => { if (active && token === lifetime) void refresh(name === "history_changed", true); });
           if (!active || token !== lifetime) { off(); return; }
           disposers.push(off);
         }
@@ -578,6 +640,7 @@ export function createHistoryModel(bridge: DesktopBridge) {
         if (measurement && started) void started.then(identity => measurement.stop(identity)).catch(() => {});
         active = false;
         favoriteRefresh = null;
+        changingTag = null;
         knownHistoryRevision = null;
         listStartedBeforeFirstStatus = false;
         lifetime++;
@@ -698,7 +761,8 @@ export function createHistoryModel(bridge: DesktopBridge) {
       if (active && token === lifetime && sequence === copyRequest) {
         store.setState(state => ({
           copyBusy: false,
-          mergeCopyMessage: message,
+          mergeCopyMessage: missingClipId && !state.mergeItems.some(item => item.id === missingClipId)
+            ? "未执行合并复制：已选列表已更新，请核对后再试。" : message,
           mergeMissingClipId: state.mergeItems.some(item => item.id === missingClipId) ? missingClipId : null,
           ...(mayHaveWritten ? { copyMessage: null } : {}),
         }));
@@ -760,5 +824,5 @@ export function createHistoryModel(bridge: DesktopBridge) {
     });
   }
   function copyIdentity() { return `${lifetime}:${generation}:${selection}`; }
-  return { store, start, refresh, refreshAfterRemoval, more, toggle, setEnabled, setQuery, setFavoritesOnly, setFavorite, selectClip, retryPreview, retryPng, morePreview, copyText: () => copy("text"), copyPng: () => copy("png"), copyIdentity, toggleMergeItem, removeMergeItem, moveMergeItem, clearMergeItems, canCopyMergedText, copyMergedText, mergeIdentity, measurementReceipt, acknowledgeMeasurement, cancelSearchTiming, confirmComposition, finishSearchTiming };
+  return { store, start, refresh, refreshAfterRemoval, more, toggle, setEnabled, setQuery, beginTagChange, setFilters, setFavoritesOnly, setFavorite, selectClip, retryPreview, retryPng, morePreview, copyText: () => copy("text"), copyPng: () => copy("png"), copyIdentity, toggleMergeItem, removeMergeItem, moveMergeItem, clearMergeItems, canCopyMergedText, copyMergedText, mergeIdentity, measurementReceipt, acknowledgeMeasurement, cancelSearchTiming, confirmComposition, finishSearchTiming };
 }

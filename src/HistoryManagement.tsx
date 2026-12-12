@@ -50,7 +50,7 @@ export function HistoryManagement({ control, ready, items, favorites, historyRev
   }
   return <section className="status-card" aria-label="历史管理" aria-busy={busy}>
     <h2>历史管理</h2>
-    <p className="notice">上限 10,000 条、正文载荷合计 256 MiB；不会自动删除。管理前请暂停收录，等待未保存队列为零。</p>
+    <p className="notice">历史最多 10,000 条，载荷合计 256 MiB。默认不自动删除，启用保留规则后会清理未收藏的历史。管理前请暂停收录，等待队列清空。</p>
     <div className="toolbar">
       <button disabled={disabled || !selectedId || selectedFavorited} onClick={() => setConfirmation({ action: "delete", clip_id: selectedId!, expected_items: items })}>删除选中条目</button>
       <button disabled={disabled || unprotected === 0} onClick={() => setConfirmation({ action: "clear", expected_items: items, expected_history_revision: historyRevision })}>清空未收藏历史</button>
@@ -63,6 +63,6 @@ export function HistoryManagement({ control, ready, items, favorites, historyRev
       <button disabled={busy} onClick={() => setConfirmation(null)}>取消</button>
     </div>}
     {message && <p role={failed ? "alert" : "status"}>{message}</p>}
-    <p className="notice">备份包含已保存的历史、格式数据、集合和模板，不含排除设置及未保存队列。备份位于数据目录的 backups 文件夹，恢复工具只写入新目录。</p>
+    <p className="notice">备份包含已保存的历史、收藏、标签、格式数据、集合和模板，不含排除设置及未保存队列。备份存入数据目录的 backups 文件夹。恢复只写入新目录，自动清理和连续复制收藏均会关闭。</p>
   </section>;
 }
