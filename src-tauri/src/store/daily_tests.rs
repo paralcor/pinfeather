@@ -29,6 +29,110 @@ fn enable(store: &mut Store, policy: RetentionPolicy) -> HistoryUsage {
     store.apply_retention(&preview.token).unwrap()
 }
 
+#[cfg(feature = "test-fixtures")]
+fn startup_file() -> std::path::PathBuf {
+    let root = std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap());
+    assert!(root.is_absolute());
+    let dir = root.join(format!("startup-open-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    dir.join("history.sqlite3")
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn opening_notifies_before_preflight_even_when_cleanup_is_off() {
+    let path = startup_file();
+    drop(Store::open(&path).unwrap());
+    let announced = std::cell::Cell::new(false);
+    // Supply evidence of a hot journal in the callback. If it runs after
+    // preflight, opening would either succeed or reach writable SQLite.
+    let journal = path.with_file_name("history.sqlite3-journal");
+    let result = Store::open_controlled(
+        &path,
+        || {
+            announced.set(true);
+            std::fs::write(&journal, b"retain").unwrap();
+            Ok(())
+        },
+        &|| panic!("read-only refusal must not authorize a writable open"),
+    );
+    assert!(announced.get());
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&journal).unwrap(), b"retain");
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn closing_before_writable_open_or_migration_commit_keeps_v3_intact() {
+    let path = startup_file();
+    let mut s = Store::open(&path).unwrap();
+    s.insert(&sample("v3")).unwrap();
+    s.conn
+        .execute_batch("DROP TABLE clip_tags; DROP TABLE retention; PRAGMA user_version=3;")
+        .unwrap();
+    drop(s);
+    let original = std::fs::read(&path).unwrap();
+    for denied in [1, 2] {
+        let calls = std::cell::Cell::new(0);
+        let result = Store::open_controlled(&path, || Ok(()), &|| {
+            calls.set(calls.get() + 1);
+            calls.get() < denied
+        });
+        assert!(result.is_err(), "authorization point {denied}");
+        assert_eq!(calls.get(), denied);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let conn = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+    }
+    assert_eq!(Store::open(&path).unwrap().usage().unwrap().items, 1);
+}
+
+#[test]
+fn startup_rechecks_inside_the_deletion_transaction_and_rolls_back_a_cancelled_commit() {
+    let mut s = Store::open_in_memory().unwrap();
+    for i in 0..520 {
+        s.insert(&sample(&format!("old-{i}"))).unwrap();
+    }
+    s.set_favorite(1, true, 5).unwrap();
+    s.replace_clip_tags(2, &[], &["old".into()]).unwrap();
+    s.conn
+        .execute("UPDATE retention SET enabled=1, max_days=1", [])
+        .unwrap();
+    assert!(matches!(check_database(&s.conn), Ok(SchemaState::Current)));
+    // Simulate another connection changing the file after the opening check.
+    s.conn
+        .execute("UPDATE clips SET text_full='broken' WHERE id=520", [])
+        .unwrap();
+    assert!(retention::startup(&mut s.conn, &|| true).is_err());
+    assert_eq!(s.usage().unwrap().items, 520);
+    s.conn
+        .execute("UPDATE clips SET text_full='A' WHERE id=520", [])
+        .unwrap();
+    for deny in [1, 2, 4] {
+        let calls = std::cell::Cell::new(0);
+        let result = retention::startup(&mut s.conn, &|| {
+            calls.set(calls.get() + 1);
+            calls.get() < deny
+        });
+        assert!(result.is_err(), "cancel check {deny}");
+        assert!(s.conn.is_autocommit());
+        assert_eq!(s.usage().unwrap().items, 520);
+        assert_eq!(s.clip_tags(2).unwrap().tags, ["old"]);
+    }
+    retention::startup(&mut s.conn, &|| true).unwrap();
+    assert_eq!(s.usage().unwrap().items, 1);
+    assert!(s.get(1).unwrap().is_some());
+    assert!(s.list_tags().unwrap().is_empty());
+}
+
 #[test]
 fn equal_counts_cannot_authorize_a_different_deletion_and_tokens_are_single_use() {
     let mut s = Store::open_in_memory().unwrap();
@@ -150,16 +254,21 @@ fn pruned_full_expiry_batch_returns_only_real_positive_unique_ids() {
     std::fs::create_dir(&dir).unwrap();
     let mut db = Store::open(&dir.join("history.sqlite3")).unwrap();
     // Populate a full database without 10,000 synchronous disk commits.
-    db.conn.execute_batch(
-        "BEGIN;
+    db.conn
+        .execute_batch(
+            "BEGIN;
          WITH RECURSIVE n(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM n WHERE id<10000)
          INSERT INTO clips(id,capture_id,captured_at_ms,text_full,preview,source_confidence,
              omitted_formats_json,payload_bytes)
          SELECT id, 'expired-'||id, 123,'A','A','unknown','[]',4 FROM n;
          INSERT INTO payloads SELECT id,'CF_UNICODETEXT',1,4,x'41000000' FROM clips;
          COMMIT;",
-    ).unwrap();
-    let policy = RetentionPolicy { max_days: 1, ..limit(10_000) };
+        )
+        .unwrap();
+    let policy = RetentionPolicy {
+        max_days: 1,
+        ..limit(10_000)
+    };
     let preview = db.preview_retention(policy).unwrap();
     assert_eq!(preview.remove_items, 10_000);
     let mut applied = db.apply_retention_with_pruned(&preview.token).unwrap();
@@ -172,11 +281,16 @@ fn pruned_full_expiry_batch_returns_only_real_positive_unique_ids() {
     live.captured_at_ms = JS_SAFE_INTEGER_MAX;
     let mut ids = Vec::new();
     for name in ["expired-a", "keep", "expired-b"] {
-        let snapshot = Snapshot { capture_id: name.to_owned(), ..live.clone() };
+        let snapshot = Snapshot {
+            capture_id: name.to_owned(),
+            ..live.clone()
+        };
         ids.push(db.insert(&snapshot).unwrap().clip_id);
     }
     db.set_favorite(ids[1], true, 123).unwrap();
-    db.conn.execute("UPDATE clips SET captured_at_ms=123", []).unwrap();
+    db.conn
+        .execute("UPDATE clips SET captured_at_ms=123", [])
+        .unwrap();
     let mut ack = db.insert(&live).unwrap();
     ack.pruned_ids.sort_unstable();
     assert_eq!(ack.pruned_ids, [ids[0], ids[2]]);
@@ -341,7 +455,7 @@ fn tag_input_and_distinct_name_caps_are_atomic() {
             .code,
         ErrorCode::CapacityExceeded
     );
-    assert_eq!(s.clip_tags(a).unwrap().tags, [long.clone()]);
+    assert_eq!(s.clip_tags(a).unwrap().tags, std::slice::from_ref(&long));
     s.replace_clip_tags(a, &[long], &["replacement".into()])
         .unwrap();
     assert_eq!(s.list_tags().unwrap().len(), 256);

@@ -440,7 +440,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const status = view.status;
   const normalizedQuery = normalizeQuery(view.query);
   const searching = normalizedQuery.ok && normalizedQuery.value.length > 0;
-  const label = !status ? "正在读取状态" : ({ listening: "正在收录", paused: "已暂停", overloaded: "已停止新增：队列或历史容量已满", failed: "存储或抓取异常", stopping: "正在退出", startup: "正在启动" })[status.state];
+  const checkingHistory = status?.services.storage === "starting";
+  const label = !status ? "正在读取状态" : checkingHistory ? "正在检查历史记录，收录已暂停" : ({ listening: "正在收录", paused: "已暂停", overloaded: "已停止新增：队列或历史容量已满", failed: "存储或抓取异常", stopping: "正在退出", startup: "正在启动" })[status.state];
   const retryCapture = status?.services.storage === "failed" && status.queue.items > 0;
   const pauseWhileStarting = canPauseWhileStarting(view);
   const captureChanging = (!!view.changing && !pauseWhileStarting) || isDrainingCaptureQueue(status);
@@ -476,7 +477,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const hasPng = selectedFormats?.includes("PNG") ?? false;
   const imageOnly = hasPng && !copyHasText;
   const copyDisabled = !actionsAllowed || (!!panel && !browsing) || autoBusy || !!view.copyBusy || view.loading || !status || status.state === "stopping" || status.services.storage !== "ready";
-  const mergeEditingDisabled = !actionsAllowed || status?.state === "stopping";
+  const mergeEditingDisabled = !actionsAllowed || checkingHistory || status?.state === "stopping";
   const favoriteDisabled = !actionsAllowed || (!!panel && !browsing) || view.favoriteBusy ||
     view.loading || !!view.error || status?.state === "stopping" || status?.services.storage !== "ready";
   return (
@@ -603,7 +604,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         <section className="status-card capture-bar" aria-label="收录状态">
           <div className="toolbar"><p role="status" aria-live="polite">{label}</p>
             {!panel && status && <dl className="counts">{historyCount}</dl>}
-            {!panel && <button disabled={closing || !status || captureChanging || (!status.capture.user_enabled && settingsBlocked) || (status.state === "stopping" && !retryCapture)} onClick={() => void (retryCapture ? model.toggle() : model.setEnabled(!status?.capture.user_enabled))}>{captureChanging ? "正在更改…" : retryCapture ? "重试保存" : status?.capture.user_enabled ? "暂停收录" : "开始收录"}</button>}
+            {!panel && <button disabled={closing || !status || checkingHistory || captureChanging || (!status.capture.user_enabled && settingsBlocked) || (status.state === "stopping" && !retryCapture)} onClick={() => void (retryCapture ? model.toggle() : model.setEnabled(!status?.capture.user_enabled))}>{captureChanging ? "正在更改…" : retryCapture ? "重试保存" : status?.capture.user_enabled ? "暂停收录" : "开始收录"}</button>}
           </div>
           {panel ? <>
             {diagnosticCounts}
@@ -624,7 +625,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             </div>
           </details>}
         </section>
-        {view.error && <p className="error" role="alert">{view.error}</p>}
+        {!checkingHistory && view.error && <p className="error" role="alert">{view.error}</p>}
         <div className="history-workspace">
         <div className="history-column">
         <section className="history-results" aria-labelledby="history-heading" aria-busy={view.loading}>
@@ -674,8 +675,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
               onClick={() => setLibraryOpen(true)}>加入集合（{picks.length} 条）</button>
           </div>}
           {panel && <p className="notice input-status" role="status">{view.loading ? "正在搜索，结果更新后可查看。" : view.error ? "暂时无法浏览，请刷新后重试。" : view.summaries.length === 0 ? "当前没有可浏览的结果。" : `结果对应搜索词：${view.query || "全部历史"}。${browsing ? "" : "按 ↓ 预览首条。"}`}</p>}
-          {view.loading && <p role="status">正在读取历史…</p>}
-          {!view.loading && !view.error && view.summaries.length === 0 && (view.favoritesOnly
+          {!checkingHistory && view.loading && <p role="status">正在读取历史…</p>}
+          {!checkingHistory && !view.loading && !view.error && view.summaries.length === 0 && (view.favoritesOnly
             ? <p className="notice" role="status">{searching ? "没有匹配的收藏。" : "暂无收藏。"}</p>
             : searching
             ? <p className="notice" role="status">没有匹配的历史正文。</p>

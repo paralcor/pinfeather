@@ -180,6 +180,13 @@ fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<Sche
     if conn.prepare("PRAGMA foreign_key_check").map_err(sql_error)?.exists([]).map_err(sql_error)? {
         return Err(unavailable());
     }
+    if state != SchemaState::Current || restoring || auto_cleanup {
+        // Preserve the read-only preflight and the check under the write lock.
+        // Each full pass already verifies positive IDs, nonempty formats and
+        // payload totals. Reuse it rather than scanning the same BLOBs again.
+        check_history_records(conn, None)?;
+        return Ok(state);
+    }
     let inconsistent: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM clips c WHERE id <= 0 OR payload_bytes !=
          (SELECT coalesce(sum(byte_size),0) FROM payloads WHERE clip_id=c.id)
@@ -190,11 +197,6 @@ fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<Sche
     if usage.items > MAX_HISTORY_ITEMS as i64 || usage.payload_bytes > MAX_HISTORY_PAYLOAD_BYTES as i64
         || !(0..=usage.items).contains(&usage.favorites) {
         return Err(unavailable());
-    }
-    // Reject unreadable history before any migration, restore destination
-    // creation, or writable open that could prune it at startup.
-    if state != SchemaState::Current || restoring || auto_cleanup {
-        check_history_records(conn, None)?;
     }
     Ok(state)
 }
@@ -219,10 +221,14 @@ fn check_text<'a>(
         || !text.chars().take(MAX_PREVIEW_SCALARS).eq(preview.chars()) {
         return Err(unavailable());
     }
-    let end = units.iter().position(|pair| *pair == [0, 0]).ok_or_else(unavailable)?;
-    if !text.encode_utf16().eq(units[..end].iter().copied().map(u16::from_le_bytes)) {
-        return Err(unavailable());
+    let mut remaining = units.iter();
+    for word in text.encode_utf16() {
+        if word == 0 || remaining.next() != Some(&word.to_le_bytes()) {
+            return Err(unavailable());
+        }
     }
+    let end = units.len() - remaining.len();
+    if remaining.next() != Some(&[0, 0]) { return Err(unavailable()); }
     Ok(Some(CheckedText { text, utf16: &data[..end * 2] }))
 }
 
@@ -242,7 +248,7 @@ fn history_statement(conn: &Connection, by_id: bool, metadata: bool) -> Contract
                AND ((format_name IN ('CF_UNICODETEXT','HTML Format') AND byte_size<={MAX_TEXT_FORMAT_BYTES})
                 OR (format_name='PNG' AND byte_size<={MAX_PNG_BYTES}
                     AND substr(data,1,8)=x'89504E470D0A1A0A'))) THEN sum(byte_size) END
-            FROM payloads WHERE clip_id=c.id)")
+            FROM payloads WHERE clip_id=c.id), c.id")
     } else { String::new() };
     let sql = format!("SELECT c.text_full, c.preview,
         CASE WHEN length(p.data) > {MAX_TEXT_FORMAT_BYTES} THEN x'' ELSE p.data END{extra}
@@ -271,7 +277,7 @@ fn valid_metadata(
         && omitted.iter().all(|name| !name.is_empty() && name.chars().count() <= 256)
 }
 
-fn check_history_record(row: &rusqlite::Row<'_>) -> ContractResult<()> {
+fn check_history_record(row: &rusqlite::Row<'_>) -> ContractResult<i64> {
     checked_row(row)?;
     let capture = row.get_ref(3).map_err(sql_error)?.as_str().map_err(|_| unavailable())?;
     let time = row.get(4).map_err(sql_error)?;
@@ -287,11 +293,12 @@ fn check_history_record(row: &rusqlite::Row<'_>) -> ContractResult<()> {
     let omitted: Vec<String> = serde_json::from_str(json).map_err(|_| unavailable())?;
     let bytes: i64 = row.get(8).map_err(sql_error)?;
     let actual: i64 = row.get(9).map_err(sql_error)?;
-    if bytes != actual || !(0..=MAX_PAYLOAD_TOTAL_BYTES as i64).contains(&bytes)
+    if row.get::<_, i64>(10).map_err(sql_error)? <= 0 || bytes != actual
+        || !(0..=MAX_PAYLOAD_TOTAL_BYTES as i64).contains(&bytes)
         || !valid_metadata(capture, time, process, owner, &omitted) {
         return Err(unavailable());
     }
-    Ok(())
+    Ok(bytes)
 }
 
 fn check_history_records(conn: &Connection, targets: Option<&[i64]>) -> ContractResult<()> {
@@ -304,9 +311,17 @@ fn check_history_records(conn: &Connection, targets: Option<&[i64]>) -> Contract
         }
     } else {
         let mut rows = statement.query([]).map_err(sql_error)?;
+        let mut items = 0;
+        let mut bytes = 0i64;
         while let Some(row) = rows.next().map_err(sql_error)? {
-            check_history_record(row)?;
+            items += 1;
+            bytes += check_history_record(row)?;
+            if items > MAX_HISTORY_ITEMS || bytes > MAX_HISTORY_PAYLOAD_BYTES as i64 {
+                return Err(unavailable());
+            }
         }
+        // The foreign key check and the unique favorite key already ensure
+        // there cannot be more favorites than clips (v1 has no favorites).
     }
     Ok(())
 }
@@ -404,6 +419,12 @@ enum InitPermit<'p> {
 }
 
 fn initialize_or_check(conn: &mut Connection, permit: InitPermit<'_>) -> ContractResult<()> {
+    initialize_controlled(conn, permit, &|| true)
+}
+
+fn initialize_controlled(
+    conn: &mut Connection, permit: InitPermit<'_>, authorize: &dyn Fn() -> bool,
+) -> ContractResult<()> {
     search::register(conn)?;
     conn.busy_timeout(Duration::from_millis(250)).map_err(sql_error)?;
     conn.pragma_update(None, "foreign_keys", true).map_err(sql_error)?;
@@ -443,6 +464,8 @@ fn initialize_or_check(conn: &mut Connection, permit: InitPermit<'_>) -> Contrac
         tx.execute_batch(tags::INDEX_SQL).map_err(sql_error)?;
         retention::initialize(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(sql_error)?;
+        // An existing database may still be upgrading as the user exits.
+        if state != SchemaState::Empty && !authorize() { return Err(unavailable()); }
     }
     tx.commit().map_err(sql_error)
 }
@@ -510,6 +533,12 @@ impl Store {
     /// Existing files are inspected read-only before changing journal mode or
     /// starting a write transaction. Opening failure never deletes/rebuilds them.
     pub fn open(path: &Path) -> ContractResult<Self> {
+        Self::open_controlled(path, || Ok(()), &|| true)
+    }
+
+    pub(crate) fn open_controlled(
+        path: &Path, checking: impl FnOnce() -> ContractResult<()>, authorize: &dyn Fn() -> bool,
+    ) -> ContractResult<Self> {
         if !path.is_absolute() { return Err(ContractError::invalid_input("history path must be absolute")); }
         let permit = match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => {
@@ -527,7 +556,8 @@ impl Store {
                     // one whose WAL holds the DROP) is rejected before any RW
                     // connection, which would checkpoint its WAL on close and
                     // rewrite the very scene we are refusing to adopt.
-                    if preflight(path)? == SchemaState::Empty {
+                    checking()?;
+                    if preflight(path)? == SchemaState::Empty || !authorize() {
                         return Err(unavailable());
                     }
                     InitPermit::Denied
@@ -541,10 +571,10 @@ impl Store {
             Err(_) => return Err(unavailable()),
         };
         let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE).map_err(sql_error)?;
-        initialize_or_check(&mut conn, permit)?;
+        initialize_controlled(&mut conn, permit, authorize)?;
         let journal: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0)).map_err(sql_error)?;
         if !journal.eq_ignore_ascii_case("wal") { return Err(unavailable()); }
-        retention::startup(&mut conn)?;
+        retention::startup(&mut conn, authorize)?;
         Ok(Self::from_connection(conn))
     }
 

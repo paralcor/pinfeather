@@ -213,14 +213,30 @@ impl Plan {
     }
 
     fn remove(&self, tx: &Transaction<'_>) -> ContractResult<()> {
-        if self.ids.is_empty() {
-            return Ok(());
-        }
-        let mut stmt = tx.prepare(
-            "DELETE FROM clips WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM favorites WHERE clip_id=?1)",
-        ).map_err(sql_error)?;
-        for id in &self.ids {
-            if stmt.execute([id]).map_err(sql_error)? != 1 {
+        self.remove_while(tx, &|| true)
+    }
+
+    fn remove_while(
+        &self,
+        tx: &Transaction<'_>,
+        authorize: &dyn Fn() -> bool,
+    ) -> ContractResult<()> {
+        for ids in self.ids.chunks(256) {
+            if !authorize() {
+                return Err(changed());
+            }
+            let parameters = std::iter::repeat_n("?", ids.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "DELETE FROM clips WHERE id IN ({parameters}) AND NOT EXISTS
+                (SELECT 1 FROM favorites WHERE clip_id=clips.id)"
+            );
+            if tx
+                .execute(&sql, rusqlite::params_from_iter(ids))
+                .map_err(sql_error)?
+                != ids.len()
+            {
                 return Err(changed());
             }
         }
@@ -251,7 +267,7 @@ pub(super) fn before_insert(
     Ok((remaining, plan.ids))
 }
 
-pub(super) fn startup(conn: &mut Connection) -> ContractResult<()> {
+pub(super) fn startup(conn: &mut Connection, authorize: &dyn Fn() -> bool) -> ContractResult<()> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
@@ -260,7 +276,19 @@ pub(super) fn startup(conn: &mut Connection) -> ContractResult<()> {
         // An impossible quota must not block opening the history to unstar
         // items, change the limit or disable cleanup.
         if let Some(plan) = Plan::build(&tx, policy, &read_usage(&tx)?, None)? {
-            plan.remove(&tx)?;
+            if !plan.ids.is_empty() {
+                // Journal setup can release the earlier write lock. Check the
+                // actual rows again under the lock that protects their deletion.
+                if super::check_database(&tx)? != super::SchemaState::Current {
+                    return Err(unavailable());
+                }
+                plan.remove_while(&tx, authorize)?;
+                // The host and shutdown decide under the same state lock.
+                // Losing this final decision rolls back every preceding batch.
+                if !authorize() {
+                    return Err(changed());
+                }
+            }
         }
     }
     tx.commit().map_err(sql_error)
@@ -317,10 +345,14 @@ impl Store {
     }
 
     pub fn apply_retention(&mut self, token: &str) -> ContractResult<HistoryUsage> {
-        self.apply_retention_with_pruned(token).map(|applied| applied.usage)
+        self.apply_retention_with_pruned(token)
+            .map(|applied| applied.usage)
     }
 
-    pub(crate) fn apply_retention_with_pruned(&mut self, token: &str) -> ContractResult<AppliedRetention> {
+    pub(crate) fn apply_retention_with_pruned(
+        &mut self,
+        token: &str,
+    ) -> ContractResult<AppliedRetention> {
         let pending = self.pending_retention.take().ok_or_else(changed)?;
         let preview = pending.preview;
         if token != preview.token {

@@ -150,7 +150,7 @@ export function createHistoryModel(bridge: DesktopBridge, library?: {
     }
   }
   function pump() {
-    if (!active || !ready || !bridge.available || !wantPage1) return;
+    if (!active || !ready || !bridge.available || !wantPage1 || store.getState().status?.services.storage === "starting") return;
     if (changingTag?.generation === generation && store.getState().filters?.tag === changingTag.tag) return;
     // Single dispatch gate: every path (timer, old-call settle, refresh, status
     // compensation) must honour the pending debounce instead of jumping ahead.
@@ -424,7 +424,18 @@ export function createHistoryModel(bridge: DesktopBridge, library?: {
         if (knownHistoryRevision === null || missedRevision) knownHistoryRevision = revision;
         const missedHistory = previous !== null && (status.history.items !== previous.history.items || status.history.payload_bytes !== previous.history.payload_bytes);
         acceptStatus(status);
-        if (missedHistory && !(library && store.getState().selectedId)) {
+        if (previous?.services.storage === "starting" && status.services.storage === "failed") {
+          listEpoch++;
+          clearTimer();
+          wantPage1 = false;
+          favoriteRefresh = null;
+          invalidateMeasurement();
+          store.setState({ loading: false, error: "历史检查失败，请核对数据目录后重新启动。", cursor: null });
+          continue;
+        }
+        const opened = previous?.services.storage === "starting" && status.services.storage === "ready";
+        if (opened) listEpoch++;
+        if (opened || (missedHistory && !(library && store.getState().selectedId))) {
           favoriteRefresh = null;
           invalidateMeasurement();
           clearSelection();
@@ -668,7 +679,8 @@ export function createHistoryModel(bridge: DesktopBridge, library?: {
   }
   async function setEnabled(enabled: boolean) {
     const current = store.getState();
-    if (!active || !current.status || (!enabled && isDrainingCaptureQueue(current.status)) ||
+    if (!active || !current.status || (enabled && current.status.services.storage === "starting") ||
+        (!enabled && isDrainingCaptureQueue(current.status)) ||
         (current.changing && (enabled || !canPauseWhileStarting(current)))) return;
     const token = lifetime, request = ++captureRequest;
     const ownsRequest = () => active && token === lifetime && request === captureRequest;

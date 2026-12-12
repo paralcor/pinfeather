@@ -91,6 +91,68 @@ fn apply(rt: &HostRuntime, items: i64) {
 }
 
 #[test]
+fn slow_auto_cleanup_returns_paused_then_notifies_without_late_capture() {
+    let root = PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap());
+    let dir = root.join(format!("slow-open-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("history.sqlite3");
+    let mut db = Store::open(&path).unwrap();
+    let preview = db
+        .preview_retention(RetentionPolicy {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    db.apply_retention(&preview.token).unwrap();
+    drop(db);
+    std::fs::write(
+        dir.join(crate::startup_capture::FILE_NAME),
+        br#"{"schema_version":1,"last_manual_state":"listening"}"#,
+    )
+    .unwrap();
+    let (release, held) = mpsc::channel();
+    let (event, events) = mpsc::channel();
+    let result = HostRuntime::create_with_startup_io(
+        Target::File(path),
+        dir.display().to_string(),
+        Arc::new(move |name, _| {
+            if name == "status_changed" {
+                let _ = event.send(());
+            }
+        }),
+        false,
+        None,
+        false,
+        move |store| {
+            let _ = held.recv_timeout(Duration::from_secs(8));
+            store.usage()
+        },
+        crate::config::read_settings,
+    );
+    let before = result
+        .as_ref()
+        .ok()
+        .map(|rt| (rt.status(), rt.set_enabled(true)));
+    let _ = release.send(());
+    let rt = result.unwrap();
+    let (status, start) = before.unwrap();
+    assert_eq!(status.services.storage, "starting");
+    assert!(!status.capture.admission_open);
+    assert!(start.is_err());
+    events.recv_timeout(Duration::from_secs(2)).unwrap();
+    wait(&rt, |s| s.services.storage == "ready");
+    assert_eq!(
+        rt.startup_capture().outcome,
+        crate::startup_capture::StartupOutcome::Blocked
+    );
+    assert!(!rt.status().capture.user_enabled);
+    rt.set_enabled(true).unwrap();
+    input(&rt, 1, 1000, "ready", 8);
+    assert_eq!(rt.status().history.items, 1);
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+#[test]
 fn expired_list_request_releases_storage_for_the_next_capture() {
     let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -244,7 +306,7 @@ fn double_copy_recognizes_windows_aliases_only_for_their_saved_payload() {
     capture(2, false, &["win32:16", "win32:1", "win32:7"]);
     assert_eq!(rt.status().history.favorites, 1);
     capture(3, false, &["win32:1", "win32:7"]);
-    assert_eq!(rt.status().history.favorites, 1, "format set changed");
+    assert_eq!(rt.status().history.favorites, 1, "a pair is consumed");
     capture(4, true, &["win32:2", "win32:9"]);
     capture(5, true, &["win32:2", "win32:9"]);
     assert_eq!(rt.status().history.favorites, 2);
@@ -265,6 +327,15 @@ fn double_copy_recognizes_windows_aliases_only_for_their_saved_payload() {
         capture(seq + 1, *png, &[extra]);
         assert_eq!(rt.status().history.favorites, 2, "unexpected match {extra}");
     }
+    // None of the previous pairs is eligible. Compare two fresh, otherwise
+    // identical captures, including an equally sized but different alias set.
+    capture(20, false, &["win32:1", "win32:16"]);
+    capture(21, false, &["win32:7", "win32:16"]);
+    assert_eq!(rt.status().history.favorites, 2, "different alias");
+    capture(22, false, &["win32:7"]);
+    assert_eq!(rt.status().history.favorites, 2, "missing alias");
+    capture(23, false, &["win32:7"]);
+    assert_eq!(rt.status().history.favorites, 3, "identical aliases");
     rt.shutdown(Duration::from_secs(3)).unwrap();
 }
 

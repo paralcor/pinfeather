@@ -1,4 +1,4 @@
-//! Store benchmarks and an optional HostRuntime deadline probe (test-fixtures).
+//! Store benchmarks and optional HostRuntime deadline probes (test-fixtures).
 //! Set PINFEATHER_TEST_DATA_ROOT to an
 //! existing absolute scratch directory with at least 5 GiB free for synthetic DBs.
 //! cargo test --release --offline --locked --manifest-path src-tauri/Cargo.toml
@@ -467,12 +467,17 @@ fn smoke() {
     }
 }
 
+fn require_release() {
+    #[cfg(debug_assertions)]
+    panic!("use cargo test --release");
+}
+
 /// Repetitive text used to force sixteen complete SQLite lower/instr passes
 /// through every row. Keep this opt-in because it asserts a time budget.
 #[test]
 #[ignore = "Release only, compare with the five-second host search deadline"]
 fn common_prefix_deadline() {
-    assert!(!cfg!(debug_assertions), "use cargo test --release");
+    require_release();
     let path = output_root("deadline").join("repeated.sqlite3");
     let store = Store::open(&path).unwrap();
     let bytes = seed(
@@ -538,10 +543,85 @@ fn time_prefix(label: &str, bytes: usize, mut query: impl FnMut() -> ListClipsRe
     );
 }
 
+/// Reopen a full synthetic library. The timestamps already predate the test.
+#[cfg(feature = "test-fixtures")]
+fn retention_startup(name: &'static str, enabled: bool, max_days: i64, expected: i64) {
+    use pinfeather_lib::{host::HostRuntime, store::retention::RetentionPolicy};
+    use std::{sync::Arc, time::Duration};
+    require_release();
+    let path = output_root(name).join("history.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    let preview = store
+        .preview_retention(RetentionPolicy {
+            enabled,
+            max_days,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(preview.can_apply);
+    store.apply_retention(&preview.token).unwrap();
+    drop(store);
+    let bytes = seed(
+        &path,
+        Profile {
+            name,
+            size: 10_000,
+            dense: true,
+        },
+    );
+    let started = Instant::now();
+    let opened = HostRuntime::for_test_file(path.clone(), Arc::new(|_, _| {}));
+    let returned = started.elapsed();
+    let host = opened.unwrap();
+    let mut status = host.status();
+    let initial = status.services.storage.clone();
+    while status.services.storage == "starting" {
+        assert!(!status.capture.user_enabled && !status.capture.admission_open);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(5));
+        status = host.status();
+    }
+    println!("retention startup={name} payload_bytes={bytes} initial={initial} returned_ns={} ready_ns={}",
+            returned.as_nanos(), started.elapsed().as_nanos());
+    assert!(!status.capture.user_enabled && !status.capture.admission_open);
+    assert_eq!(status.services.storage, "ready");
+    assert_eq!(status.history.items, expected);
+    assert_eq!(status.history.favorites, 2_000);
+    host.shutdown(Duration::from_secs(5)).unwrap();
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM clips"), expected);
+    assert_eq!(count("SELECT count(*) FROM clips JOIN favorites ON clips.id=favorites.clip_id WHERE clips.id%5=0"), 2_000);
+    assert_eq!(count("SELECT count(*) FROM payloads"), expected);
+    assert_eq!(count("SELECT count(*) FROM clip_tags"), expected / 3);
+    assert_eq!(count("SELECT count(*) FROM pragma_foreign_key_check"), 0);
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+#[ignore = "Release only, near-limit synthetic library"]
+fn retention_startup_deadline_off() {
+    retention_startup("off", false, 0, 10_000);
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+#[ignore = "Release only, near-limit synthetic library"]
+fn retention_startup_deadline_keep() {
+    retention_startup("keep", true, 0, 10_000);
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+#[ignore = "Release only, near-limit synthetic library"]
+fn retention_startup_deadline_expire() {
+    retention_startup("expire", true, 1, 2_000);
+}
+
 #[test]
 #[ignore = "Release only, requires a dedicated PINFEATHER_TEST_DATA_ROOT and 5 GiB free"]
 fn release_matrix() {
-    assert!(!cfg!(debug_assertions), "use cargo test --release");
+    require_release();
     let root = output_root("release");
     for (name, size, dense) in [
         ("1k", 1_000, false),

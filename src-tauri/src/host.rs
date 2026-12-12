@@ -174,6 +174,11 @@ struct StartupCaptureSave<'a>(&'a SharedRuntime);
 enum CaptureChange { Manual(u64), Startup(Instant) }
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
 
+enum StorageStartup {
+    CheckingHistory(StartupCapture),
+    Ready(Option<StartupCapture>),
+}
+
 impl Drop for StartupCaptureSave<'_> {
     fn drop(&mut self) {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner()).startup_capture_writes.saving -= 1;
@@ -475,7 +480,7 @@ impl HostRuntime {
         let startup_writer = std::thread::Builder::new().name("startup-capture-writer".into())
             .spawn(move || writer_shared.write_recovered_capture()).map_err(|_| cleanup())?;
         #[cfg(feature="test-fixtures")]let test_product=match &target{Target::Manual{product,..}=>Some(product.clone()),_=>None};
-        let(tx,rx)=mpsc::sync_channel(16);let(ready_tx,ready_rx)=mpsc::sync_channel(1);let storage_shared=shared.clone();
+        let(tx,rx)=mpsc::sync_channel(16);let(ready_tx,ready_rx)=mpsc::sync_channel(0);let storage_shared=shared.clone();
         let startup_deadline = Instant::now() + STARTUP_TIMEOUT;
         let storage=std::thread::Builder::new().name("history-storage".into()).spawn(move||{
             let settings_path=match &target{Target::File(path)=>Some(path.with_file_name("settings.json")),#[cfg(feature="test-fixtures")]Target::Manual{path,..}=>Some(path.with_file_name("settings.json")),#[cfg(feature="test-fixtures")]Target::Memory=>None};
@@ -501,7 +506,25 @@ impl HostRuntime {
             } else {
                 storage_shared.state.lock().unwrap_or_else(|e| e.into_inner()).settings_known = true;
             }
-            let opened=match target{Target::File(path)=>Store::open(&path),#[cfg(feature="test-fixtures")]Target::Memory=>Store::open_in_memory(),#[cfg(feature="test-fixtures")]Target::Manual{path,..}=>Store::open(&path)};
+            let mut startup = Some(startup);
+            // The rendezvous confirms that the host accepted maintenance before
+            // its startup deadline. A timed-out host cannot authorize deletion.
+            let accepted = std::cell::Cell::new(false);
+            let mut open = |path: &std::path::Path| Store::open_controlled(path, || {
+                if let Some(preference) = startup.take() {
+                    ready_tx.send(StorageStartup::CheckingHistory(preference)).map_err(|_| unavailable())?;
+                    accepted.set(true);
+                }
+                Ok(())
+            }, &|| {
+                let s = storage_shared.state.lock().unwrap_or_else(|e|e.into_inner());
+                accepted.get() && !s.stopping && !s.storage_failed
+            });
+            let opened = match target {
+                Target::File(path) => open(&path),
+                #[cfg(feature="test-fixtures")] Target::Memory => Store::open_in_memory(),
+                #[cfg(feature="test-fixtures")] Target::Manual{path,..} => open(&path),
+            };
             let mut store=opened.ok();
             let usage = store.as_ref().map(|db| {
                 let usage=storage_usage(db)?;
@@ -509,8 +532,8 @@ impl HostRuntime {
             });
             {
                 let mut state = storage_shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                // A startup timeout keeps capture blocked for this launch.
-                if !state.storage_failed {
+                // A failed startup or shutdown cannot be undone by a late open.
+                if !state.storage_failed && !state.stopping {
                     if let Some(Ok((usage,retention,double_copy))) = usage {
                         state.retention_enabled=retention;
                         state.double_copy_enabled=double_copy;
@@ -522,13 +545,26 @@ impl HostRuntime {
                     }
                 }
             }
-            let _=ready_tx.send(startup);
+            if ready_tx.send(StorageStartup::Ready(startup)).is_err() && accepted.get() {
+                storage_shared.notify_status();
+            }
             storage_loop(&storage_shared,&mut store,rx,read_preference);
             drop(store);
             storage_shared.notify_status();
         });
         let runtime=Self{clean_preview:Mutex::new(None),material_gate:Mutex::new(()),sharing:Default::default(),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
-        let Ok(startup) = ready_rx.recv_timeout(startup_deadline.saturating_duration_since(Instant::now())) else {
+        let receive = || ready_rx.recv_timeout(startup_deadline.saturating_duration_since(Instant::now()));
+        let initial = match receive() {
+            Ok(StorageStartup::Ready(Some(startup))) => Some((startup, false)),
+            Ok(StorageStartup::CheckingHistory(startup)) => match receive() {
+                Ok(StorageStartup::Ready(None)) => Some((startup, false)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Some((startup, true)),
+                _ => None,
+            },
+            _ => None,
+        };
+        drop(ready_rx);
+        let Some((startup, pending_history)) = initial else {
             if !production { return Err(cleanup()); }
             let mut state = runtime.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.settings_blocked = true;
@@ -541,6 +577,9 @@ impl HostRuntime {
             return Ok(runtime);
         };
         *runtime.shared.startup_capture.lock().unwrap_or_else(|e| e.into_inner()) = startup;
+        if pending_history {
+            runtime.block_startup_restore("正在检查历史记录。检查完成后，请手动开始收录。");
+        }
         if production {
             let shared=runtime.shared.clone();let(ready_tx,ready_rx)=mpsc::sync_channel(1);
             let capture=std::thread::Builder::new().name("clipboard-capture".into()).spawn(move||{
@@ -583,6 +622,7 @@ impl HostRuntime {
                 return Ok(runtime);
             }
         }
+        if pending_history { return Ok(runtime); }
         runtime.restore_capture_at_startup(startup_deadline, |startup| {
             let (tx, rx) = mpsc::sync_channel(1);
             runtime.queries.try_send(Query::VerifyStartupCapture(startup.clone(), tx)).ok()?;
@@ -594,7 +634,7 @@ impl HostRuntime {
 
     pub fn status(&self)->StatusResult{
         let s=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());let(items,bytes)=s.queue_usage();
-        StatusResult{revision:s.revision.to_string(),state:if s.storage_failed||s.admission==Admission::Failed{"failed"}else if s.stopping{"stopping"}else{match s.admission{Admission::Active=>"listening",Admission::Overloaded=>"overloaded",_=>"paused"}}.into(),services:ServiceReadiness{listener:if self.shared.listener_failed.load(std::sync::atomic::Ordering::Acquire){"failed"}else if s.listener_ready{"ready"}else if s.stopping{"stopped"}else{"not_started"}.into(),worker:s.worker_service.clone(),storage:if s.storage_failed{"failed"}else if s.storage_ready{"ready"}else{"stopped"}.into(),hotkey:"not_started".into(),target_observer:"not_started".into()},capture:CaptureFlags{user_enabled:s.user_enabled,admission_open:s.admission==Admission::Active,policy_epoch:s.epoch},counters:CaptureCounters{observed:s.counters.observed.to_string(),captured:s.counters.captured.to_string(),persisted:s.counters.persisted.to_string(),ignored:s.counters.ignored.to_string(),superseded:s.counters.superseded.to_string(),failed:s.counters.failed.to_string(),overloaded:s.counters.overloaded.to_string(),cancelled:s.counters.cancelled.to_string()},queue:QueueUsage{items:items as i64,bytes:bytes as i64},history:HistoryStatus{items:s.history.items,payload_bytes:s.history.payload_bytes,favorites:s.history.favorites,revision:s.history_revision.to_string()},data_dir:self.data_dir.clone(),versions:VersionsInfo{app:env!("CARGO_PKG_VERSION").into(),schema:SCHEMA_VERSION,worker_protocol:1},last_paste:None}
+        StatusResult{revision:s.revision.to_string(),state:if s.storage_failed||s.admission==Admission::Failed{"failed"}else if s.stopping{"stopping"}else{match s.admission{Admission::Active=>"listening",Admission::Overloaded=>"overloaded",_=>"paused"}}.into(),services:ServiceReadiness{listener:if self.shared.listener_failed.load(std::sync::atomic::Ordering::Acquire){"failed"}else if s.listener_ready{"ready"}else if s.stopping{"stopped"}else{"not_started"}.into(),worker:s.worker_service.clone(),storage:if s.storage_failed{"failed"}else if s.storage_ready{"ready"}else if s.stopping{"stopped"}else{"starting"}.into(),hotkey:"not_started".into(),target_observer:"not_started".into()},capture:CaptureFlags{user_enabled:s.user_enabled,admission_open:s.admission==Admission::Active,policy_epoch:s.epoch},counters:CaptureCounters{observed:s.counters.observed.to_string(),captured:s.counters.captured.to_string(),persisted:s.counters.persisted.to_string(),ignored:s.counters.ignored.to_string(),superseded:s.counters.superseded.to_string(),failed:s.counters.failed.to_string(),overloaded:s.counters.overloaded.to_string(),cancelled:s.counters.cancelled.to_string()},queue:QueueUsage{items:items as i64,bytes:bytes as i64},history:HistoryStatus{items:s.history.items,payload_bytes:s.history.payload_bytes,favorites:s.history.favorites,revision:s.history_revision.to_string()},data_dir:self.data_dir.clone(),versions:VersionsInfo{app:env!("CARGO_PKG_VERSION").into(),schema:SCHEMA_VERSION,worker_protocol:1},last_paste:None}
     }
     fn change_capture(&self,enabled:bool,change:CaptureChange)->ContractResult<Option<StartupCaptureSave<'_>>>{
         #[cfg(feature="test-fixtures")]if let Some(hook)=self.shared.before_policy.lock().unwrap_or_else(|e|e.into_inner()).clone(){hook();}

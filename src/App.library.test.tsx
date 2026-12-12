@@ -59,6 +59,51 @@ async function openLibrary() {
   await screen.findByLabelText("当前集合");
 }
 
+it("ends a deferred search if the background history check fails", async () => {
+  let state: StatusResult = {...status, state:"paused", services:{...status.services, storage:"starting"},
+    capture:{...status.capture, user_enabled:false,admission_open:false}};
+  let notify = () => {};
+  render(<App bridge={{...bridge, status:async()=>state, subscribe:async(name,handler)=>{
+    if(name==="status_changed") notify=handler;
+    return ()=>{};
+  }}}/>);
+  await screen.findByText(/正在检查历史记录/);
+  fill("搜索历史正文","第一篇");
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,75));});
+  state={...state, state:"failed", revision:"8",services:{...state.services, storage:"failed"}};
+  await act(async()=>notify());
+  await screen.findByText(/历史检查失败/);
+  expect(button("刷新").disabled).toBe(false);
+  expect(screen.queryByText("正在读取历史…")).toBeNull();
+});
+
+it("keeps controls closed during history checks and retries a stale first page even for an empty library", async () => {
+  const paused: StatusResult = {
+    ...status, state: "paused", capture: {...status.capture, user_enabled:false, admission_open:false},
+    history: {...status.history, items:0, payload_bytes:0, favorites:0},
+  };
+  let current: StatusResult = {...paused, services:{...paused.services,storage:"starting"}};
+  let notify = () => {};
+  const list = vi.fn<DesktopBridge["list"]>().mockRejectedValueOnce({code:"timeout"})
+    .mockImplementation(async request_id=>({request_id, summaries:[], normalized_query:"", next_cursor:null}));
+  const api: DesktopBridge = {...bridge, list, status:async()=>current, subscribe:async(name, handler)=>{
+    if(name==="status_changed") notify=handler;
+    return ()=>{};
+  }};
+  render(<App bridge={api}/>);
+  await screen.findByText(/正在检查历史记录/);
+  expect(button("开始收录").disabled).toBe(true);
+  expect(button("集合与模板").disabled).toBe(true);
+  expect(button("展开规则").disabled).toBe(true);
+  current = {...paused,revision:"5"};
+  await act(async () => { notify(); });
+  await screen.findByText(/暂无历史/);
+  expect(button("开始收录").disabled).toBe(false);
+  expect(button("集合与模板").disabled).toBe(false);
+  expect(screen.queryByText(/正在检查历史记录/)).toBeNull();
+  expect(list).toHaveBeenCalledTimes(2);
+});
+
 it("requires an explicit, preview-bound confirmation before granting access and never persists the credential", async () => {
   await openLibrary();
   expect(screen.queryByRole("button", { name: "确认授权" })).toBeNull();
