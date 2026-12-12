@@ -1,6 +1,6 @@
 import { LibraryDialog, PngExport, type HistoryPick } from "./LibraryDialog";
 import { HistoryManagement } from "./HistoryManagement";
-import { nativeManagement } from "./lib/history-management";
+import { nativeManagement, type ManagementRequest } from "./lib/history-management";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { nativeBridge, nativeEditorControl, nativeHotkeySettingsControl, nativePanelControl, nativeResidencyControl, nativeSettingsControl, nativeStartupCaptureControl, type DesktopBridge, type ManualPanelControl } from "./lib/desktop";
@@ -179,10 +179,34 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const timingsTsv = useMemo(() => samples.length ? searchTimingsTsv(samples) : "", [samples]);
   const libraryEnabled = !panel && !readOnlyView && bridge.available && !bridge.measurement;
   const [libraryOpen, setLibraryOpen] = useState(false);
-  const [picks, setPicks] = useState<HistoryPick[]>([]);
-  function togglePick({ id, preview }: ClipSummary) {
-    setPicks(previous => previous.some(p => p.id === id) ? previous.filter(p => p.id !== id)
-      : previous.length < 100 ? [...previous, { id, preview }] : previous);
+  const [selection, setPicks] = useState<HistoryPick[] | { verifyFavorites: string[] }>([]);
+  const picks = Array.isArray(selection) ? selection : [];
+  function afterRemoval(request: Exclude<ManagementRequest, { action: "backup" }>) {
+    model.refreshAfterRemoval();
+    setPicks(previous => {
+      if (!Array.isArray(previous)) return [];
+      // Discard stale snippets, including those from other pages. Only IDs survive a bulk clear.
+      return request.action === "clear" ? { verifyFavorites: previous.map(p => p.id) }
+        : previous.filter(p => p.id !== request.clip_id);
+    });
+  }
+  useEffect(() => {
+    if (Array.isArray(selection) || view.loading || view.error) return;
+    const favorites = new Map(view.summaries.filter(item => item.favorited).map(item => [item.id, item]));
+    setPicks(selection.verifyFavorites.flatMap(id => {
+      const row = favorites.get(id);
+      return row ? [{ id, preview: row.preview }] : [];
+    }));
+  }, [selection, view.loading, view.error, view.summaries]);
+  function togglePick({ id }: ClipSummary) {
+    const current = model.store.getState();
+    const row = current.summaries.find(item => item.id === id);
+    if (current.loading || current.error || !row) return;
+    setPicks(previous => {
+      if (!Array.isArray(previous)) return previous;
+      if (previous.some(p => p.id === id)) return previous.filter(p => p.id !== id);
+      return previous.length < 100 ? [...previous, { id, preview: row.preview }] : previous;
+    });
   }
   const [autoState,setAutoState]=useState<AutoPasteSnapshot|null>(null);
   const [autoBusy,setAutoBusy]=useState(false);
@@ -570,13 +594,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         {!panel && startupCaptureControl.available && <StartupCaptureSettings control={startupCaptureControl} closing={closing || status?.state === "stopping"} />}
         {!panel && !readOnlyView && hotkeyControl.available && <HotkeySettings control={hotkeyControl} closing={closing} />}
         {!panel && <ExclusionSettings control={settingsControl} closing={closing} onApplied={() => void model.refresh(false)} onBlocked={setSettingsBlocked} />}
-        {!panel && <HistoryManagement control={nativeManagement} ready={!closing && !!status && !status.capture.user_enabled && status.queue.items === 0 && status.services.storage === "ready" && !view.copyBusy && !view.loading} items={status?.history.items ?? 0} favorites={status?.history.favorites ?? 0} historyRevision={status?.history.revision ?? "0"} selectedId={view.selectedId} selectedFavorited={selectedItem?.favorited ?? false} onDiscardPicks={request => {
-          // A bulk clear can cover hidden pages. Drop the batch instead of retaining stale snippets.
-          setPicks(previous => request.action === "clear" ? [] : previous.filter(p => p.id !== request.clip_id));
-        }} onChanged={() => {
-          model.selectClip(null);
-          void model.refresh();
-        }} />}
+        {!panel && <HistoryManagement control={nativeManagement} ready={!closing && !!status && !status.capture.user_enabled && status.queue.items === 0 && status.services.storage === "ready" && !view.copyBusy && !view.loading} items={status?.history.items ?? 0} favorites={status?.history.favorites ?? 0} historyRevision={status?.history.revision ?? "0"} selectedId={view.selectedId} selectedFavorited={selectedItem?.favorited ?? false} onChanged={afterRemoval} onUnconfirmed={afterRemoval} />}
         {view.error && <p className="error" role="alert">{view.error}</p>}
         <section aria-labelledby="history-heading" aria-busy={view.loading}>
           <div className="toolbar"><h2 id="history-heading">最近历史</h2><button disabled={!actionsAllowed || view.loading} onClick={() => { if (actionsAllowed) void model.refresh(); }}>刷新</button></div>

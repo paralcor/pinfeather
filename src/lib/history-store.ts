@@ -462,6 +462,13 @@ export function createHistoryModel(bridge: DesktopBridge) {
     wantPage1 = true;
     pump();
   }
+  function refreshAfterRemoval() {
+    if (!active || !bridge.available) return;
+    // Pre-deletion reads cannot confirm a surviving row, even if the replacement fails.
+    generation++;
+    store.setState({ summaries: [], cursor: null, loading: true });
+    void refresh();
+  }
   async function refresh(history = true): Promise<void> {
     if (!active || !bridge.available) return;
     void refreshStatus();
@@ -753,5 +760,5 @@ export function createHistoryModel(bridge: DesktopBridge) {
     });
   }
   function copyIdentity() { return `${lifetime}:${generation}:${selection}`; }
-  return { store, start, refresh, more, toggle, setEnabled, setQuery, setFavoritesOnly, setFavorite, selectClip, retryPreview, retryPng, morePreview, copyText: () => copy("text"), copyPng: () => copy("png"), copyIdentity, toggleMergeItem, removeMergeItem, moveMergeItem, clearMergeItems, canCopyMergedText, copyMergedText, mergeIdentity, measurementReceipt, acknowledgeMeasurement, cancelSearchTiming, confirmComposition, finishSearchTiming };
+  return { store, start, refresh, refreshAfterRemoval, more, toggle, setEnabled, setQuery, setFavoritesOnly, setFavorite, selectClip, retryPreview, retryPng, morePreview, copyText: () => copy("text"), copyPng: () => copy("png"), copyIdentity, toggleMergeItem, removeMergeItem, moveMergeItem, clearMergeItems, canCopyMergedText, copyMergedText, mergeIdentity, measurementReceipt, acknowledgeMeasurement, cancelSearchTiming, confirmComposition, finishSearchTiming };
 }

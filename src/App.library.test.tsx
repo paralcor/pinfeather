@@ -370,6 +370,89 @@ it.each(["delete", "clear"])("discards cached picks after a committed %s times o
   expect(screen.queryByText("摘要1")).toBeNull();
 });
 
+async function uncertainRemoval(action: "delete" | "clear") {
+  const paused: StatusResult = { ...status, state: "paused", queue: { items: 0, bytes: 0 },
+    capture: { ...status.capture, user_enabled: false, admission_open: false } };
+  const pending: Array<{ finish(items: ClipSummary[]): void; fail(): void }> = [];
+  const list = vi.fn<DesktopBridge["list"]>(async request_id => new Promise((resolve, reject) => {
+    pending.push({
+      finish: summaries => resolve({ request_id, summaries, normalized_query: "", next_cursor: null }),
+      fail: () => reject({ code: "timeout" }),
+    });
+  }));
+  list.mockImplementationOnce(bridge.list);
+  render(<App bridge={{ ...bridge, status: async () => paused, list }} />);
+  const boxes = await screen.findAllByRole("checkbox", { name: /选入集合/ });
+  fireEvent.click(boxes[0]);
+  fireEvent.click(boxes[1]);
+  fireEvent.click(screen.getAllByRole("button", { name: "查看正文" })[0]);
+  await screen.findByText("完整1");
+  click(action === "delete" ? "删除选中条目" : "清空未收藏历史");
+  let timeout!: () => void;
+  manage.mockImplementationOnce(() => new Promise((_, reject) => { timeout = () => reject({ code: "timeout" }); }));
+  click("确认删除");
+  return { pending, timeout: () => act(async () => timeout()) };
+}
+
+it.each(["delete", "clear"] as const)("blocks stale picks across a %s timeout, failed auto-refresh and retry", async action => {
+  const h = await uncertainRemoval(action);
+  await h.timeout();
+  expect(screen.getByText(/操作未确认完成/)).toBeTruthy();
+  const stale = () => screen.queryByRole<HTMLInputElement>("checkbox", { name: "选入集合 · 历史 1" });
+  if (stale()) fireEvent.click(stale()!);
+  expect(screen.queryByRole("button", { name: "加入集合（2 条）" })).toBeNull();
+  expect(stale()?.disabled ?? true).toBe(true);
+  expect(h.pending).toHaveLength(1);
+  await act(async () => h.pending[0].fail());
+  expect(stale()?.disabled ?? true).toBe(true);
+  expect(button("刷新").disabled).toBe(false);
+  click("刷新");
+  expect(stale()?.disabled ?? true).toBe(true);
+  await act(async () => h.pending[1].finish(action === "delete" ? rows.slice(1) : []));
+  expect(stale()).toBeNull();
+  if (action === "delete") {
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "选入集合 · 历史 2" }).checked).toBe(true);
+    click("加入集合（1 条）");
+  } else {
+    expect(screen.queryByRole("button", { name: /加入集合/ })).toBeNull();
+    click("集合与模板");
+  }
+  await screen.findByLabelText("当前集合");
+  expect(screen.queryByText("摘要1")).toBeNull();
+});
+
+it("restores a surviving favorite after clear confirmation using only its fresh summary", async () => {
+  const h = await uncertainRemoval("clear");
+  await h.timeout();
+  expect(screen.queryByRole("button", { name: /加入集合/ })).toBeNull();
+  await act(async () => h.pending[0].finish([{ ...rows[1], favorited: true, preview: "核对后的收藏" }]));
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "选入集合 · 历史 2" }).checked).toBe(true);
+  click("加入集合（1 条）");
+  await screen.findByLabelText("当前集合");
+  expect(screen.queryByText("摘要1")).toBeNull();
+  expect(screen.queryByText("摘要2")).toBeNull();
+  expect(screen.getAllByText("核对后的收藏")).toHaveLength(2);
+});
+
+it("cannot revive a deleted pick through a pre-timeout response even after a failed replacement", async () => {
+  const h = await uncertainRemoval("delete");
+  click("刷新");
+  expect(h.pending).toHaveLength(1);
+  await h.timeout();
+  expect(h.pending).toHaveLength(2);
+  await act(async () => h.pending[1].fail());
+  await act(async () => h.pending[0].finish(rows));
+  expect(screen.queryByText("摘要1")).toBeNull();
+  expect(button("刷新").disabled).toBe(false);
+  click("刷新");
+  await act(async () => h.pending[2].finish(rows));
+  const box = screen.getByRole<HTMLInputElement>("checkbox", { name: "选入集合 · 历史 1" });
+  expect(box.checked).toBe(false);
+  expect(box.disabled).toBe(false);
+  fireEvent.click(box);
+  expect(button("加入集合（2 条）")).toBeTruthy();
+});
+
 it("omits all material actions in measurement mode including PNG export", async () => {
   const api: DesktopBridge = { ...bridge, measurement: {
     start: async () => ({ schema: 1, run_id: "test", attempt: "1", window: "1", session: null, model: "1" }),
