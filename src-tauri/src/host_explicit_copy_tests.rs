@@ -102,7 +102,15 @@ fn material_copy_uses_validated_history_and_origin_writer() {
 fn grants_in_any_text_format_never_reach_history() {
     let token = "0123456789ab4def8123456789abcdef.0123456789ab4defa123456789abcdef";
     let html = || WireFormat{name:"HTML Format".into(),data:STANDARD.encode(format!("<i>{token}</i>"))};
-    for formats in [vec![html()],vec![text("unrelated"),html()],vec![text(token)]] {
+    let rich=|body:String|WireFormat{name:"HTML Format".into(),data:STANDARD.encode(body)};
+    for formats in [vec![html()],vec![text("unrelated"),html()],vec![text(token)],
+        vec![rich(token.replace('.', "&#46;"))],vec![rich(token.replace('.', "&#x2E;"))],
+        vec![rich(token.replace('.', "</span><span>.</span><b>"))],
+        vec![rich(format!(r#"<a title="{}">link</a>"#,token.replace('.', "&period;")))],
+        vec![rich(token.replace('4', "&#52;"))],
+        vec![rich(token.replace('.', "<span hidden>x</span>&#46;"))],
+        vec![rich(token.replacen("ab", "a<span style='display: none'><span>x</span></span>b", 1))],
+        vec![rich(token.replace('.', "<style>strong{color:red}</style>&period;"))]] {
         let rt=HostRuntime::for_test_memory(Arc::new(|_,_|{})).unwrap();
         rt.set_enabled(true).unwrap();
         rt.inject_response(1,response(formats)).unwrap();

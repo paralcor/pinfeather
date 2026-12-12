@@ -228,8 +228,131 @@ fn conversation(pipe: HANDLE, snapshot: &Snapshot, stop: &AtomicBool) {
 }
 
 /// Avoid storing the grant when the user copies a token or a shell command.
-/// HTML Format holds the ASCII credential in an otherwise UTF-8 payload.
-pub(crate) fn contains_html_token(bytes: &[u8]) -> bool {
+/// Check literal bytes (including CF_HTML metadata) and decoded text.
+/// Tokenize only. No DOM, network access or execution of clipboard markup.
+pub(crate) fn contains_html_token(
+    bytes: &[u8],
+    deadline: std::time::Instant,
+) -> ContractResult<bool> {
+    use html5ever::tendril::StrTendril;
+    use html5ever::tokenizer::{
+        BufferQueue, CharacterTokens, StartTag, Tag, TagToken, Token, TokenSink, TokenSinkResult,
+        Tokenizer,
+    };
+    use std::cell::{Cell, RefCell};
+
+    fn hidden(tag: &Tag) -> bool {
+        matches!(tag.name.as_ref(), "script" | "style" | "template" | "head")
+            || tag.attrs.iter().any(|a| match a.name.local.as_ref() {
+                "hidden" => true,
+                "style" => {
+                    let css = a
+                        .value
+                        .split_ascii_whitespace()
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    css.contains("display:none") || css.contains("visibility:hidden")
+                }
+                _ => false,
+            })
+    }
+
+    #[derive(Default)]
+    struct Text {
+        all: RefCell<String>,
+        visible: RefCell<String>,
+        // Only track the outer hidden element and same-name descendants.
+        // Keep the unfiltered stream too, even for malformed or partial HTML.
+        skipping: RefCell<Option<(html5ever::LocalName, usize)>>,
+        in_attribute: Cell<bool>,
+    }
+    impl TokenSink for Text {
+        type Handle = ();
+        fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+            match token {
+                CharacterTokens(s) => {
+                    self.all.borrow_mut().push_str(&s);
+                    if self.skipping.borrow().is_none() {
+                        self.visible.borrow_mut().push_str(&s);
+                    }
+                }
+                TagToken(t) => {
+                    if t.attrs
+                        .iter()
+                        .any(|a| contains_ascii_token(a.value.as_bytes()))
+                    {
+                        self.in_attribute.set(true);
+                    }
+                    let mut skipping = self.skipping.borrow_mut();
+                    if let Some((name, depth)) = &mut *skipping {
+                        if *name == t.name {
+                            if t.kind == StartTag {
+                                *depth += 1;
+                            } else if *depth == 1 {
+                                *skipping = None;
+                            } else {
+                                *depth -= 1;
+                            }
+                        }
+                    } else if t.kind == StartTag
+                        && hidden(&t)
+                        && !matches!(
+                            t.name.as_ref(),
+                            "area"
+                                | "base"
+                                | "br"
+                                | "col"
+                                | "embed"
+                                | "hr"
+                                | "img"
+                                | "input"
+                                | "link"
+                                | "meta"
+                                | "param"
+                                | "source"
+                                | "track"
+                                | "wbr"
+                        )
+                    {
+                        *skipping = Some((t.name, 1));
+                    }
+                }
+                _ => {}
+            }
+            TokenSinkResult::Continue
+        }
+    }
+    if contains_ascii_token(bytes) {
+        return Ok(true);
+    }
+    if !bytes.contains(&b'&') && !bytes.contains(&b'<') {
+        return Ok(false);
+    }
+    let input = BufferQueue::default();
+    let parser = Tokenizer::new(Text::default(), Default::default());
+    let decoded = String::from_utf8_lossy(bytes);
+    let mut rest = decoded.as_ref();
+    // A single tag may carry many attributes. Recheck the worker deadline
+    // during tokenization, including before a tag has emitted its first token.
+    while !rest.is_empty() {
+        if std::time::Instant::now() >= deadline {
+            return Err(ContractError::new(
+                ErrorCode::Timeout,
+                "capture deadline exceeded",
+            ));
+        }
+        let (chunk, tail) = rest.split_at(rest.floor_char_boundary(1024));
+        input.push_back(StrTendril::from_slice(chunk));
+        let _ = parser.feed(&input);
+        rest = tail;
+    }
+    parser.end();
+    Ok(parser.sink.in_attribute.get()
+        || contains_ascii_token(parser.sink.all.into_inner().as_bytes())
+        || contains_ascii_token(parser.sink.visible.into_inner().as_bytes()))
+}
+
+fn contains_ascii_token(bytes: &[u8]) -> bool {
     fn uuid(b: &[u8]) -> bool {
         b[12] == b'4'
             && matches!(b[16], b'8' | b'9' | b'a' | b'b')
@@ -341,6 +464,24 @@ mod tests {
             serde_json::from_slice::<Value>(&response).unwrap()["ok"],
             false
         );
+    }
+
+    #[test]
+    fn html_inspection_preserves_normal_text_and_checks_the_capture_budget() {
+        let body = format!("{}<em>普通文字</em>", "段落".repeat(2200));
+        assert_eq!(
+            contains_html_token(body.as_bytes(), std::time::Instant::now())
+                .unwrap_err()
+                .code,
+            ErrorCode::Timeout
+        );
+        let deadline = std::time::Instant::now() + crate::clipboard::worker::CAPTURE_TIMEOUT;
+        assert!(!contains_html_token(body.as_bytes(), deadline).unwrap());
+        let split = format!(
+            "{}0123456789ab4def8123456789abcdef&#x2E;0123456789ab4defa123456789abcdef",
+            "段".repeat(330)
+        );
+        assert!(contains_html_token(split.as_bytes(), deadline).unwrap());
     }
 
     #[test]

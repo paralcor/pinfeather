@@ -188,6 +188,7 @@ pub struct ValidatedSnapshot {
     pub response: super::capture::CaptureResponse,
     pub payloads: Vec<crate::store::Payload>,
     pub internal_origin: Option<Vec<u8>>,
+    pub(crate) contains_grant: bool,
 }
 
 pub fn encode_snapshot(response: &super::capture::CaptureResponse) -> ContractResult<Vec<u8>> {
@@ -196,7 +197,7 @@ pub fn encode_snapshot(response: &super::capture::CaptureResponse) -> ContractRe
 }
 
 pub fn decode_snapshot(body: &[u8], request: &WorkerMessage) -> ContractResult<ValidatedSnapshot> {
-    let parsed = parse_snapshot(body)?;
+    let parsed = parse_snapshot(body, std::time::Instant::now() + super::worker::CAPTURE_TIMEOUT)?;
     check_correlation(request, &parsed.message())?;
     Ok(parsed)
 }
@@ -207,7 +208,7 @@ impl ValidatedSnapshot {
     }
 }
 
-pub(crate) fn parse_snapshot(body: &[u8]) -> ContractResult<ValidatedSnapshot> {
+pub(crate) fn parse_snapshot(body: &[u8], deadline: std::time::Instant) -> ContractResult<ValidatedSnapshot> {
     use super::capture::{CaptureResponse,CaptureResult,CaptureReason,format_limit,validate_payloads,MAX_FORMATS};
     use base64::{Engine,engine::general_purpose::STANDARD};
     let bad=||ContractError::protocol_error("invalid snapshot response");
@@ -256,7 +257,17 @@ pub(crate) fn parse_snapshot(body: &[u8]) -> ContractResult<ValidatedSnapshot> {
         if !(28..=256).contains(&bytes.len()) {return Err(bad());}
         internal_origin=Some(bytes);
     }
-    Ok(ValidatedSnapshot{response:r,payloads,internal_origin})
+    // Decode rich text outside the host admission lock.
+    let mut contains_grant = false;
+    for p in &payloads {
+        contains_grant = match p.format_name.as_str() {
+            "CF_UNICODETEXT" => crate::sharing::contains_token(&p.data),
+            "HTML Format" => crate::sharing::contains_html_token(&p.data, deadline)?,
+            _ => false,
+        };
+        if contains_grant { break; }
+    }
+    Ok(ValidatedSnapshot{response:r,payloads,internal_origin,contains_grant})
 }
 
 #[cfg(test)]

@@ -404,7 +404,7 @@ impl WorkerSupervisor {
                     if let Some(delay) = self.test_processing_delay {
                         std::thread::sleep(delay);
                     }
-                    match self.evaluate_frame(request, &bytes) {
+                    match self.evaluate_frame(request, &bytes, deadline) {
                         FrameOutcome::Accepted(ack) => {
                             if let Some(err) = self.reader_status().flatten() {
                                 return Err(self.fail_request(request, err, false));
@@ -434,7 +434,8 @@ impl WorkerSupervisor {
                         }
                         FrameOutcome::DiscardedLate => continue,
                         FrameOutcome::Failed(err) => {
-                            return Err(self.fail_request(request, err, false));
+                            let timed_out = err.code == ErrorCode::Timeout;
+                            return Err(self.fail_request(request, err, timed_out));
                         }
                     }
                 }
@@ -512,7 +513,7 @@ impl WorkerSupervisor {
         result
     }
 
-    fn evaluate_frame(&mut self, request: &WorkerMessage, bytes: &[u8]) -> FrameOutcome {
+    fn evaluate_frame(&mut self, request: &WorkerMessage, bytes: &[u8], deadline: Instant) -> FrameOutcome {
         if self.is_closing(){return FrameOutcome::Failed(ContractError::new(ErrorCode::Busy,"capture closing"));}
         let body = match std::str::from_utf8(bytes) {
             Ok(body) => body,
@@ -521,7 +522,7 @@ impl WorkerSupervisor {
             }
         };
         let reply = if self.config.snapshot {
-            match super::protocol::parse_snapshot(bytes) {Ok(s)=>WorkerReply::Snapshot(s),Err(e)=>return FrameOutcome::Failed(e)}
+            match super::protocol::parse_snapshot(bytes, deadline) {Ok(s)=>WorkerReply::Snapshot(s),Err(e)=>return FrameOutcome::Failed(e)}
         } else {
             match parse_worker_message_json(body) {Ok(m)=>WorkerReply::Ack(m),Err(e)=>return FrameOutcome::Failed(e)}
         };
@@ -912,7 +913,7 @@ mod r3_spawn_tests {
         rx.recv_timeout(Duration::from_secs(1)).unwrap();let deadline=Instant::now()+Duration::from_millis(200);control.publish(deadline);
         let mut owner=thread.join().unwrap();let request=WorkerMessage{version:1,capture_id:"m2-late".into(),policy_epoch:0};
         let late=serde_json::to_vec(&serde_json::json!({"version":1,"capture_id":"m2-late","policy_epoch":0})).unwrap();let _=frame_tx.send(late.clone());
-        assert!(matches!(owner.evaluate_frame(&request,&late),FrameOutcome::Failed(e) if e.code==ErrorCode::Busy));
+        assert!(matches!(owner.evaluate_frame(&request,&late,Instant::now()+CAPTURE_TIMEOUT),FrameOutcome::Failed(e) if e.code==ErrorCode::Busy));
         assert_eq!(owner.capture_snapshot(&request).unwrap_err().code,ErrorCode::Busy);
         assert_eq!(effects.spawns.load(Ordering::SeqCst),1);owner.close_until(deadline).unwrap();effects.assert_released_once();
     }

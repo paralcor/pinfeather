@@ -169,11 +169,7 @@ impl CaptureState {
             self.counters.ignored+=1;
             return;
         }
-        if response.payloads.iter().any(|p| match p.format_name.as_str() {
-            "CF_UNICODETEXT" => crate::sharing::contains_token(&p.data),
-            "HTML Format" => crate::sharing::contains_html_token(&p.data),
-            _ => false,
-        }) {
+        if response.contains_grant {
             self.counters.ignored += 1;
             return;
         }
