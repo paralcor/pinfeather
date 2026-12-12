@@ -6,6 +6,30 @@ fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+#[test]
+fn restored_inconsistent_text_cannot_enter_a_collection() {
+    let mut store = Store::open_in_memory().unwrap();
+    let source = history(&mut store, Some("原始内容"));
+    let saved = save(&mut store, sample()).unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE clips SET text_full='不同正文' WHERE id=?1",
+            [&source],
+        )
+        .unwrap();
+    let root =
+        std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap()).join(id());
+    std::fs::create_dir(&root).unwrap();
+    let backup = root.join("history.sqlite3");
+    store.backup_to(&backup).unwrap();
+    let dest = root.join("restored");
+    Store::restore_to_new_directory(&backup, &dest).unwrap();
+    let mut restored = Store::open(&dest.join("history.sqlite3")).unwrap();
+    assert!(append(&mut restored, &saved, vec![source]).is_err());
+    assert_eq!(restored.library(LibraryRequest::Load).unwrap(), saved);
+}
+
 fn sample() -> Library {
     Library {
         revision: "0".into(),

@@ -242,20 +242,43 @@ fn append_items(
         return Err(capacity());
     }
     let mut statement = conn
-        .prepare("SELECT text_full FROM clips WHERE id = ?1")
+        .prepare(
+            "SELECT c.text_full, p.data FROM clips c LEFT JOIN payloads p
+                  ON c.id=p.clip_id AND p.format_name='CF_UNICODETEXT' WHERE c.id = ?1",
+        )
         .map_err(sql_error)?;
     let mut bytes = 0;
     for id in clip_ids {
         let id = positive_id_as_i64(&parse_positive_id_str(&id)?);
-        let text = statement
-            .query_row([id], |r| r.get::<_, Option<String>>(0))
+        let (text, payload) = statement
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<Vec<u8>>>(1)?,
+                ))
+            })
             .optional()
             .map_err(sql_error)?
-            .ok_or_else(|| ContractError::new(ErrorCode::NotFound, "clip not found"))?
-            .ok_or_else(|| ContractError::invalid_input("clip has no Unicode text"))?;
+            .ok_or_else(|| ContractError::new(ErrorCode::NotFound, "clip not found"))?;
+        let text = text.ok_or_else(|| ContractError::invalid_input("clip has no Unicode text"))?;
         bytes += text.len();
         if text.len() > MAX_ITEM_BYTES || bytes > MAX_BYTES {
             return Err(capacity());
+        }
+        // A restored database may have a valid schema but a stale search projection.
+        // Compare through the first UTF-16 terminator, ignoring allocation padding.
+        let payload = payload.ok_or_else(unavailable)?;
+        if payload.len() > crate::contracts::MAX_TEXT_FORMAT_BYTES
+            || payload.len() % 2 != 0
+            || !payload.starts_with(
+                &text
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+        {
+            return Err(unavailable());
         }
         collection.items.push(Item {
             id: Uuid::new_v4().to_string(),
