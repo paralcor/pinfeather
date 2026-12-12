@@ -18,9 +18,14 @@ fn damaged_live_history_cannot_be_copied_or_appended() {
         "UPDATE clips SET preview='不同正文',text_full='不同正文' WHERE id=?1",
     ] {
         store.conn.execute(damage, [id]).unwrap();
-        assert_eq!(store.get(id).unwrap_err().code, ErrorCode::StorageUnavailable);
+        assert_eq!(
+            store.get(id).unwrap_err().code,
+            ErrorCode::StorageUnavailable
+        );
         assert!(store.editor_paste_text(id).is_err());
-        assert!(store.get_merged_utf16_text(&[first.parse().unwrap(), id]).is_err());
+        assert!(store
+            .get_merged_utf16_text(&[first.parse().unwrap(), id])
+            .is_err());
         let error = append(&mut store, &saved, vec![first.clone(), source.clone()]).unwrap_err();
         assert_eq!(error.code, ErrorCode::StorageUnavailable);
         assert_eq!(store.library(LibraryRequest::Load).unwrap(), saved);

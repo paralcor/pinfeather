@@ -364,18 +364,19 @@ fn contains_ascii_token(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn contains_token(bytes: &[u8]) -> bool {
-    fn uuid(bytes: &[u8]) -> bool {
-        bytes[24] == b'4'
-            && matches!(bytes[32], b'8' | b'9' | b'a' | b'b')
-            && bytes
-                .chunks_exact(2)
+    fn uuid(units: &[[u8; 2]]) -> bool {
+        units[12][0] == b'4'
+            && matches!(units[16][0], b'8' | b'9' | b'a' | b'b')
+            && units
+                .iter()
                 .all(|u| u[1] == 0 && matches!(u[0],b'0'..=b'9'|b'a'..=b'f'))
     }
-    bytes
-        .windows(130)
-        .step_by(2)
-        .any(|w| w[64] == b'.' && w[65] == 0 && uuid(&w[..64]) && uuid(&w[66..]))
+    let (units, _) = bytes.as_chunks::<2>();
+    units
+        .windows(65)
+        .any(|w| w[32] == [b'.', 0] && uuid(&w[..32]) && uuid(&w[33..]))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

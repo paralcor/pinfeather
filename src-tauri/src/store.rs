@@ -191,16 +191,16 @@ fn check_text<'a>(
         (Some(text), Some(data)) => (text, data),
         _ => return Err(unavailable()),
     };
-    if data.len() > MAX_TEXT_FORMAT_BYTES || data.len() % 2 != 0
+    let (units, trailing) = data.as_chunks::<2>();
+    if data.len() > MAX_TEXT_FORMAT_BYTES || !trailing.is_empty()
         || !text.chars().take(MAX_PREVIEW_SCALARS).eq(preview.chars()) {
         return Err(unavailable());
     }
-    let end = data.chunks_exact(2).position(|pair| pair == [0, 0]).ok_or_else(unavailable)? * 2;
-    let utf16 = &data[..end];
-    if !text.encode_utf16().eq(utf16.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]]))) {
+    let end = units.iter().position(|pair| *pair == [0, 0]).ok_or_else(unavailable)?;
+    if !text.encode_utf16().eq(units[..end].iter().copied().map(u16::from_le_bytes)) {
         return Err(unavailable());
     }
-    Ok(Some(CheckedText { text, utf16 }))
+    Ok(Some(CheckedText { text, utf16: &data[..end * 2] }))
 }
 
 // Reject oversize values as an invalid (unterminated) blob without loading
