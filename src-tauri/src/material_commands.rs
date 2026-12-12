@@ -1,0 +1,124 @@
+//! Restricted to the main product window. No reader command takes a path or
+//! raw clipboard data from the renderer.
+use super::{authorize_main, join_failed};
+use crate::{
+    contracts::{
+        parse_positive_id_str, positive_id_as_i64, ContractError, ContractResult, ErrorCode,
+    },
+    host::{
+        materials::{Delivery, Output},
+        HostRuntime,
+    },
+    measurement::Measurement,
+    store::library::{Library, LibraryRequest},
+};
+use serde_json::Value;
+use std::sync::Arc;
+use tauri::{Manager, State, WebviewWindow};
+
+fn authorize(window: &WebviewWindow) -> ContractResult<()> {
+    authorize_main(window)?;
+    if window
+        .try_state::<Measurement>()
+        .is_none_or(|m| m.0.is_some())
+    {
+        return Err(ContractError::new(
+            ErrorCode::PermissionUnknown,
+            "regular desktop mode required",
+        ));
+    }
+    Ok(())
+}
+fn parse<T: serde::de::DeserializeOwned>(request: Value) -> ContractResult<T> {
+    let invalid = || ContractError::invalid_input("invalid material request");
+    if !request.is_object() {
+        return Err(invalid());
+    }
+    serde_json::from_value(request).map_err(|_| invalid())
+}
+
+#[tauri::command]
+pub(crate) async fn library_v1(
+    window: WebviewWindow,
+    runtime: State<'_, Arc<HostRuntime>>,
+    request: Value,
+) -> ContractResult<Library> {
+    authorize(&window)?;
+    let rt = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rt.materials(parse::<LibraryRequest>(request)?))
+        .await
+        .map_err(|_| join_failed())?
+}
+
+#[tauri::command]
+pub(crate) async fn deliver_v1(
+    window: WebviewWindow,
+    runtime: State<'_, Arc<HostRuntime>>,
+    request: Value,
+) -> ContractResult<Output> {
+    authorize(&window)?;
+    let rt = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rt.deliver(parse::<Delivery>(request)?))
+        .await
+        .map_err(|_| join_failed())?
+}
+
+#[tauri::command]
+pub(crate) async fn export_png_v1(
+    window: WebviewWindow,
+    runtime: State<'_, Arc<HostRuntime>>,
+    request: Value,
+) -> ContractResult<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Selection {
+        clip_id: String,
+    }
+    authorize(&window)?;
+    let id = positive_id_as_i64(&parse_positive_id_str(
+        &parse::<Selection>(request)?.clip_id,
+    )?);
+    let rt = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rt.export_png(id))
+        .await
+        .map_err(|_| join_failed())?
+}
+
+#[tauri::command]
+pub(crate) async fn revoke_share_v1(
+    window: WebviewWindow,
+    runtime: State<'_, Arc<HostRuntime>>,
+) -> ContractResult<()> {
+    authorize(&window)?;
+    let rt = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rt.revoke_share())
+        .await
+        .map_err(|_| join_failed())
+}
+
+#[tauri::command]
+pub(crate) async fn share_status_v1(
+    window: WebviewWindow,
+    runtime: State<'_, Arc<HostRuntime>>,
+) -> ContractResult<Option<String>> {
+    authorize(&window)?;
+    Ok(runtime.share_status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn no_arbitrary_write_or_path_from_webview() {
+        let request = json!({"op":"export","collection_id":"c","revision":"1","template_id":null,"params":{}});
+        assert!(parse::<Delivery>(request.clone()).is_ok());
+        for extra in ["path", "text", "token", "html"] {
+            let mut extra_request = request.clone();
+            extra_request[extra] = json!("forbidden");
+            assert!(parse::<Delivery>(extra_request).is_err());
+        }
+        assert!(parse::<Delivery>(json!(["share", "1", "c", null, {}])).is_err());
+        assert!(parse::<LibraryRequest>(json!({"op":"load","path":"x"})).is_err());
+    }
+}

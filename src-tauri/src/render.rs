@@ -64,6 +64,17 @@ fn append(out: &mut String, text: &str) -> ContractResult<()> {
     Ok(())
 }
 
+// A preview is also a promise that this exact text fits the native copy path.
+fn checked_output(text: String) -> ContractResult<String> {
+    if text.encode_utf16().count() >= crate::contracts::MAX_TEXT_FORMAT_BYTES / 2 {
+        return Err(ContractError::new(
+            ErrorCode::CapacityExceeded,
+            "clipboard text too large",
+        ));
+    }
+    Ok(text)
+}
+
 pub(crate) fn render<'a>(
     items: impl IntoIterator<Item = &'a str>,
     template: Option<&str>,
@@ -88,7 +99,7 @@ pub(crate) fn render<'a>(
     }
     let Some(body) = template else {
         return if params.is_empty() {
-            Ok(material)
+            checked_output(material)
         } else {
             Err(invalid())
         };
@@ -109,7 +120,7 @@ pub(crate) fn render<'a>(
     if used.len() != params.len() {
         return Err(invalid());
     }
-    Ok(out)
+    checked_output(out)
 }
 #[cfg(test)]
 mod tests {
@@ -161,6 +172,21 @@ mod tests {
             let params = Params::from([(name.to_owned(), value.into())]);
             assert!(render(["x"], Some("{{材料}} {{x}}"), &params).is_err());
         }
+    }
+
+    #[test]
+    fn clipboard_limit_counts_the_trailing_nul_for_each_delivery() {
+        let boundary = "a".repeat(MAX_OUTPUT);
+        let below = &boundary[1..];
+        assert!(render([below], None, &Params::new()).is_ok());
+        assert!(render([boundary.as_str()], None, &Params::new()).is_err());
+        assert!(render([below], Some("x{{材料}}"), &Params::new()).is_err());
+        assert!(render(
+            [&format!("é{}", &boundary[2..]) as &str],
+            None,
+            &Params::new()
+        )
+        .is_ok());
     }
 
     #[test]

@@ -169,6 +169,14 @@ impl CaptureState {
             self.counters.ignored+=1;
             return;
         }
+        if response.payloads.iter().any(|p| match p.format_name.as_str() {
+            "CF_UNICODETEXT" => crate::sharing::contains_token(&p.data),
+            "HTML Format" => crate::sharing::contains_html_token(&p.data),
+            _ => false,
+        }) {
+            self.counters.ignored += 1;
+            return;
+        }
         let bytes=response.payloads.iter().map(|p|p.data.len() as u64).sum::<u64>();
         let (reserved,reserved_bytes)=self.queue_usage();
         if self.history.items as u64+reserved as u64>=crate::contracts::MAX_HISTORY_ITEMS || (self.history.payload_bytes as u64).saturating_add(reserved_bytes).saturating_add(bytes)>crate::contracts::MAX_HISTORY_PAYLOAD_BYTES {

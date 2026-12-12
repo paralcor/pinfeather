@@ -1,4 +1,6 @@
 //! The caller is the Tauri-injected window, never a client-supplied label.
+#[path="material_commands.rs"]
+pub(crate) mod materials;
 use std::sync::Arc;
 use crate::{contracts::*,host::HostRuntime};
 use crate::startup_capture::StartupCaptureSnapshot;

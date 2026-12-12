@@ -79,6 +79,40 @@ impl Drop for MockWriter {
 }
 struct Fixture {runtime:Arc<HostRuntime>,control:Arc<Control>,entered:mpsc::Receiver<()>,release:mpsc::SyncSender<()>,committed:mpsc::Receiver<()>}
 impl Drop for Fixture {fn drop(&mut self){let _=self.release.try_send(());let _=self.runtime.shutdown(Duration::from_secs(2));}}
+#[test]
+fn material_copy_uses_validated_history_and_origin_writer() {
+    use crate::store::library::{LibraryRequest,Collection};
+    use super::materials::{Action,Delivery};
+    let f=fixture(vec![text("原文📌")]);
+    let mut library=f.runtime.materials(LibraryRequest::Load).unwrap();
+    let id=uuid::Uuid::new_v4().to_string();
+    library.collections.push(Collection{id:id.clone(),name:"示例".into(),items:vec![]});
+    let saved=f.runtime.materials(LibraryRequest::Save{library}).unwrap();
+    let appended=f.runtime.materials(LibraryRequest::Append{revision:saved.revision,collection_id:id.clone(),clip_ids:vec!["1".into()]}).unwrap();
+    let req=Delivery{op:Action::Copy,revision:appended.revision,collection_id:id,template_id:None,params:Default::default()};
+    assert_eq!(f.runtime.deliver(req).unwrap().text,"原文📌");
+    let result=f.control.written.lock().unwrap();
+    assert_eq!(result.emptied,1);
+    let data=&result.transferred.iter().find(|(name,_)|name=="CF_UNICODETEXT").unwrap().1;
+    assert_eq!(data,&"原文📌".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    assert!(result.transferred.len()>=2);
+}
+
+#[test]
+fn grants_in_any_text_format_never_reach_history() {
+    let token = "0123456789ab4def8123456789abcdef.0123456789ab4defa123456789abcdef";
+    let html = || WireFormat{name:"HTML Format".into(),data:STANDARD.encode(format!("<i>{token}</i>"))};
+    for formats in [vec![html()],vec![text("unrelated"),html()],vec![text(token)]] {
+        let rt=HostRuntime::for_test_memory(Arc::new(|_,_|{})).unwrap();
+        rt.set_enabled(true).unwrap();
+        rt.inject_response(1,response(formats)).unwrap();
+        let status=rt.status();
+        assert_eq!(status.counters.ignored,"1");
+        assert_eq!((status.history.items,status.queue.items),(0,0));
+        rt.shutdown(Duration::from_secs(2)).unwrap();
+    }
+}
+
 fn fixture(formats:Vec<WireFormat>)->Fixture {
     let(tx,rx)=mpsc::sync_channel(8);
     let runtime=Arc::new(HostRuntime::for_test_memory(Arc::new(move|name,_|{if name=="history_changed"{let _=tx.try_send(());}})).unwrap());

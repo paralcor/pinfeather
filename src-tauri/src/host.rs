@@ -13,9 +13,12 @@ enum SettingsEdit {
 
 struct WritePermit(Arc<AtomicBool>);
 impl Drop for WritePermit {fn drop(&mut self){self.0.store(false,Ordering::Release);}}
+#[path="materials.rs"]
+pub(crate) mod materials;
 enum CopySource {
     Single(i64, WriteFormat),
     MergedText(Vec<i64>),
+    Material(Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -122,6 +125,7 @@ pub enum HistoryManagement {
 pub struct HistoryManagementResult { pub items:u64, pub favorites:u64, pub deleted:u64, pub backup_path:Option<String> }
 
 enum Query {
+    Library(crate::store::library::LibraryRequest, Instant, SyncSender<ContractResult<crate::store::library::Library>>),
     AutoCopy(i64,u32,Arc<crate::auto_paste::Cancellation>,Arc<WritePermit>,SyncSender<Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>>),
     EditorText(i64, Arc<crate::auto_paste::Cancellation>, SyncSender<ContractResult<String>>),
     VerifyStartupCapture(StartupCapture, SyncSender<(StartupCapture, bool)>),
@@ -135,6 +139,8 @@ enum Query {
     Fault(bool,SyncSender<ContractResult<()>>),
 }
 pub struct HostRuntime {
+    material_gate: Mutex<()>,
+    sharing: crate::sharing::Sharing,
     pub shared:Arc<SharedRuntime>,
     queries:SyncSender<Query>,
     storage:Mutex<Option<JoinHandle<()>>>,
@@ -466,7 +472,7 @@ impl HostRuntime {
             drop(store);
             storage_shared.notify_status();
         });
-        let runtime=Self{shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
+        let runtime=Self{material_gate:Mutex::new(()),sharing:Default::default(),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
         let Ok(startup) = ready_rx.recv_timeout(startup_deadline.saturating_duration_since(Instant::now())) else {
             if !production { return Err(cleanup()); }
             let mut state = runtime.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -920,6 +926,7 @@ impl HostRuntime {
     #[cfg(feature="test-fixtures")]
     pub fn set_test_fault(&self,enabled:bool)->ContractResult<()> {let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::Fault(enabled,tx)).map_err(|_|unavailable())?;self.shared.wake.notify_all();rx.recv_timeout(Duration::from_secs(3)).map_err(|_|unavailable())?}
     pub fn begin_shutdown(&self,deadline:Instant){
+        self.sharing.seal();
         {let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.closing.publish(deadline);state.stop_observing();}
         self.shared.revoke_copy_owner();
         self.shared.wake.notify_all();
@@ -1000,6 +1007,7 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySo
             crate::png_clip::validate(&data)?;
             (WriteFormat::Png, data)
         }
+        CopySource::Material(data) => (WriteFormat::Text, data),
         CopySource::MergedText(ids) => {
             if shared.state.lock().unwrap_or_else(|e| e.into_inner()).storage_failed {
                 return Err(unavailable().into());
@@ -1179,6 +1187,9 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
                 let(result,receipt)=execute_copy_checked(shared,store,CopySource::Single(id, WriteFormat::Text),cancel.deadline(),Some((baseline,cancel)));
                 let result=match result{Ok(_)=>receipt.ok_or(ClipboardFact::Unknown),Err(f)=>Err(if f.error.code==ErrorCode::ClipboardChanged{ClipboardFact::Changed}else if f.may_have_written{ClipboardFact::Unknown}else{ClipboardFact::NotWritten})};
                 drop(permit);let _=reply.send(result);shared.wake.notify_all();
+            }
+            Ok(Query::Library(request, deadline, reply)) => {
+                let _ = reply.send(materials::on_storage(shared,store,request,deadline));
             }
             Ok(Query::VerifyStartupCapture(mut startup, reply)) => {
                 let current = startup.startup_file_current(&read_preference);
