@@ -157,11 +157,22 @@ describe.skipIf(Boolean(unavailable))(`Windows release pair builder (${unavailab
     }
   });
 
+  it("launches a paused isolated profile even when the installation path contains !", () => {
+    const lines = readFileSync(join(repoRoot, "tools/Start-Preview.cmd"), "utf8").trim().split(/\r?\n/);
+    expect(lines).toContain("setlocal DisableDelayedExpansion");
+    expect(lines).toContain("if not defined LOCALAPPDATA exit /b 2");
+    expect(lines.at(-1)).toBe('start "" "%~dp0pinfeather.exe" --preview-data-dir "%LOCALAPPDATA%\\Pinfeather-Preview"');
+  });
+
   it("packages the CLI, safe launcher and guide only in preview mode", () => {
     const build = fixture({ preview: true });
     expect(build.status, build.stderr).toBe(0);
     expect(build.steps).toEqual(["host", "verify", "editor", "restore", "cli"]);
-    expect(readdirSync(build.output).sort()).toEqual(["LICENSE", "PREVIEW.md", "Start-Preview.cmd", "history_restore.exe", "pinfeather-cli.exe", "pinfeather-editor.exe", "pinfeather.exe"]);
+    const members = ["LICENSE", "PREVIEW.md", "Start-Preview.cmd", "history_restore.exe", "pinfeather-cli.exe", "pinfeather-editor.exe", "pinfeather.exe"];
+    expect(readdirSync(build.output).sort()).toEqual([...members, "SHA256SUMS.txt"].sort());
+    const actual = readFileSync(join(build.output, "SHA256SUMS.txt"), "utf8").trim().split(/\r?\n/);
+    const expected = members.map(name => createHash("sha256").update(readFileSync(join(build.output, name))).digest("hex") + "  " + name);
+    expect(actual.sort()).toEqual(expected.sort());
   });
   it("never delivers a partial preview on a failed restore build", () => {
     const build = fixture({ preview: true, failure: "restore" });

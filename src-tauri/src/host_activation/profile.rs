@@ -25,6 +25,42 @@ pub(crate) struct Profile {
 }
 
 impl Profile {
+    /// The convenience launcher must never redirect a preview upgrade into an
+    /// existing profile. Explicit --data-dir continues to support aliases.
+    pub(crate) fn open_preview(path: &Path) -> io::Result<Self> {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let denied = || io::Error::other("preview requires an unlinked local directory");
+        for part in path.ancestors() {
+            match fs::symlink_metadata(part) {
+                Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => return Err(denied()),
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        let profile = Self::open(path)?;
+        if !profile.path.as_os_str().eq_ignore_ascii_case(path.as_os_str()) {
+            return Err(denied());
+        }
+        // A normal looking directory can itself contain a linked history file.
+        for entry in fs::read_dir(&profile.path)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(denied());
+            }
+            if !meta.is_file() { continue; }
+            let file = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(entry.path())?;
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if info.nNumberOfLinks != 1 { return Err(denied()); }
+        }
+        Ok(profile)
+    }
+
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         if !path.is_absolute()
             || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))

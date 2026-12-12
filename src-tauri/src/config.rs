@@ -172,6 +172,7 @@ pub enum LaunchMode {
 pub struct SessionCheckArgs { pub profile_dir: PathBuf, pub grant_file: PathBuf }
 
 pub struct HostArgs {
+    pub(crate) isolated_preview: bool,
     pub data_dir: PathBuf,
     pub start_paused: bool,
     pub enable_auto_paste_p1: bool,
@@ -230,6 +231,16 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
         return Ok(LaunchMode::Worker);
     }
 
+    if let [flag, value] = args.as_slice() {
+        if flag == "--preview-data-dir" {
+            return Ok(LaunchMode::Host(HostArgs {
+                data_dir: normalize_data_dir(value)?,
+                isolated_preview: true, start_paused: true,
+                enable_auto_paste_p1: false, editor_observation: None,
+                native_editor: None, measurement: None,
+            }));
+        }
+    }
     let mut data_dir: Option<PathBuf> = None;
     let mut start_paused = false;
     let mut enable_auto_paste_p1 = false;
@@ -294,6 +305,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
         Some(crate::measurement::MeasureArgs::parse(&measurement["--measure-run-id"],&measurement["--measure-output"],&measurement["--measure-cold-start-qpc"],&measurement["--measure-qpc-frequency"]).map_err(|_|"invalid measurement parameters")?)
     };
     Ok(LaunchMode::Host(HostArgs {
+        isolated_preview: false,
         data_dir,
         start_paused,
         enable_auto_paste_p1,

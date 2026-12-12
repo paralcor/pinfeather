@@ -252,6 +252,33 @@ fn client_propagates_visible_unfocused_as_failure() {
 }
 
 #[test]
+fn preview_start_refuses_a_junction_before_opening_history() {
+    use crate::config::{parse_args, LaunchMode};
+    let root = test_root();
+    let original = root.join("daily");
+    fs::create_dir(&original).unwrap();
+    let history = original.join("history.sqlite3");
+    fs::write(&history, b"original").unwrap();
+    let alias = root.join("preview");
+    assert!(Command::new("cmd.exe").args(["/d", "/c", "mklink", "/J"])
+        .args([&alias, &original]).output().unwrap().status.success());
+    let preview = |path: &Path| {
+        let LaunchMode::Host(args) = parse_args(["--preview-data-dir".into(),path.display().to_string()]).unwrap()
+            else {panic!("not host")};
+        assert!(args.start_paused && args.isolated_preview);
+        launch(&args)
+    };
+    assert!(preview(&alias).is_err());
+    assert!(preview(&alias.join("sub")).is_err());
+    assert!(!original.join("sub").exists());
+    assert_eq!(fs::read(history).unwrap(), b"original");
+    let fresh = root.join("fresh");
+    assert!(matches!(preview(&fresh),Ok(Launch::Primary(_))));
+    fs::hard_link(original.join("history.sqlite3"),fresh.join("history.sqlite3")).unwrap();
+    assert!(preview(&fresh).is_err());
+}
+
+#[test]
 fn directory_id_collapses_case_trailing_separator_and_junction() {
     let root = test_root();
     let path = root.join("Original");

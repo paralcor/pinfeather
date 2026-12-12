@@ -93,6 +93,17 @@ try {
                 throw "SHA-256 校验失败：$destination"
             }
         }
+        if ($Preview) {
+            $manifest = Join-Path $output 'SHA256SUMS.txt'
+            $stream = [IO.File]::Open($manifest, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try {
+                for ($i = 0; $i -lt $files.Count; ++$i) {
+                    $line = $hashes[$i].Hash.ToLowerInvariant() + '  ' + $files[$i].Name + [Environment]::NewLine
+                    $bytes = [Text.Encoding]::ASCII.GetBytes($line)
+                    $stream.Write($bytes, 0, $bytes.Length)
+                }
+            } finally { $stream.Dispose() }
+        }
     } catch {
         throw "交付目录写入失败，请保留现场并使用新的空目录重试。$($_.Exception.Message)"
     }
