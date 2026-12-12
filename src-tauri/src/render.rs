@@ -10,7 +10,10 @@ fn invalid() -> ContractError {
     ContractError::invalid_input("invalid template or parameters")
 }
 
-fn parts<'a>(body: &'a str, mut visit: impl FnMut(&'a str, Option<&'a str>) -> ContractResult<()>) -> ContractResult<()> {
+fn parts<'a>(
+    body: &'a str,
+    mut visit: impl FnMut(&'a str, Option<&'a str>) -> ContractResult<()>,
+) -> ContractResult<()> {
     if body.len() > 32 * 1024 || body.contains('\0') {
         return Err(invalid());
     }
@@ -20,8 +23,12 @@ fn parts<'a>(body: &'a str, mut visit: impl FnMut(&'a str, Option<&'a str>) -> C
     while let Some((literal, tail)) = rest.split_once("{{") {
         let (slot, next) = tail.split_once("}}").ok_or_else(invalid)?;
         let key = slot.trim();
-        if literal.contains("}}") || key.is_empty() || key.chars().count() > 40
-            || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || ('\u{4e00}'..='\u{9fff}').contains(&c))
+        if literal.contains("}}")
+            || key.is_empty()
+            || key.chars().count() > 40
+            || !key.chars().all(|c| {
+                c.is_ascii_alphanumeric() || c == '_' || ('\u{4e00}'..='\u{9fff}').contains(&c)
+            })
         {
             return Err(invalid());
         }
@@ -29,12 +36,16 @@ fn parts<'a>(body: &'a str, mut visit: impl FnMut(&'a str, Option<&'a str>) -> C
             material = true;
         } else {
             keys.insert(key);
-            if keys.len() > 64 { return Err(invalid()); }
+            if keys.len() > 64 {
+                return Err(invalid());
+            }
         }
         visit(literal, Some(key))?;
         rest = next;
     }
-    if !material || rest.contains("}}") { return Err(invalid()); }
+    if !material || rest.contains("}}") {
+        return Err(invalid());
+    }
     visit(rest, None)
 }
 
@@ -44,26 +55,43 @@ pub(crate) fn validate_template(body: &str) -> ContractResult<()> {
 
 fn append(out: &mut String, text: &str) -> ContractResult<()> {
     if text.len() > MAX_OUTPUT - out.len() {
-        return Err(ContractError::new(ErrorCode::CapacityExceeded, "output exceeds 1 MiB"));
+        return Err(ContractError::new(
+            ErrorCode::CapacityExceeded,
+            "output exceeds 1 MiB",
+        ));
     }
     out.push_str(text);
     Ok(())
 }
 
-pub(crate) fn render<'a>(items: impl IntoIterator<Item=&'a str>, template: Option<&str>, params: &Params) -> ContractResult<String> {
-    if params.len() > 64 || params.values().any(|v| v.len() > 32768 || v.trim().is_empty() || v.contains('\0')) {
+pub(crate) fn render<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+    template: Option<&str>,
+    params: &Params,
+) -> ContractResult<String> {
+    if params.len() > 64
+        || params
+            .values()
+            .any(|v| v.len() > 32768 || v.trim().is_empty() || v.contains('\0'))
+    {
         return Err(invalid());
     }
     let mut material = String::new();
     for (i, item) in items.into_iter().enumerate() {
-        if i > 0 { append(&mut material, "\n\n")?; }
+        if i > 0 {
+            append(&mut material, "\n\n")?;
+        }
         append(&mut material, item)?;
     }
     if material.trim().is_empty() || material.contains('\0') {
         return Err(ContractError::invalid_input("empty or invalid material"));
     }
     let Some(body) = template else {
-        return if params.is_empty() { Ok(material) } else { Err(invalid()) };
+        return if params.is_empty() {
+            Ok(material)
+        } else {
+            Err(invalid())
+        };
     };
     let mut out = String::new();
     let mut used = BTreeSet::new();
@@ -78,7 +106,9 @@ pub(crate) fn render<'a>(items: impl IntoIterator<Item=&'a str>, template: Optio
             }
         }
     })?;
-    if used.len() != params.len() { return Err(invalid()); }
+    if used.len() != params.len() {
+        return Err(invalid());
+    }
     Ok(out)
 }
 #[cfg(test)]
@@ -87,25 +117,47 @@ mod tests {
 
     #[test]
     fn plain_text_preserves_exact_order_and_literal_content() {
-        assert_eq!(render(["a\r\n", "{{材料}}"], None, &Params::new()).unwrap(), "a\r\n\n\n{{材料}}");
+        assert_eq!(
+            render(["a\r\n", "{{材料}}"], None, &Params::new()).unwrap(),
+            "a\r\n\n\n{{材料}}"
+        );
         assert!(render([" "], None, &Params::new()).is_err());
     }
 
     #[test]
     fn substitution_is_single_pass_even_for_code_and_repeated_parameters() {
         let params = Params::from([("任务_1".into(), "{{材料}}".into())]);
-        let text = render(["code {{任务_1}}", "中文"], Some("{{ 任务_1 }}\n{{材料}}\n{{任务_1}}"), &params).unwrap();
+        let text = render(
+            ["code {{任务_1}}", "中文"],
+            Some("{{ 任务_1 }}\n{{材料}}\n{{任务_1}}"),
+            &params,
+        )
+        .unwrap();
         assert_eq!(text, "{{材料}}\ncode {{任务_1}}\n\n中文\n{{材料}}");
     }
 
     #[test]
     fn malformed_or_ambient_inputs_are_rejected() {
-        for body in ["", "{{用户}}", "{{材料}} {{}}", "{{材料}} }}", "{{材料}} {{x", "{{材料}} {{a.b}}", "{{{{材料}}}}", "{{材料}}\0"] {
+        for body in [
+            "",
+            "{{用户}}",
+            "{{材料}} {{}}",
+            "{{材料}} }}",
+            "{{材料}} {{x",
+            "{{材料}} {{a.b}}",
+            "{{{{材料}}}}",
+            "{{材料}}\0",
+        ] {
             assert!(validate_template(body).is_err(), "{body}");
         }
         assert!(validate_template("{{材料}} {{中文}}").is_ok());
         assert!(render(["x"], Some("{{材料}}{{clipboard}}"), &Params::new()).is_err());
-        for (name, value) in [("x"," "), ("x","\0"), ("材料","override"), ("extra","unused")] {
+        for (name, value) in [
+            ("x", " "),
+            ("x", "\0"),
+            ("材料", "override"),
+            ("extra", "unused"),
+        ] {
             let params = Params::from([(name.to_owned(), value.into())]);
             assert!(render(["x"], Some("{{材料}} {{x}}"), &params).is_err());
         }
@@ -113,7 +165,17 @@ mod tests {
 
     #[test]
     fn expansions_stop_at_the_output_budget() {
-        assert!(render(["a".repeat(1024*1024).as_str()], Some("{{材料}}{{材料}}"), &Params::new()).is_err());
-        assert!(render(["x"], Some("{{材料}}{{x}}"), &Params::from([("x".into(), "a".repeat(32769))])).is_err());
+        assert!(render(
+            ["a".repeat(1024 * 1024).as_str()],
+            Some("{{材料}}{{材料}}"),
+            &Params::new()
+        )
+        .is_err());
+        assert!(render(
+            ["x"],
+            Some("{{材料}}{{x}}"),
+            &Params::from([("x".into(), "a".repeat(32769))])
+        )
+        .is_err());
     }
 }

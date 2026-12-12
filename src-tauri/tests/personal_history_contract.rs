@@ -36,8 +36,89 @@ fn offline_restore_executable_uses_new_directory_and_reports_exit_status() {
 
 fn assert_current_before_open(path: &std::path::Path) {
     let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 2);
+    assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 3);
     assert!(conn.table_exists(None, "favorites").unwrap());
+    assert!(conn.table_exists(None, "library").unwrap());
+}
+
+#[test]
+fn backup_restores_library_after_history_clear_and_rejects_damaged_snapshots() {
+    use pinfeather_lib::store::library::{Collection, Library, LibraryRequest, Template};
+    let p = root();
+    let mut store = Store::open(&p.join("source.sqlite3")).unwrap();
+    let clip = add(&mut store, "material");
+    let collection_id = uuid::Uuid::new_v4().to_string();
+    let library = Library {
+        revision: "0".into(),
+        collections: vec![Collection { id: collection_id.clone(), name: "模板材料".into(), items: vec![] }],
+        templates: vec![Template { id: uuid::Uuid::new_v4().to_string(), name: "模板".into(), body: "{{材料}}".into() }],
+    };
+    let saved = store.library(LibraryRequest::Save { library }).unwrap();
+    let updated = store.library(LibraryRequest::Append {
+        revision: saved.revision,
+        collection_id,
+        clip_ids: vec![clip.to_string()],
+    }).unwrap();
+    assert_eq!(updated.collections[0].items[0].text, "样本");
+    assert_eq!(store.clear_history().unwrap().0, 1);
+    let backup = p.join("backup.sqlite3");
+    store.backup_to(&backup).unwrap();
+    let before = std::fs::read(&backup).unwrap();
+    let directory = p.join("restored");
+    Store::restore_to_new_directory(&backup, &directory).unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), before);
+    let mut restored = Store::open(&directory.join("history.sqlite3")).unwrap();
+    assert_eq!(restored.usage().unwrap().items, 0);
+    assert_eq!(restored.library(LibraryRequest::Load).unwrap(), updated);
+
+    for damage in [
+        "UPDATE library SET snapshot='{}'",
+        "UPDATE library SET snapshot='{\"revision\":\"01\",\"collections\":[],\"templates\":[]}'",
+        "DELETE FROM library",
+    ] {
+        let conn = rusqlite::Connection::open(&backup).unwrap();
+        conn.execute_batch(damage).unwrap();
+        drop(conn);
+        let damaged = std::fs::read(&backup).unwrap();
+        let rejected = p.join("rejected");
+        assert!(Store::open(&backup).is_err());
+        assert!(Store::restore_to_new_directory(&backup, &rejected).is_err());
+        assert!(!rejected.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), damaged);
+    }
+}
+
+#[test]
+fn v2_restore_and_in_place_upgrade_keep_payloads_and_favorite_timestamp() {
+    let p = root();
+    let source = p.join("v2.sqlite3");
+    let conn = rusqlite::Connection::open(&source).unwrap();
+    conn.execute_batch(&include_str!("../../tests/fixtures/history-schema-v1.sql").replace("\r\n", "\n")).unwrap();
+    conn.execute_batch("CREATE TABLE favorites (
+    clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+    favorited_at_ms INTEGER NOT NULL CHECK(favorited_at_ms >= 0)
+);
+PRAGMA user_version=2;
+INSERT INTO clips VALUES (9,'old',123,'A','A',NULL,'unknown','[]',4);
+INSERT INTO payloads VALUES (9,'CF_UNICODETEXT',1,4,x'41000000');
+INSERT INTO favorites VALUES (9,456);").unwrap();
+    drop(conn);
+    let bytes = std::fs::read(&source).unwrap();
+    let directory = p.join("restored");
+    Store::restore_to_new_directory(&source, &directory).unwrap();
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+    let restored = directory.join("history.sqlite3");
+    assert_current_before_open(&restored);
+    for path in [restored, source] {
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.usage().unwrap().favorites, 1);
+        assert_eq!(store.get(9).unwrap().unwrap().snapshot.payloads[0].data, [65, 0, 0, 0]);
+        drop(store);
+        assert_current_before_open(&path);
+        let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let stamp: i64 = conn.query_row("SELECT favorited_at_ms FROM favorites WHERE clip_id=9", [], |r| r.get(0)).unwrap();
+        assert_eq!(stamp, 456);
+    }
 }
 
 #[test]

@@ -52,11 +52,11 @@ export function HistoryManagement({ control, ready, items, favorites, historyRev
     </div>
     {selectedFavorited && (!failed || message !== protectedFavorite) && <p className="notice">{protectedFavorite}</p>}
     {validConfirmation && <div role="group" aria-label="删除确认">
-      <p>{confirmation.action === "delete" ? `将永久删除条目 ${confirmation.clip_id}，不影响其他历史。` : `将永久删除 ${unprotected} 条未收藏历史，保留 ${favorites} 条已收藏历史。该操作不受搜索词限制。`}已有备份不受影响。</p>
+      <p>{confirmation.action === "delete" ? `将永久删除条目 ${confirmation.clip_id}，不影响其他历史。` : `将永久删除 ${unprotected} 条未收藏历史，保留 ${favorites} 条已收藏历史。该操作不受搜索词限制。`}集合中的副本、导出文件和已有备份不受影响。</p>
       <button disabled={disabled} onClick={() => void run(confirmation)}>确认删除</button>
       <button disabled={busy} onClick={() => setConfirmation(null)}>取消</button>
     </div>}
     {message && <p role={failed ? "alert" : "status"}>{message}</p>}
-    <p className="notice">备份仅包含已保存历史和格式数据，位于数据目录的 backups 文件夹；不含排除设置及未保存队列。恢复工具只写入新目录。</p>
+    <p className="notice">备份包含已保存的历史、格式数据、集合和模板，不含排除设置及未保存队列。备份位于数据目录的 backups 文件夹，恢复工具只写入新目录。</p>
   </section>;
 }

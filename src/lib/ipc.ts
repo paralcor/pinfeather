@@ -1172,7 +1172,7 @@ export function parseStatusResult(value: unknown): ContractResult<StatusResult> 
     const c = app.charCodeAt(i);
     if (c < 0x21 || c > 0x7e) return err(invalid("app version invalid"));
   }
-  if (value.versions.schema !== 2) return err(invalid("schema version mismatch"));
+  if (value.versions.schema !== 3) return err(invalid("schema version mismatch"));
   if (value.versions.worker_protocol !== WORKER_PROTOCOL_VERSION) {
     return err(invalid("worker protocol version mismatch"));
   }
@@ -1197,7 +1197,7 @@ export function parseStatusResult(value: unknown): ContractResult<StatusResult> 
     queue: { items: qItems.value, bytes: qBytes.value },
     history: { items: hItems.value, payload_bytes: hBytes.value, favorites: favorites.value, revision: historyRevision.value },
     data_dir: dataDir.value,
-    versions: { app, schema: 2, worker_protocol: WORKER_PROTOCOL_VERSION },
+    versions: { app, schema: value.versions.schema, worker_protocol: WORKER_PROTOCOL_VERSION },
     last_paste: lastPaste,
   });
 }

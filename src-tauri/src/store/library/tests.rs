@@ -1,0 +1,302 @@
+use super::*;
+use crate::store::{Payload, Snapshot, SourceConfidence};
+use serde_json::json;
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn sample() -> Library {
+    Library {
+        revision: "0".into(),
+        collections: vec![Collection {
+            id: id(),
+            name: "链接".into(),
+            items: vec![Item {
+                id: id(),
+                text: "https://example.org".into(),
+            }],
+        }],
+        templates: vec![Template {
+            id: id(),
+            name: "笔记".into(),
+            body: "{{标题}}\n{{材料}}".into(),
+        }],
+    }
+}
+
+fn save(store: &mut Store, library: Library) -> ContractResult<Library> {
+    store.library(LibraryRequest::Save { library })
+}
+
+fn append(store: &mut Store, library: &Library, clip_ids: Vec<String>) -> ContractResult<Library> {
+    store.library(LibraryRequest::Append {
+        revision: library.revision.clone(),
+        collection_id: library.collections[0].id.clone(),
+        clip_ids,
+    })
+}
+
+fn history(store: &mut Store, text: Option<&str>) -> String {
+    let payload = match text {
+        Some(text) => Payload {
+            format_name: "CF_UNICODETEXT".into(),
+            data: text
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        },
+        None => Payload {
+            format_name: "PNG".into(),
+            data: b"\x89PNG\r\n\x1a\n".to_vec(),
+        },
+    };
+    store
+        .insert(&Snapshot {
+            capture_id: id(),
+            captured_at_ms: 123,
+            source_process: None,
+            source_confidence: SourceConfidence::Unknown,
+            omitted_formats: vec![],
+            payloads: vec![payload],
+        })
+        .unwrap()
+        .clip_id
+        .to_string()
+}
+
+#[test]
+fn strict_wire_shape_and_round_trip() {
+    for request in [
+        LibraryRequest::Load,
+        LibraryRequest::Save { library: sample() },
+        LibraryRequest::Append {
+            revision: "0".into(),
+            collection_id: id(),
+            clip_ids: vec!["7".into()],
+        },
+    ] {
+        let mut wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LibraryRequest>(wire.clone()).unwrap(),
+            request
+        );
+        wire["extra"] = json!(false);
+        assert!(serde_json::from_value::<LibraryRequest>(wire).is_err());
+    }
+    for invalid in [
+        json!(["load"]),
+        json!(["save", sample()]),
+        json!(["append", "0", id(), ["1"]]),
+        json!({"op":0}),
+        json!({"op":"load","library":null}),
+        json!({"op":"save","library":["0",[],[]]}),
+        json!({"op":"save","library":{"revision":"0","collections":[[id(),"a",[]]],"templates":[]}}),
+        json!({"op":"save","library":{"revision":"0","collections":[],"templates":[],"secret":true}}),
+        json!({"op":"append","revision":0,"collection_id":id(),"clip_ids":["1"]}),
+        json!({"op":"append","revision":"0","collection_id":id(),"clip_ids":[1]}),
+    ] {
+        assert!(
+            serde_json::from_value::<LibraryRequest>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn copy_preserves_unicode_and_order_survives_deletion_and_rejects_stale_writers() {
+    let mut store = Store::open_in_memory().unwrap();
+    assert_eq!(store.library(LibraryRequest::Load).unwrap().revision, "0");
+    let saved = save(&mut store, sample()).unwrap();
+    assert_eq!(saved.revision, "1");
+    let full = "中文😀\r\n".repeat(5000);
+    let a = history(&mut store, Some(&full));
+    let b = history(&mut store, Some("  code\n"));
+    let updated = append(&mut store, &saved, vec![b.clone(), a.clone(), b]).unwrap();
+    assert_eq!(updated.revision, "2");
+    let items = &updated.collections[0].items;
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[1].text, "  code\n");
+    assert_eq!(items[2].text, full);
+    assert_ne!(items[1].id, items[2].id);
+    assert_eq!(items[1].text, items[3].text);
+    assert_ne!(items[1].id, items[3].id);
+    assert_eq!(
+        append(&mut store, &saved, vec![a.clone()])
+            .unwrap_err()
+            .code,
+        ErrorCode::TargetChanged
+    );
+    assert_eq!(
+        save(&mut store, saved).unwrap_err().code,
+        ErrorCode::TargetChanged
+    );
+    assert!(store.delete(a.parse().unwrap()).unwrap());
+    assert_eq!(store.clear_history().unwrap().0, 1);
+    assert_eq!(store.library(LibraryRequest::Load).unwrap(), updated);
+}
+
+#[test]
+fn append_failures_leave_the_whole_library_unchanged() {
+    let mut store = Store::open_in_memory().unwrap();
+    let saved = save(&mut store, sample()).unwrap();
+    let a = history(&mut store, Some("keep"));
+    let png = history(&mut store, None);
+    let large = history(&mut store, Some(&"x".repeat(256 * 1024 + 1)));
+    for (bad, code) in [
+        (png, ErrorCode::InvalidInput),
+        ("009".into(), ErrorCode::InvalidInput),
+        ("999".into(), ErrorCode::NotFound),
+        (large, ErrorCode::CapacityExceeded),
+    ] {
+        assert_eq!(
+            append(&mut store, &saved, vec![a.clone(), bad])
+                .unwrap_err()
+                .code,
+            code
+        );
+    }
+    assert!(append(&mut store, &saved, vec![]).is_err());
+    assert_eq!(
+        append(&mut store, &saved, vec![a; 100]).unwrap_err().code,
+        ErrorCode::CapacityExceeded
+    );
+    store.conn.execute_batch("CREATE TRIGGER fail_write AFTER UPDATE ON library BEGIN SELECT RAISE(FAIL, 'secret'); END;").unwrap();
+    let error = save(&mut store, saved.clone()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageUnavailable);
+    assert!(!error.message.contains("secret"));
+    assert_eq!(store.library(LibraryRequest::Load).unwrap(), saved);
+}
+
+#[test]
+fn rejects_invalid_ids_names_templates_and_capacity_without_writing() {
+    let mut store = Store::open_in_memory().unwrap();
+    let before = store.library(LibraryRequest::Load).unwrap();
+    let bad_inputs: &[fn(&mut Library)] = &[
+        |l| l.revision = "00".into(),
+        |l| l.collections[0].id = "not-uuid".into(),
+        |l| l.collections[0].items[0].id = l.templates[0].id.clone(),
+        |l| l.collections[0].items[0].text = "x\0y".into(),
+        |l| l.collections[0].items[0].text = "\n".into(),
+        |l| l.collections[0].items[0].text = "x".repeat(256 * 1024 + 1),
+        |l| l.collections[0].name = " ".into(),
+        |l| l.templates[0].name = "字".repeat(81),
+        |l| l.templates[0].body = "{{参数}}".into(),
+        |l| l.templates[0].body = format!("{}{{{{材料}}}}", "x".repeat(32 * 1024)),
+        |l| l.collections = (0..65).map(|_| sample().collections.remove(0)).collect(),
+        |l| l.templates = (0..65).map(|_| sample().templates.remove(0)).collect(),
+        |l| {
+            l.collections[0].items = (0..101)
+                .map(|_| Item {
+                    id: id(),
+                    text: "x".into(),
+                })
+                .collect()
+        },
+    ];
+    for (index, invalidate) in bad_inputs.iter().enumerate() {
+        let mut library = sample();
+        invalidate(&mut library);
+        assert!(save(&mut store, library).is_err(), "case {index}");
+    }
+    assert_eq!(store.library(LibraryRequest::Load).unwrap(), before);
+}
+
+#[test]
+fn malformed_revisions_are_not_conflicts_and_maximum_does_not_wrap() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut library = sample();
+    for bad in ["00", "+0", " 0", "-1", "18446744073709551616"] {
+        library.revision = bad.into();
+        assert_eq!(
+            save(&mut store, library.clone()).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            append(&mut store, &library, vec!["1".into()])
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+    }
+    library.revision = u64::MAX.to_string();
+    store
+        .conn
+        .execute(
+            "UPDATE library SET snapshot = ?1",
+            [serde_json::to_string(&library).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(
+        save(&mut store, library.clone()).unwrap_err().code,
+        ErrorCode::CapacityExceeded
+    );
+    assert_eq!(store.library(LibraryRequest::Load).unwrap(), library);
+}
+
+#[test]
+fn total_budget_counts_exact_utf8_json_including_escaping_and_new_revision() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut library = sample();
+    library.templates[0].name = "字".repeat(80);
+    library.templates[0].body = format!("{}{{{{材料}}}}", "x".repeat(32 * 1024 - "{{材料}}".len()));
+    let items = &mut library.collections[0].items;
+    items[0].text = "\\".repeat(256 * 1024);
+    items.extend((0..14).map(|_| Item {
+        id: id(),
+        text: "a".repeat(256 * 1024),
+    }));
+    let excess = serde_json::to_vec(&library).unwrap().len() - 4 * 1024 * 1024;
+    library.collections[0].items[1]
+        .text
+        .truncate(256 * 1024 - excess);
+    let mut saved = save(&mut store, library).unwrap();
+    assert_eq!(serde_json::to_vec(&saved).unwrap().len(), 4 * 1024 * 1024);
+    saved.collections[0].items[1].text.push('a');
+    assert_eq!(
+        save(&mut store, saved).unwrap_err().code,
+        ErrorCode::CapacityExceeded
+    );
+    assert_eq!(store.library(LibraryRequest::Load).unwrap().revision, "1");
+}
+
+#[test]
+fn migration_out_of_space_rolls_back_and_can_retry() {
+    use crate::store::{check_database, initialize_or_check, InitPermit, SchemaState};
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        &include_str!("../../../../tests/fixtures/history-schema-v1.sql").replace("\r\n", "\n"),
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO clips VALUES (8,'old',123,'A','A',NULL,'unknown','[]',4);
+                        INSERT INTO payloads VALUES (8,'CF_UNICODETEXT',1,4,x'41000000');",
+    )
+    .unwrap();
+    let pages: i64 = conn
+        .pragma_query_value(None, "page_count", |r| r.get(0))
+        .unwrap();
+    // Allow space for favorites, but not the library table.
+    conn.pragma_update(None, "max_page_count", pages + 1)
+        .unwrap();
+    assert_eq!(
+        initialize_or_check(&mut conn, InitPermit::Denied)
+            .unwrap_err()
+            .code,
+        ErrorCode::StorageUnavailable
+    );
+    assert!(check_database(&conn).unwrap() == SchemaState::V1);
+    assert!(!conn.table_exists(None, "favorites").unwrap());
+    assert!(!conn.table_exists(None, "library").unwrap());
+    conn.pragma_update(None, "max_page_count", pages + 10)
+        .unwrap();
+    initialize_or_check(&mut conn, InitPermit::Denied).unwrap();
+    assert!(check_database(&conn).unwrap() == SchemaState::Current);
+    let mut store = Store::from_connection(conn);
+    assert_eq!(
+        store.get(8).unwrap().unwrap().snapshot.payloads[0].data,
+        [65, 0, 0, 0]
+    );
+    assert_eq!(store.library(LibraryRequest::Load).unwrap().revision, "0");
+}

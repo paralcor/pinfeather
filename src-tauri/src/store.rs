@@ -1,5 +1,7 @@
 //! SQLite history storage. Connections are owned by their creating storage thread.
 
+pub mod library;
+
 use crate::contracts::{
     ContractError, ContractResult, ErrorCode, HistoryUsage, JS_SAFE_INTEGER_MAX,
     MAX_HISTORY_ITEMS, MAX_HISTORY_PAYLOAD_BYTES, MAX_PAYLOAD_TOTAL_BYTES, MAX_PNG_BYTES,
@@ -12,7 +14,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const APPLICATION_ID: i64 = 0x504E4631;
 
 // The SQL is also the v1 schema fingerprint. Unknown tables, triggers, views or
@@ -116,7 +118,7 @@ fn sql_error(error: rusqlite::Error) -> ContractError {
 }
 
 #[derive(PartialEq, Eq)]
-enum SchemaState { Empty, V1, Current }
+enum SchemaState { Empty, V1, V2, Current }
 
 fn check_database(conn: &Connection) -> ContractResult<SchemaState> {
     let mut check = conn.prepare("PRAGMA quick_check").map_err(sql_error)?;
@@ -132,6 +134,7 @@ fn check_database(conn: &Connection) -> ContractResult<SchemaState> {
     if app != APPLICATION_ID { return Err(unavailable()); }
     let state = match version {
         1 => SchemaState::V1,
+        2 => SchemaState::V2,
         SCHEMA_VERSION => SchemaState::Current,
         _ => return Err(unavailable()),
     };
@@ -141,10 +144,16 @@ fn check_database(conn: &Connection) -> ContractResult<SchemaState> {
         ("payloads".to_string(), PAYLOADS_SQL.to_string()),
         ("sqlite_sequence".to_string(), "CREATE TABLE sqlite_sequence(name,seq)".to_string()),
     ];
-    if state == SchemaState::Current {
+    if state != SchemaState::V1 {
         expected.insert(2, ("favorites".to_string(), FAVORITES_SQL.to_string()));
     }
+    if state == SchemaState::Current {
+        expected.insert(3, ("library".to_string(), library::LIBRARY_SQL.to_string()));
+    }
     if schema != expected { return Err(unavailable()); }
+    if state == SchemaState::Current {
+        library::load(conn)?;
+    }
     if conn.prepare("PRAGMA foreign_key_check").map_err(sql_error)?.exists([]).map_err(sql_error)? {
         return Err(unavailable());
     }
@@ -154,7 +163,7 @@ fn check_database(conn: &Connection) -> ContractResult<SchemaState> {
          OR NOT EXISTS(SELECT 1 FROM payloads WHERE clip_id=c.id))", [], |r| r.get(0),
     ).map_err(sql_error)?;
     if inconsistent { return Err(unavailable()); }
-    let usage = read_schema_usage(conn, state == SchemaState::Current)?;
+    let usage = read_schema_usage(conn, state != SchemaState::V1)?;
     if usage.items > MAX_HISTORY_ITEMS as i64 || usage.payload_bytes > MAX_HISTORY_PAYLOAD_BYTES as i64
         || !(0..=usage.items).contains(&usage.favorites) {
         return Err(unavailable());
@@ -278,8 +287,11 @@ fn initialize_or_check(conn: &mut Connection, permit: InitPermit<'_>) -> Contrac
         tx.execute_batch(RECENT_INDEX_SQL).map_err(sql_error)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID).map_err(sql_error)?;
     }
-    if state != SchemaState::Current {
+    if matches!(state, SchemaState::Empty | SchemaState::V1) {
         tx.execute_batch(FAVORITES_SQL).map_err(sql_error)?;
+    }
+    if state != SchemaState::Current {
+        library::initialize(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(sql_error)?;
     }
     tx.commit().map_err(sql_error)
@@ -638,7 +650,7 @@ impl Store {
         std::fs::create_dir(directory).map_err(|_|unavailable())?;
         let target=directory.join("history.sqlite3");
         conn.execute("VACUUM INTO ?1", [target.to_str().ok_or_else(unavailable)?]).map_err(sql_error)?;
-        if source_state == SchemaState::V1 {
+        if matches!(source_state, SchemaState::V1 | SchemaState::V2) {
             let mut restored = Connection::open_with_flags(&target, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(sql_error)?;
             initialize_or_check(&mut restored, InitPermit::Denied)?;
             restored.close().map_err(|(_, error)| sql_error(error))?;
