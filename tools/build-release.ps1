@@ -1,6 +1,7 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
-    [string]$OutputDir
+    [string]$OutputDir,
+    [switch]$Preview
 )
 
 $ErrorActionPreference = 'Stop'
@@ -69,6 +70,18 @@ try {
         throw '构建产物与配对文件名不符，或文件为空。'
     }
     $files = @($hostExe, $editorExe)
+    if ($Preview) {
+        & cargo build --release --locked --target $target --features tauri/custom-protocol --bin history_restore --manifest-path (Join-Path $repoRoot 'src-tauri\Cargo.toml')
+        if ($LASTEXITCODE -ne 0) { throw "备份恢复工具构建失败（退出码 $LASTEXITCODE）。" }
+        $files += Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$target\release\history_restore.exe")
+        & cargo build --release --locked --target $target --manifest-path (Join-Path $repoRoot 'pinfeather-cli\Cargo.toml')
+        if ($LASTEXITCODE -ne 0) { throw "CLI 构建失败（退出码 $LASTEXITCODE）。" }
+        $files += Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$target\release\pinfeather-cli.exe")
+        foreach ($asset in @('tools\Start-Preview.cmd', 'PREVIEW.md', 'LICENSE')) {
+            $files += Get-Item -LiteralPath (Join-Path $repoRoot $asset)
+        }
+        if ($files | Where-Object { $_ -isnot [IO.FileInfo] -or !$_.Length }) { throw '预览包文件缺失或为空。' }
+    }
     $hashes = @($files | ForEach-Object { Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256 })
     Assert-EmptyOutput $output
     if (-not (Test-Path -LiteralPath $output)) { [IO.Directory]::CreateDirectory($output) | Out-Null }

@@ -47,10 +47,28 @@ function global:npm {
     }
     $global:LASTEXITCODE = 0
 }
-& $env:PF_RELEASE_SCRIPT -OutputDir $env:PF_RELEASE_OUTPUT
+function global:cargo {
+    $index = [array]::IndexOf($args, '--target')
+    if ($args -notcontains 'build' -or $args -notcontains '--locked' -or $args -notcontains '--release' -or $index -lt 0 -or $args[$index+1] -ne '${targetTriple}') { throw 'Locked CLI build required' }
+    if ($args -contains 'history_restore') {
+        Add-Content -LiteralPath $env:PF_RELEASE_STEPS -Value 'restore'
+        if ($env:PF_RELEASE_FAIL -eq 'restore') { $global:LASTEXITCODE = 13; return }
+        $release = Join-Path $env:CARGO_TARGET_DIR (Join-Path $args[$index+1] 'release')
+        [IO.File]::WriteAllText((Join-Path $release 'history_restore.exe'), 'restore fixture')
+        $global:LASTEXITCODE = 0
+        return
+    }
+    Add-Content -LiteralPath $env:PF_RELEASE_STEPS -Value 'cli'
+    if ($env:PF_RELEASE_FAIL -eq 'cli') { $global:LASTEXITCODE = 12; return }
+    $release = Join-Path $env:CARGO_TARGET_DIR (Join-Path $args[$index+1] 'release')
+    [IO.File]::WriteAllText((Join-Path $release 'pinfeather-cli.exe'), 'cli fixture')
+    $global:LASTEXITCODE = 0
+}
+if ($env:PF_RELEASE_PREVIEW -eq 'yes') { & $env:PF_RELEASE_SCRIPT -OutputDir $env:PF_RELEASE_OUTPUT -Preview }
+else { & $env:PF_RELEASE_SCRIPT -OutputDir $env:PF_RELEASE_OUTPUT }
 `;
 
-function fixture({ active = false, mismatch = false, failure = "", existing = false, occupied = false, stale = false } = {}) {
+function fixture({ preview = false, active = false, mismatch = false, failure = "", existing = false, occupied = false, stale = false } = {}) {
   const base = realpathSync(tmpdir());
   const root = mkdtempSync(join(base, "pinfeather-release-test-"));
   fixtureRoots.push({ root, base });
@@ -60,6 +78,9 @@ function fixture({ active = false, mismatch = false, failure = "", existing = fa
   mkdirSync(dirname(script), { recursive: true });
   copyFileSync(realScript, script);
   copyFileSync(join(repoRoot, "package.json"), join(root, "package.json"));
+  if (preview) {
+    for (const file of ["tools/Start-Preview.cmd", "PREVIEW.md", "LICENSE"]) writeFileSync(join(root, file), "fixture");
+  }
   const rustPairing = "src-tauri/src/auto_paste/editor/pairing.rs";
   const cppPairing = "native-editor/EditorPairing.hpp";
   for (const path of [rustPairing, cppPairing]) {
@@ -99,6 +120,7 @@ function fixture({ active = false, mismatch = false, failure = "", existing = fa
       ...process.env,
       TEMP: root, TMP: root, CARGO_TARGET_DIR: join(root, "target"),
       CARGO_BUILD_TARGET: "aarch64-pc-windows-msvc",
+      PF_RELEASE_PREVIEW: preview ? "yes" : "no",
       PF_RELEASE_SCRIPT: script, PF_RELEASE_OUTPUT: output, PF_RELEASE_STEPS: steps, PF_RELEASE_FAIL: failure,
     },
   });
@@ -133,6 +155,25 @@ describe.skipIf(Boolean(unavailable))(`Windows release pair builder (${unavailab
       const hash = createHash("sha256").update(readFileSync(destination)).digest("hex").toUpperCase();
       expect(build.stdout).toContain(`${destination}  SHA-256 ${hash}`);
     }
+  });
+
+  it("packages the CLI, safe launcher and guide only in preview mode", () => {
+    const build = fixture({ preview: true });
+    expect(build.status, build.stderr).toBe(0);
+    expect(build.steps).toEqual(["host", "verify", "editor", "restore", "cli"]);
+    expect(readdirSync(build.output).sort()).toEqual(["LICENSE", "PREVIEW.md", "Start-Preview.cmd", "history_restore.exe", "pinfeather-cli.exe", "pinfeather-editor.exe", "pinfeather.exe"]);
+  });
+  it("never delivers a partial preview on a failed restore build", () => {
+    const build = fixture({ preview: true, failure: "restore" });
+    expect(build.steps).toEqual(["host", "verify", "editor", "restore"]);
+    expect(build.status).not.toBe(0);
+    expect(existsSync(build.output)).toBe(false);
+  });
+  it("never delivers a partial preview on a failed CLI build", () => {
+    const build = fixture({ preview: true, failure: "cli" });
+    expect(build.steps).toEqual(["host", "verify", "editor", "restore", "cli"]);
+    expect(build.status).not.toBe(0);
+    expect(existsSync(build.output)).toBe(false);
   });
 
   it("takes the new explicit-target host when default release already holds a stale executable", () => {
