@@ -22,12 +22,24 @@ struct Server(Credential);
 
 pub async fn serve(credential: Credential) -> Result<(), &'static str> {
     let incomplete = Arc::new(AtomicBool::new(false));
-    let transport = crate::stdio::Stdio::new(incomplete.clone());
+    let (deadline, limit) = tokio::sync::oneshot::channel();
+    let transport = crate::stdio::Stdio::new(incomplete.clone(), deadline);
     let service = Server(credential)
         .serve(transport)
         .await
         .map_err(|_| "MCP initialization failed.")?;
-    match service.waiting().await {
+    let result = tokio::select! {
+        biased;
+        _ = async {
+            match limit.await {
+                Ok(at) if at > tokio::time::Instant::now() => tokio::time::sleep_until(at).await,
+                Ok(_) => (),
+                Err(_) => std::future::pending().await,
+            }
+        } => return Err("MCP session overloaded or drain deadline exceeded."),
+        result = service.waiting() => result,
+    };
+    match result {
         Ok(QuitReason::Closed | QuitReason::Cancelled) if !incomplete.load(Ordering::Relaxed) => {
             Ok(())
         }

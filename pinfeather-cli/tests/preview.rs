@@ -441,3 +441,152 @@ async fn cancellation_releases_a_running_request_without_writing_its_response() 
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn queued_ping_does_not_hide_cancellation_of_the_running_read() {
+    timeout(DEADLINE, async {
+        let mut host = Host::new();
+        let (mut child, mut output) = raw_requests(&mut host, 1).await;
+        host.accept("read").await;
+        let ping = json!({"jsonrpc":"2.0","method":"ping","id":2});
+        let cancel =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{ping}\n{cancel}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        if timeout(Duration::from_secs(2), output.read_line(&mut line))
+            .await
+            .is_err()
+        {
+            child.kill().await.unwrap();
+            panic!("cancel notification blocked behind queued ping");
+        }
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 2);
+        drop(child.stdin.take());
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(output.read_line(&mut String::new()).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn immediate_eof_after_a_read_requires_a_response_or_failed_exit() {
+    let mut host = Host::new();
+    let (mut child, mut output) = timeout(DEADLINE, raw_requests(&mut host, 1)).await.unwrap();
+    drop(child.stdin.take());
+    timeout(Duration::from_secs(2), host.accept("read"))
+        .await
+        .unwrap();
+    let Ok(status) = timeout(Duration::from_secs(8), child.wait()).await else {
+        child.kill().await.unwrap();
+        panic!("stalled host kept MCP child alive");
+    };
+    if status.unwrap().success() {
+        let mut line = String::new();
+        output.read_line(&mut line).await.unwrap();
+        assert!(!line.is_empty(), "successful EOF dropped the response");
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 1);
+        assert_eq!(response["result"]["isError"], true);
+    }
+}
+
+#[tokio::test]
+async fn queued_read_can_be_cancelled_before_it_reaches_the_host() {
+    timeout(DEADLINE, async {
+        let mut host = Host::new();
+        let (mut child, mut output) = raw_requests(&mut host, 2).await;
+        host.accept("read").await;
+        // Cancel the queued read, then the active one. No handler should read again.
+        let input = child.stdin.as_mut().unwrap();
+        for id in [2, 1] {
+            let cancel = json!({
+                "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}
+            });
+            input
+                .write_all(format!("{cancel}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let ping = json!({"jsonrpc":"2.0","method":"ping","id":3});
+        input
+            .write_all(format!("{ping}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        if timeout(Duration::from_secs(2), output.read_line(&mut line))
+            .await
+            .is_err()
+        {
+            child.kill().await.unwrap();
+            panic!("queued cancellation was not processed");
+        }
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 3);
+        drop(child.stdin.take());
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(output.read_line(&mut String::new()).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn queue_overflow_closes_the_session_without_reading_another_snapshot() {
+    let mut host = Host::new();
+    let (mut child, _output) = timeout(DEADLINE, raw_requests(&mut host, 10))
+        .await
+        .unwrap();
+    let Ok(status) = timeout(Duration::from_secs(2), child.wait()).await else {
+        child.kill().await.unwrap();
+        panic!("overloaded session did not fail closed");
+    };
+    assert!(!status.unwrap().success());
+}
+
+#[tokio::test]
+async fn eof_drains_a_full_queue_in_order_when_the_host_replies() {
+    timeout(DEADLINE, async {
+        let mut host = Host::new();
+        let (mut child, mut output) = raw_requests(&mut host, 9).await;
+        drop(child.stdin.take());
+        let reply = ok(&json!({"id":ID,"name":"test","text":"ok"}));
+        for id in 1..=9 {
+            host.reply("read", reply.as_bytes()).await;
+            let mut line = String::new();
+            output.read_line(&mut line).await.unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["id"], id);
+            assert_eq!(response["result"]["isError"], false);
+        }
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn eof_does_not_restart_the_drain_deadline_for_each_waiting_read() {
+    let mut host = Host::new();
+    let (mut child, mut output) = timeout(DEADLINE, raw_requests(&mut host, 2)).await.unwrap();
+    drop(child.stdin.take());
+    timeout(Duration::from_secs(2), host.accept("read"))
+        .await
+        .unwrap();
+    // Keep the only pipe busy. The first read times out and the next cannot connect.
+    let Ok(status) = timeout(Duration::from_secs(8), child.wait()).await else {
+        child.kill().await.unwrap();
+        panic!("drain restarted for queued read");
+    };
+    assert!(!status.unwrap().success());
+    let mut line = String::new();
+    output.read_line(&mut line).await.unwrap();
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(response["id"], 1);
+    assert_eq!(response["result"]["isError"], true);
+}

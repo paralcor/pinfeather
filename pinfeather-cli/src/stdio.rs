@@ -6,6 +6,7 @@ use rmcp::{
     transport::{Transport, async_rw::AsyncRwTransport},
 };
 use std::{
+    collections::VecDeque,
     future::pending,
     io,
     pin::Pin,
@@ -19,8 +20,11 @@ use std::{
 use tokio::{
     io::{AsyncWrite, Stdin, Stdout},
     sync::oneshot,
-    time::{Sleep, sleep},
+    time::{Instant, Sleep, sleep},
 };
+
+// Only parsed requests can queue. A snapshot is built for the active request only.
+const MAX_QUEUED: usize = 8;
 
 enum Phase {
     Idle,
@@ -31,21 +35,25 @@ enum Phase {
 pub struct Stdio {
     inner: AsyncRwTransport<RoleServer, Stdin, Output>,
     phase: Phase,
-    next: Option<ClientJsonRpcMessage>,
+    queue: VecDeque<ClientJsonRpcMessage>,
+    deadline: Option<oneshot::Sender<Instant>>,
+    incomplete: Arc<AtomicBool>,
 }
 
 impl Stdio {
-    pub fn new(incomplete: Arc<AtomicBool>) -> Self {
+    pub fn new(incomplete: Arc<AtomicBool>, deadline: oneshot::Sender<Instant>) -> Self {
         let (input, stdout) = rmcp::transport::stdio();
         let output = Output {
             stdout,
             deadline: None,
-            incomplete,
+            incomplete: incomplete.clone(),
         };
         Self {
             inner: AsyncRwTransport::new(input, output).with_max_line_length(64 * 1024),
             phase: Phase::Idle,
-            next: None,
+            queue: VecDeque::new(),
+            deadline: Some(deadline),
+            incomplete,
         }
     }
 }
@@ -59,32 +67,65 @@ impl Transport<RoleServer> for Stdio {
             done.await.ok()?;
             self.phase = Phase::Idle;
         }
-        let message = match self.next.take() {
-            Some(message) => message,
-            None => self.inner.receive().await?,
-        };
-        match &message {
-            ClientJsonRpcMessage::Request(req) => {
-                if matches!(self.phase, Phase::Running(_)) {
-                    // rmcp polls receive in select! and drops it before calling send.
-                    // Retain at most one request across those cancelled polls.
-                    self.next = Some(message);
-                    return pending().await;
+        loop {
+            // Keep reading control notifications while the handler runs. rmcp drops
+            // receive() on each select! turn, so both the queue and EOF live on self.
+            let message = if matches!(self.phase, Phase::Idle) && !self.queue.is_empty() {
+                self.queue.pop_front()?
+            } else if self.deadline.is_none() {
+                // Do not expose EOF to the SDK until the final response is flushed.
+                if matches!(self.phase, Phase::Idle) {
+                    return None;
                 }
-                self.phase = Phase::Running(req.id.clone());
-            }
-            ClientJsonRpcMessage::Notification(note) => {
-                // rmcp drops the response of a cancelled handler; there will be no send.
-                if let ClientNotification::CancelledNotification(cancel) = &note.notification
-                    && let Phase::Running(id) = &self.phase
-                    && cancel.params.request_id.as_ref() == Some(id)
-                {
-                    self.phase = Phase::Idle;
+                return pending().await;
+            } else if let Some(message) = self.inner.receive().await {
+                message
+            } else {
+                // One budget for all remaining work, including the host's 5 s timeout.
+                if let Some(sender) = self.deadline.take() {
+                    let _ = sender.send(Instant::now() + Duration::from_secs(6));
                 }
+                continue;
+            };
+            match &message {
+                ClientJsonRpcMessage::Request(req) => {
+                    if let Phase::Running(id) = &self.phase {
+                        let duplicate = id == &req.id || self.queue.iter().any(|message| {
+                            matches!(message, ClientJsonRpcMessage::Request(next) if next.id == req.id)
+                        });
+                        if self.queue.len() == MAX_QUEUED || duplicate {
+                            // Overload or ambiguous IDs: abort rather than hiding a
+                            // cancellation behind the backlog or allocating more work.
+                            self.incomplete.store(true, Ordering::Relaxed);
+                            if let Some(sender) = self.deadline.take() {
+                                let _ = sender.send(Instant::now());
+                            }
+                            return pending().await;
+                        }
+                        self.queue.push_back(message);
+                        continue;
+                    }
+                    self.phase = Phase::Running(req.id.clone());
+                }
+                ClientJsonRpcMessage::Notification(note) => {
+                    if let ClientNotification::CancelledNotification(cancel) = &note.notification
+                        && let Some(cancelled) = &cancel.params.request_id
+                    {
+                        // The SDK drops a cancelled handler's response. A queued
+                        // request has not reached the SDK yet, so remove it here.
+                        if matches!(&self.phase, Phase::Running(id) if id == cancelled) {
+                            self.phase = Phase::Idle;
+                        } else {
+                            self.queue.retain(|message| {
+                                !matches!(message, ClientJsonRpcMessage::Request(req) if &req.id == cancelled)
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            return Some(message);
         }
-        Some(message)
     }
 
     fn send(
@@ -103,7 +144,11 @@ impl Transport<RoleServer> for Stdio {
     }
 
     async fn close(&mut self) -> io::Result<()> {
-        self.inner.close().await
+        let result = self.inner.close().await;
+        if !matches!(self.phase, Phase::Idle) || !self.queue.is_empty() || result.is_err() {
+            self.incomplete.store(true, Ordering::Relaxed);
+        }
+        result
     }
 }
 
