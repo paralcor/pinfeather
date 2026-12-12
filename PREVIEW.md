@@ -28,27 +28,31 @@
 
 ## 离线恢复
 
-先在「历史管理」备份并退出片羽。以下命令从解压目录运行，源文件使用实际备份路径，目标目录必须尚不存在。恢复不会变更原备份。启动脚本始终使用原预览目录，查看恢复结果请用第二行指定新目录。
+先在「历史管理」备份并退出片羽。在解压目录打开 PowerShell 7.1 或更高版本，将示例中的源文件换成实际备份路径，目标换成尚不存在的本机目录。一起运行下面两行。只有恢复成功才会以暂停收录的方式打开新目录。请保留 `&&`，不要单独运行它后面的启动命令。
 
 ```powershell
-.\history_restore.exe 'D:\Backup\history.sqlite3' 'D:\RestoredPreview'
-.\pinfeather.exe --data-dir 'D:\RestoredPreview' --start-paused
+$destination = 'D:\RestoredPreview'
+.\history_restore.exe 'D:\Backup\history.sqlite3' $destination && .\pinfeather.exe --preview-data-dir $destination
 ```
 
-备份不含导出文件、设置或授权。若恢复报错，请保留源备份和失败目录，核对版本、磁盘空间与源文件是否仍在使用。不要把 SQLite 的日志文件拆开复制。重试时换一个新目录。要退回旧版，请退出预览并用旧程序打开升级前保留的旧目录或兼容备份。
+恢复不会变更原备份。`Start-Preview.cmd` 始终使用原预览目录。备份不含导出文件、设置或授权，重新开启收录前请核对排除应用。若恢复报错，请保留源备份和失败目录，核对版本、磁盘空间与源文件是否仍在使用。不要把 SQLite 的日志文件拆开复制。重试时换一个新目录。要退回旧版，请退出预览并用旧程序打开升级前保留的旧目录或兼容备份。
 
 ## 只读工具
 
 默认没有可读内容。选择一个集合，在「输出模板」中选「不使用模板」，点「预览结果」→「授权只读访问」。核对授权对象、正文和可能发送给模型的提示。**任何获得令牌并能访问本机登录会话的进程，都可以读取这一份快照。** 令牌仅显示一次。请先暂停系统与第三方剪贴板历史，不要把令牌写进命令历史、配置文件或聊天。片羽会尝试过滤识别到的明文令牌及部分 HTML 表达，无法识别所有编码、网页样式或图片中的令牌，也无法控制其他程序。建议在收录暂停时输入令牌。
 
-在解压目录打开 PowerShell 7，用遮蔽输入设置当前进程环境变量。先运行第一行，按提示输入令牌。第二行列出唯一开放的集合。
+在解压目录新开 PowerShell 7.1 或更高版本的窗口。整段运行下面的示例，按提示输入令牌，输入内容会被遮蔽。示例显示唯一开放的集合，再读取文本和 Markdown，结束时移除本窗口中的临时令牌。
 
 ```powershell
-$env:PINFEATHER_TOKEN = Read-Host '片羽临时令牌' -MaskInput
-$collection = .\pinfeather-cli.exe list | ConvertFrom-Json
-.\pinfeather-cli.exe read $collection.id
-.\pinfeather-cli.exe markdown $collection.id
-Remove-Item Env:PINFEATHER_TOKEN
+try {
+    $env:PINFEATHER_TOKEN = Read-Host '片羽临时令牌' -MaskInput -ErrorAction Stop
+    $collection = .\pinfeather-cli.exe list | ConvertFrom-Json -ErrorAction Stop
+    if ($LASTEXITCODE -ne 0 -or !$collection.id) { throw '请核对授权和临时令牌。' }
+    $collection
+    .\pinfeather-cli.exe read $collection.id && .\pinfeather-cli.exe markdown $collection.id
+} finally {
+    Remove-Item -LiteralPath Env:PINFEATHER_TOKEN -ErrorAction SilentlyContinue
+}
 ```
 
 成功时 stdout 输出 JSON。失败时返回非零退出码，请查看 stderr。工具不保存文件。MCP 客户端使用 stdio，命令为 `pinfeather-cli.exe` 的绝对路径，唯一参数为 `mcp`，仅向此进程传递 `PINFEATHER_TOKEN`。使用可信客户端的临时密钥输入，不要将真实值写入持久配置。

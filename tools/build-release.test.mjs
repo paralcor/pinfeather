@@ -175,6 +175,24 @@ describe.skipIf(Boolean(unavailable))(`Windows release pair builder (${unavailab
     expect(lines.at(-1)).toBe('start "" "%~dp0pinfeather.exe" --preview-data-dir "%LOCALAPPDATA%\\Pinfeather-Preview"');
   });
 
+  it("only opens the restored preview after a successful restore", () => {
+    const guide = readFileSync(join(repoRoot, "PREVIEW.md"), "utf8").replaceAll("\r\n", "\n");
+    const blocks = Array.from(guide.matchAll(/```powershell\n([\s\S]*?)\n```/g), m => m[1]);
+    const restore = blocks.find(block => block.includes("history_restore.exe"));
+    expect(restore?.split("\n")).toEqual([
+      expect.stringMatching(/^\$destination = '[^']+'$/),
+      expect.stringMatching(/^\.\\history_restore\.exe '[^']+' \$destination && \.\\pinfeather\.exe --preview-data-dir \$destination$/),
+    ]);
+  });
+
+  it("documents masked input and clears the temporary grant after any CLI result", () => {
+    const guide = readFileSync(join(repoRoot, "PREVIEW.md"), "utf8");
+    const section = guide.split("## 只读工具")[1]?.split("\n## ")[0];
+    expect(section).toContain("PowerShell 7.1");
+    expect(section).toMatch(/try \{\s*\$env:PINFEATHER_TOKEN = Read-Host [^\n]*-MaskInput/);
+    expect(section).toMatch(/finally \{\s*Remove-Item -LiteralPath Env:PINFEATHER_TOKEN/);
+  });
+
   it("packages the CLI, safe launcher and guide only in preview mode", () => {
     const build = fixture({ preview: true });
     expect(build.status, build.stderr).toBe(0);
