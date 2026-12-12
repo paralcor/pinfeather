@@ -58,17 +58,28 @@ function global:cargo {
         $global:LASTEXITCODE = 0
         return
     }
+    $expected = '-Ctarget-feature=+crt-static'
+    if ($env:PF_RELEASE_ENCODED -eq 'yes') {
+        if ($env:CARGO_ENCODED_RUSTFLAGS -cne ('-Cdebuginfo=0' + [char]31 + $expected)) { throw 'Encoded CRT setting missing' }
+    } elseif ($env:RUSTFLAGS -cne ('-Cdebuginfo=0 ' + $expected)) { throw 'Static CLI runtime required' }
     Add-Content -LiteralPath $env:PF_RELEASE_STEPS -Value 'cli'
     if ($env:PF_RELEASE_FAIL -eq 'cli') { $global:LASTEXITCODE = 12; return }
     $release = Join-Path $env:CARGO_TARGET_DIR (Join-Path $args[$index+1] 'release')
     [IO.File]::WriteAllText((Join-Path $release 'pinfeather-cli.exe'), 'cli fixture')
     $global:LASTEXITCODE = 0
 }
-if ($env:PF_RELEASE_PREVIEW -eq 'yes') { & $env:PF_RELEASE_SCRIPT -OutputDir $env:PF_RELEASE_OUTPUT -Preview }
-else { & $env:PF_RELEASE_SCRIPT -OutputDir $env:PF_RELEASE_OUTPUT }
+$env:RUSTFLAGS = '-Cdebuginfo=0'
+$env:CARGO_ENCODED_RUSTFLAGS = if ($env:PF_RELEASE_ENCODED -eq 'yes') { '-Cdebuginfo=0' } else { $null }
+$previousEncoded = $env:CARGO_ENCODED_RUSTFLAGS
+try {
+    if ($env:PF_RELEASE_PREVIEW -eq 'yes') { & $env:PF_RELEASE_SCRIPT -OutputDir $env:PF_RELEASE_OUTPUT -Preview }
+    else { & $env:PF_RELEASE_SCRIPT -OutputDir $env:PF_RELEASE_OUTPUT }
+} finally {
+    if ($env:RUSTFLAGS -cne '-Cdebuginfo=0' -or $env:CARGO_ENCODED_RUSTFLAGS -cne $previousEncoded) { throw 'Leaked build flags' }
+}
 `;
 
-function fixture({ preview = false, active = false, mismatch = false, failure = "", existing = false, occupied = false, stale = false } = {}) {
+function fixture({ preview = false, encoded = false, active = false, mismatch = false, failure = "", existing = false, occupied = false, stale = false } = {}) {
   const base = realpathSync(tmpdir());
   const root = mkdtempSync(join(base, "pinfeather-release-test-"));
   fixtureRoots.push({ root, base });
@@ -120,7 +131,7 @@ function fixture({ preview = false, active = false, mismatch = false, failure = 
       ...process.env,
       TEMP: root, TMP: root, CARGO_TARGET_DIR: join(root, "target"),
       CARGO_BUILD_TARGET: "aarch64-pc-windows-msvc",
-      PF_RELEASE_PREVIEW: preview ? "yes" : "no",
+      PF_RELEASE_PREVIEW: preview ? "yes" : "no", PF_RELEASE_ENCODED: encoded ? "yes" : "no",
       PF_RELEASE_SCRIPT: script, PF_RELEASE_OUTPUT: output, PF_RELEASE_STEPS: steps, PF_RELEASE_FAIL: failure,
     },
   });
@@ -173,6 +184,11 @@ describe.skipIf(Boolean(unavailable))(`Windows release pair builder (${unavailab
     const actual = readFileSync(join(build.output, "SHA256SUMS.txt"), "utf8").trim().split(/\r?\n/);
     const expected = members.map(name => createHash("sha256").update(readFileSync(join(build.output, name))).digest("hex") + "  " + name);
     expect(actual.sort()).toEqual(expected.sort());
+  });
+  it("preserves encoded Cargo flags and scopes static linking to the preview CLI", () => {
+    const build = fixture({ preview: true, encoded: true });
+    expect(build.status, build.stderr).toBe(0);
+    expect(build.steps).toEqual(["host", "verify", "editor", "restore", "cli"]);
   });
   it("never delivers a partial preview on a failed restore build", () => {
     const build = fixture({ preview: true, failure: "restore" });
