@@ -1172,7 +1172,7 @@ export function parseStatusResult(value: unknown): ContractResult<StatusResult> 
     const c = app.charCodeAt(i);
     if (c < 0x21 || c > 0x7e) return err(invalid("app version invalid"));
   }
-  if (value.versions.schema !== 3) return err(invalid("schema version mismatch"));
+  if (value.versions.schema !== 4) return err(invalid("schema version mismatch"));
   if (value.versions.worker_protocol !== WORKER_PROTOCOL_VERSION) {
     return err(invalid("worker protocol version mismatch"));
   }

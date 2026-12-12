@@ -449,7 +449,9 @@ fn v1_history_with_committed_wal_is_migrated_without_losing_payloads() {
     assert_eq!(store.usage().unwrap().items, 1);
     drop(store);
     let conn = rusqlite::Connection::open_with_flags(&target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 3);
+    assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 4);
+    assert!(conn.table_exists(None, "clip_tags").unwrap());
+    assert!(conn.table_exists(None, "retention").unwrap());
     assert!(conn.table_exists(None, "favorites").unwrap());
     assert!(conn.table_exists(None, "library").unwrap());
 }

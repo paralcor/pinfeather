@@ -379,12 +379,13 @@ describe("F1-F4 fix boundaries", () => {
 });
 
 describe("7.2 response DTOs", () => {
-  it("accepts history schema 3 and refuses older or unknown host versions", () => {
+  it("accepts history schema 4 and refuses older or unknown host versions", () => {
     const status = responseDtosFixture.status_cases.find(test => test.id === "st_ok")!.value;
     const parse = (schema: number) => parseStatusResult({ ...status, versions: { ...status.versions, schema } });
-    expect(parse(3)).toMatchObject({ ok: true, value: { versions: { schema: 3 } } });
+    expect(parse(4)).toMatchObject({ ok: true, value: { versions: { schema: 4 } } });
     expect(parse(2).ok).toBe(false);
-    expect(parse(4).ok).toBe(false);
+    expect(parse(3).ok).toBe(false);
+    expect(parse(5).ok).toBe(false);
   });
 
   it("status result fixtures", () => {
