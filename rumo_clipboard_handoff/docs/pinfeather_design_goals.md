@@ -1,5 +1,7 @@
 # 片羽 Pinfeather：项目设计目标
 
+> 2026-12-12 预览分支进展见[公开预览开发基线](pinfeather_public_preview.md)与[本地试用指南](../../PREVIEW.md)。集合、模板、导出和只读 CLI/MCP 已进入本地候选。下文保留原单机阶段的范围和验收记录，通用自动回贴仍待现场验收。
+
 记录日期：2026-10-22。状态：产品目标与设计基线，尚未实现。
 
 本文记录片羽要做成什么，以及判断设计是否符合方向的依据。已确认方向来自[项目交接文档](pinfeather_project_handoff.md)及首轮工作范围；用户场景、体验原则和能力细节是据此整理的设计建议。执行顺序与技术验收见[首轮任务清单](pinfeather_first_iteration_tasks.md)，界面参考见[原型说明](../../design/prototype/README.md)。

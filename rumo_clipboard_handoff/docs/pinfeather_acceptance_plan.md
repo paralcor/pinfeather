@@ -1,5 +1,7 @@
 # 片羽首轮验证、真机验收与测量计划
 
+> 2026-12-12 预览分支进展见[公开预览开发基线](pinfeather_public_preview.md)与[本地试用指南](../../PREVIEW.md)。集合、模板、导出和只读 CLI/MCP 已进入本地候选。下文保留原单机阶段的范围和验收记录，通用自动回贴仍待现场验收。
+
 > 2026-11-04 当前状态：M1 短样本手动链路已通过本机有限现场，P2 首次独立键盘动作修复及退出检查器修复已获接受，范围见[最新有限证据](pinfeather_acceptance_plan.md#m1-manual-chain-20261104)。M2 最小范围已完成，见[收口记录与保留限制](pinfeather_acceptance_plan.md#m2-closeout)。M1 整体、完整 T5、跨应用/性能及首轮交付仍未完成；自动回贴延期，原首轮进度保持 4/7。下一步准备跨应用手动矩阵与 Release 测量，见[收尾顺序第4项](pinfeather_execution_tasks.md#manual-delivery-closeout)。提交状态以 Git 记录为准。
 
 > 当前手动交付沿用[输入、浏览与显式复制契约](pinfeather_explicit_copy_stage.md#manual-m1)，复制后面板保持打开；主窗口 X 在托盘可用时隐藏，否则保留可见入口，明确退出走统一关闭流程，见[M2 设计](pinfeather_m2_design.md)。面板 X/Esc/失焦隐藏。下文带日期的旧版本行为及失败证据保留，不外推到当前候选。
@@ -422,7 +424,7 @@ P2 鼠标完成后首次独立键盘动作被吞的窄缺陷已修复：明确�
 
 独立测试库固定种子，1k/10k/100k各一份。基础长度分布：70% 128字、25% 2KiB、5% 32KiB；固定位置嵌入中文、代码/URL和字面特殊字符，每类查询都维护预期fixture_id集合。测试专用容量可以大于正常应用上限，不修改产品10k/256MiB限制。
 
-每类先一次冷查询另列，再预热5次、采30次，记录Rust/SQLite查询耗时p50/p95/最大值、命中集合正确性和返回摘要字节数；页大小固定50。使用 `cargo test --release --manifest-path src-tauri/Cargo.toml --test search_benchmark -- --ignored --nocapture` 显式运行并把逐次数据放archive。
+每类先一次冷查询另列，再预热5次、采30次，记录Rust/SQLite查询耗时p50/p95/最大值、命中集合正确性和返回摘要字节数；页大小固定50。使用 `cargo test --release --locked --manifest-path src-tauri/Cargo.toml --test preview_search_benchmark -- --ignored --nocapture` 显式运行。先设置 `PINFEATHER_TEST_DATA_ROOT`，将逐次数据写入独立归档目录。
 
 前端可见延迟在真实宿主允许的数据规模上测，从输入事件到当前代次结果提交可交互；分别报告防抖、IPC/查询和渲染。100k若只有存储测试，没有接上同一UI，则如实标“100k UI未测”，不能拿后端耗时当用户可见延迟。并发/新写入负载单列，不混入基本结果。
 

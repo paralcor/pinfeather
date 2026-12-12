@@ -1,5 +1,7 @@
 # 片羽首轮执行任务卡
 
+> 2026-12-12 预览分支进展见[公开预览开发基线](pinfeather_public_preview.md)与[本地试用指南](../../PREVIEW.md)。集合、模板、导出和只读 CLI/MCP 已进入本地候选。下文保留原单机阶段的范围和验收记录，通用自动回贴仍待现场验收。
+
 > 2026-12-02 当前状态：`main @ 6a713e0` 已完成 A1 集成、200% DPI 窄窗适配、快捷面板非 IME 状态按 `Esc` 收起，以及本机 Store 1k/10k/100k Release 基准、真机 Hot50（59/59 成功，正式 50 次 P50 `50.74 ms` / P95 `53.79 ms`）与跨应用手动矩阵（Edge / VS Code / Windows Terminal / 微软拼音 / 配套编辑器 / 管理员目标负例）。通用外部应用自动回贴保持延期；交互 Cold10、P4 交互内存转场、真实 UI 搜索分段耗时与 A5–A8 / 完整 T5 仍未完成，原首轮进度保持 4/7。
 
 > 2026-11-04 当前状态：M1 短样本手动链路已通过本机有限现场，P2 首次独立键盘动作修复及退出检查器修复已获接受，范围见[最新有限证据](pinfeather_acceptance_plan.md#m1-manual-chain-20261104)。M2 最小范围已完成，见[收口记录与保留限制](pinfeather_acceptance_plan.md#m2-closeout)。M1 整体、完整 T5、跨应用/性能及首轮交付仍未完成；自动回贴延期，原首轮进度保持 4/7。下一步准备跨应用手动矩阵与 Release 测量，见[收尾顺序第4项](pinfeather_execution_tasks.md#manual-delivery-closeout)。提交状态以 Git 记录为准。

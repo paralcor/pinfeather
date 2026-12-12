@@ -31,6 +31,14 @@ Windows 本地剪贴板历史
 
 英文名 **Pinfeather** 原指幼鸟初生、尚裹在羽鞘里的新羽；而在剪贴板里，`pin` 恰好也是把重要内容「固定留存」的动作。
 
+## 试用公开预览候选
+
+Windows x64 便携包解压后，双击 `Start-Preview.cmd`。首次使用时主窗暂停收录，数据留在 `%LOCALAPPDATA%\Pinfeather-Preview`。可直接在「集合与模板」新建材料，调整顺序、编辑副本、填写参数，检查最终文本后复制或导出 Markdown。PNG 从历史单独导出。
+
+只读 CLI 和 MCP 默认关闭。明确授权后，持有临时令牌的本机客户端可读取一个集合的名称与正文。操作与撤销见[预览指南](PREVIEW.md)，数据与验收范围见[预览设计](rumo_clipboard_handoff/docs/pinfeather_public_preview.md)。
+
+**旧库打开后会升级至 v3。** 请保留原数据目录，在旧版中备份，再将备份恢复到新目录。清空历史不会移除集合里的副本。
+
 ## 当前状态
 
 - **收录与检索**。手动开始或暂停收录，保存文字、链接以及来源应用提供的受支持格式。按正文关键词搜索历史，按需预览长文，可收藏条目并切换「只看收藏」。
@@ -38,7 +46,7 @@ Windows 本地剪贴板历史
 - **配套编辑器**。将 `pinfeather.exe` 与 `pinfeather-editor.exe` 放在同一目录后启动片羽，可从主窗口打开配套编辑器。编辑器是关闭后不保存正文的单行便签，最多 512 个 UTF-16 码元，支持拖拽选区、横向滚动、`Ctrl+A` 和 `Ctrl+Z`。从编辑器唤出快捷面板时，点击「回贴原应用」才会回贴；Enter 仍只复制纯文本。
 - **PNG 图片**。条目带 PNG 时可查看缩略图，用「复制图片」写入原始 PNG。图文条目的 Enter 仍复制文字。点「复制图片」或「复制纯文本」后，面板留在预览。
 - **本地管理**。设置应用排除规则，删除选中的未收藏条目或清空未收藏历史。已保存的历史可备份并恢复到新数据目录。[历史管理与恢复](rumo_clipboard_handoff/docs/pinfeather_personal_history.md)
-- **已知限制**。来源应用须提供注册的 PNG 格式，目标应用须能粘贴该格式。已在 Windows 11 家庭中文版（build 26200 x64）单机完成手动跨应用矩阵（Edge / VS Code / Windows Terminal / 微软拼音 / 配套编辑器 / 管理员目标负例）、Store 1k–100k Release 搜索基准与真机 50 次热唤出测量；通用外部应用自动回贴保持延期，交互冷启动、交互内存转场、真实 UI 搜索耗时及多设备矩阵仍待补充。
+- **已知限制**。来源应用须提供注册的 PNG 格式，目标应用须能粘贴该格式。此前单机版本已在 Windows 11 家庭中文版（build 26200 x64）单机完成手动跨应用矩阵（Edge / VS Code / Windows Terminal / 微软拼音 / 配套编辑器 / 管理员目标负例）、Store 1k–100k Release 搜索基准与真机 50 次热唤出测量；通用外部应用自动回贴保持延期，交互冷启动、交互内存转场、真实 UI 搜索耗时及多设备矩阵仍待补充。
 
 首次更改热键时，当前数据目录的 `settings.json` 会升级到版本 2，并保留应用排除规则。旧版片羽打开该文件时会保留文件并阻止收录，需用支持版本 2 的片羽读取设置。
 
@@ -57,7 +65,7 @@ npm ci
 .\tools\build-release.ps1 -OutputDir '<新目录或空目录的绝对路径>'
 ```
 
-Release 脚本执行无安装包构建和嵌入资源校验，在交付目录放入两个 exe，并打印各自的 SHA-256。
+Release 脚本校验嵌入资源，默认交付主程序和配套编辑器，并打印各自的 SHA-256。加上 `-Preview` 会一并构建 `pinfeather-cli.exe` 和 `history_restore.exe`，附上独立启动脚本、指南、许可证和 `SHA256SUMS.txt`。
 
 前端检查运行 `npm test` 和 `npm run build`。桌面 Release 构建、Rust 测试及按改动范围选择的验收项见[贡献指南](CONTRIBUTING.md#构建与检查)。实际剪贴板、快捷面板和重启验收见[运行指南](rumo_clipboard_handoff/docs/pinfeather_development.md)。
 

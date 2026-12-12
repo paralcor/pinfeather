@@ -1,5 +1,7 @@
 # 片羽 Pinfeather：首轮 MVP 规格
 
+> 2026-12-12 预览分支进展见[公开预览开发基线](pinfeather_public_preview.md)与[本地试用指南](../../PREVIEW.md)。集合、模板、导出和只读 CLI/MCP 已进入本地候选。下文保留原单机阶段的范围和验收记录，通用自动回贴仍待现场验收。
+
 > 2026-11-02 M1 当前状态统一见[两步输入与有限验收记录](pinfeather_explicit_copy_stage.md#manual-m1-current-evidence)：152项源码已获接受，319项前端测试通过；绑定普通 Windows x64 包已完成有限原生验证。pending-end 修改恢复、候选活跃首次手势及最终 sentinel 仍有缺口，提前退出原因未定，M1 未整体完成，M2 未开始。
 
 > 手动交付行为、会话与生命周期契约见[权威 M1 章节](pinfeather_explicit_copy_stage.md#manual-m1)。复制后保持面板打开；main X 退出，panel X/Esc/失焦隐藏；驻留属于 M2。原 4/7、自动回贴 unknown/阻塞与带日期的失败历史保留；旧版本现场不外推到当前版本。

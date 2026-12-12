@@ -31,6 +31,14 @@ It comes from the idiom 吉光片羽. Even one feather left by the Jiguang, a my
 
 The English name, **Pinfeather**, is a new feather just coming in on a young bird, still wrapped in its sheath. And on a clipboard, `pin` is the action that keeps something important in place.
 
+## Try the Windows x64 preview candidate
+
+Extract the portable package and launch `Start-Preview.cmd`. A new instance starts with capture paused and stores its data in `%LOCALAPPDATA%\Pinfeather-Preview`. In the main window, open **集合与模板** to add, reorder and edit independent copies of text. Fill in a template, preview the result, then copy it or export Markdown. PNG files can be exported separately from history.
+
+CLI and MCP access is off by default. An explicit grant gives a local client with the temporary token read access to one collection snapshot. See the [preview guide in Chinese](PREVIEW.md) for setup and revocation.
+
+**Opening an older database upgrades it to v3.** Keep the original profile, make a backup in the old app and restore it into a new directory. Clearing history leaves collection copies intact.
+
 ## Current status
 
 - **Capture and search.** Start or pause capture manually. Keep text, links, and supported formats from the source app. Search by text and preview long entries on demand. Star entries and use Show favorites only to filter the list.
@@ -38,7 +46,7 @@ The English name, **Pinfeather**, is a new feather just coming in on a young bir
 - **Companion editor.** Keep `pinfeather.exe` and `pinfeather-editor.exe` in the same folder to launch the single-line companion note (`512` UTF-16 code units max, drag selection, horizontal scroll, `Ctrl+A`, `Ctrl+Z`; contents are not saved on close) from the main window. When invoking the quick panel from this editor, only clicking the explicit paste-back button replaces the selection; Enter still copies plain text only.
 - **PNG images.** Preview a thumbnail and use Copy image to put the original PNG on the clipboard. Enter still copies text on entries that contain both formats. Both copy buttons keep the preview open.
 - **Local management.** Set app exclusions, delete individual unstarred entries, clear unstarred history, and back up saved history. Restore a backup to a new data directory. [History management and recovery (Chinese)](rumo_clipboard_handoff/docs/pinfeather_personal_history.md)
-- **Known limits.** The source and destination apps must support the registered PNG clipboard format. Single-machine manual cross-app checks (Edge, VS Code, Windows Terminal, Microsoft Pinyin, companion editor, and elevated-target refusal), 1k–100k Release Store search benchmarks, and 50-run interactive hot-panel latency checks passed on Windows 11 Home (build 26200 x64); universal external-app auto-paste remains deferred, and interactive cold-start, interactive memory transitions, real UI search timing, and multi-device matrices remain open.
+- **Known limits.** The source and destination apps must support the registered PNG clipboard format. Earlier single-machine manual cross-app checks (Edge, VS Code, Windows Terminal, Microsoft Pinyin, companion editor, and elevated-target refusal), 1k–100k Release Store search benchmarks, and 50-run interactive hot-panel latency checks passed on Windows 11 Home (build 26200 x64); universal external-app auto-paste remains deferred, and interactive cold-start, interactive memory transitions, real UI search timing, and multi-device matrices remain open.
 
 ## Run and verify
 
@@ -48,6 +56,8 @@ On Windows with Node.js, the Rust MSVC toolchain, C++ build tools, and WebView2,
 npm ci
 .\tools\dev.ps1 -DataDir '<absolute path to an isolated data directory>'
 ```
+
+To build the portable preview, run `.\tools\build-release.ps1 -Preview -OutputDir '<new absolute path>'` after `npm ci`. It includes the host, companion editor, CLI, restore tool, launcher, guide, license and SHA-256 manifest. Omit `-Preview` for the host and companion editor alone.
 
 Run `npm test` and `npm run build` for frontend checks. See the [contributing guide](CONTRIBUTING.md#构建与检查) for Rust tests, desktop builds, and checks by area. See the [run guide (Chinese)](rumo_clipboard_handoff/docs/pinfeather_development.md) for desktop clipboard, quick panel, and restart checks.
 
