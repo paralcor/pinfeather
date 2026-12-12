@@ -339,6 +339,37 @@ it.each(["delete", "clear"])("removes deleted selections after a successful %s",
   } else expect(screen.queryByRole("button", { name: /加入集合/ })).toBeNull();
 });
 
+it.each(["delete", "clear"])("discards cached picks after a committed %s times out and history refreshes", async action => {
+  const paused: StatusResult = { ...status, state: "paused", queue: { items: 0, bytes: 0 },
+    capture: { ...status.capture, user_enabled: false, admission_open: false } };
+  let current = rows;
+  const api: DesktopBridge = { ...bridge, status: async () => paused,
+    list: async id => ({ request_id: id, summaries: current, normalized_query: "", next_cursor: null }) };
+  render(<App bridge={api} />);
+  const boxes = await screen.findAllByRole("checkbox", { name: /选入集合/ });
+  fireEvent.click(boxes[0]);
+  fireEvent.click(boxes[1]);
+  fireEvent.click(screen.getAllByRole("button", { name: "查看正文" })[0]);
+  await screen.findByText("完整1");
+  click(action === "delete" ? "删除选中条目" : "清空未收藏历史");
+  manage.mockImplementationOnce(async () => {
+    current = action === "delete" ? rows.slice(1) : [];
+    throw { code: "timeout" };
+  });
+  click("确认删除");
+  expect((await screen.findByRole("alert")).textContent).toContain("操作未确认完成");
+  click("刷新");
+  await waitFor(() => expect(screen.queryByText("摘要1")).toBeNull());
+  expect(screen.queryByRole("button", { name: "加入集合（2 条）" })).toBeNull();
+  if (action === "delete") click("加入集合（1 条）");
+  else {
+    expect(screen.queryByRole("button", { name: /加入集合/ })).toBeNull();
+    click("集合与模板");
+  }
+  await screen.findByLabelText("当前集合");
+  expect(screen.queryByText("摘要1")).toBeNull();
+});
+
 it("omits all material actions in measurement mode including PNG export", async () => {
   const api: DesktopBridge = { ...bridge, measurement: {
     start: async () => ({ schema: 1, run_id: "test", attempt: "1", window: "1", session: null, model: "1" }),

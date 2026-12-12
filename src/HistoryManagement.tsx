@@ -4,10 +4,11 @@ import { readableError } from "./lib/desktop";
 import type { ManagementControl, ManagementRequest } from "./lib/history-management";
 const protectedFavorite = "已收藏条目受保护，请先取消收藏后再删除。";
 
-export function HistoryManagement({ control, ready, items, favorites, historyRevision, selectedId, selectedFavorited, onChanged }: {
+export function HistoryManagement({ control, ready, items, favorites, historyRevision, selectedId, selectedFavorited, onChanged, onDiscardPicks }: {
   control: ManagementControl; ready: boolean; items: number; favorites: number; historyRevision: string;
   selectedId: string | null; selectedFavorited: boolean;
-  onChanged(request: Exclude<ManagementRequest, { action: "backup" }>): void;
+  onChanged(): void;
+  onDiscardPicks?(request: Exclude<ManagementRequest, { action: "backup" }>): void;
 }) {
   const [confirmation, setConfirmation] = useState<ManagementRequest | null>(null);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState("");
@@ -27,7 +28,10 @@ export function HistoryManagement({ control, ready, items, favorites, historyRev
     try {
       const result = await control.run(request);
       setMessage(request.action === "backup" ? `历史备份已保存：${result.backup_path}` : `已删除 ${result.deleted} 条历史，保留 ${result.favorites} 条已收藏历史。`);
-      if (request.action !== "backup") onChanged(request);
+      if (request.action !== "backup") {
+        onDiscardPicks?.(request);
+        onChanged();
+      }
     } catch (error) {
       setFailed(true);
       if (request.action === "delete" && typeof error === "object" && error !== null &&
@@ -36,9 +40,11 @@ export function HistoryManagement({ control, ready, items, favorites, historyRev
         setMessage(protectedFavorite);
       } else {
         const code = parseErrorCode(typeof error === "object" && error !== null && "code" in error ? error.code : null);
-        setMessage(code.ok && code.value === "busy" ? "历史状态已变化或操作繁忙，请刷新后重新确认。"
-          : code.ok && code.value !== "timeout" && code.value !== "cleanup_failed" && code.value !== "protocol_error" ? readableError(error)
-          : "操作未确认完成。请刷新核对历史及备份目录，再决定后续操作。");
+        const unknown = !code.ok || code.value === "timeout" || code.value === "cleanup_failed" || code.value === "protocol_error";
+        // A timeout or a failed usage read can arrive after the deletion committed.
+        if (request.action !== "backup" && (unknown || code.value === "storage_unavailable")) onDiscardPicks?.(request);
+        setMessage(unknown ? "操作未确认完成。请刷新核对历史及备份目录，再决定后续操作。"
+          : code.value === "busy" ? "历史状态已变化或操作繁忙，请刷新后重新确认。" : readableError(error));
       }
     }
     finally { pending.current = false; setBusy(false); }

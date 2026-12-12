@@ -2,7 +2,7 @@ import { createStore } from "zustand/vanilla";
 import type { ClipSummary, CopyMergedTextResult, FavoriteChange, ListClipsResult, ListCursor, PngPreview, StatusResult } from "./ipc";
 import { MAX_MERGE_CLIP_IDS, MAX_PREVIEW_SCALARS, MIN_MERGE_CLIP_IDS, normalizeQuery, parseGetClipTextRequest, parseGetClipTextResult, parseCopyClipTextResult, parseCopyMergedTextResult } from "./ipc";
 import { readableError, type DesktopBridge } from "./desktop";
-import type { Identity, Receipt } from "./measurement";
+import type { Identity, Receipt, SearchInput, SearchSample } from "./measurement";
 type PngPreviewState = { phase: "loading" } | { phase: "ready"; image: PngPreview } | { phase: "failed"; message: string };
 type CaptureChange = { action: "start"; afterRevision: string } | { action: "retry" | "pause" };
 export interface HistoryState { status: StatusResult | null; summaries: ClipSummary[]; listRevision: number; cursor: ListCursor | null; loading: boolean; changing: CaptureChange | false; error: string | null; hostMissing: boolean; query: string; favoritesOnly: boolean; favoriteBusy: boolean; favoriteMessage: string | null; selectedId: string | null; previewText: string; previewLoading: boolean; previewError: string | null; previewNextOffset: number | null; pngPreview: PngPreviewState | null; copyBusy: "text" | "png" | "merged" | false; copyMessage: string | null; copyAvailable: boolean;
@@ -54,8 +54,25 @@ export function createHistoryModel(bridge: DesktopBridge) {
   let measuredSequence = 0n;
   let committedReceipt: Receipt | null = null;
   let submittedReceipt: Receipt | null = null;
+  // P3 follows the actual first-page request, independently of the one-shot startup ACK.
+  let search: (SearchInput & { debounced?: number; sent?: number; returned?: number; revision?: number }) | null = null;
+  function cancelSearchTiming() { search = null; }
+  function confirmComposition(committed: boolean) {
+    if (!search?.composing) return;
+    if (committed) search.composing = false;
+    else cancelSearchTiming();
+  }
+  function finishSearchTiming(view: HistoryState, interactive: () => boolean): SearchSample | null {
+    if (!search || search.revision !== view.listRevision || view.loading || view !== store.getState()) return null;
+    const { input, debounced, sent, returned } = search;
+    cancelSearchTiming();
+    if (!active || view.error || debounced === undefined || sent === undefined || returned === undefined || !interactive()) return null;
+    const end = performance.now();
+    return [debounced - input, sent - debounced, returned - sent, end - returned, end - input];
+  }
   // Clears synchronously at the initiating event, before debounce/IPC can yield.
-  function invalidateMeasurement() {
+  function invalidateMeasurement(dispatching = false) {
+    if (!dispatching) cancelSearchTiming();
     committedReceipt = null;
     measuredSequence++;
     if (measurement && measuredStart) {
@@ -194,7 +211,9 @@ export function createHistoryModel(bridge: DesktopBridge) {
     inflight.push({ token, gen, appendPatches });
     if (listStartedBeforeFirstStatus === false) listStartedBeforeFirstStatus = true;
     store.setState({ loading: true, error: null });
-    if (!cursor) invalidateMeasurement();
+    if (!cursor) invalidateMeasurement(true);
+    else cancelSearchTiming();
+    const timing = search;
     const measuredVersion = measuredSequence;
     const identityPromise = measuredStart;
     const invalidated = measuredSerial;
@@ -206,16 +225,20 @@ export function createHistoryModel(bridge: DesktopBridge) {
         try {
           await invalidated;
           const identity = await identityPromise;
+          if (timing) timing.sent = performance.now();
           const measured = await measurement.list(identity, String(gen), String(measuredVersion), id, next, normalized, favoritesOnly);
           if (!next) receipt = measured.receipt;
           result = measured.result;
         } catch (error) {
           if (!["stopped", "expired", "limit", "output", "clock", "stale"].includes(String(error))) throw error;
+          // Once the startup attempt ends, the normal list command supplies the result.
+          if (timing) timing.sent = performance.now();
           result = await bridge.list(id, next, normalized, favoritesOnly);
         }
       } else {
         result = await bridge.list(id, next, normalized, favoritesOnly);
       }
+      if (timing) timing.returned = performance.now();
       if (result.request_id !== id || result.normalized_query !== normalized) throw new Error("invalid list correlation");
       return result;
     }
@@ -249,11 +272,13 @@ export function createHistoryModel(bridge: DesktopBridge) {
       } else {
         if (reconcile === favoriteRefresh) favoriteRefresh = null;
         committedReceipt = receipt;
+        if (timing) timing.revision = store.getState().listRevision + 1;
         store.setState(state => ({ summaries, cursor: next, listRevision: state.listRevision + (reconcile ? 0 : 1) }));
       }
       syncSelectionWithRows();
     } catch (error) {
       if (ownsList()) {
+        if (search === timing) cancelSearchTiming();
         committedReceipt = null;
         if (reconcile === favoriteRefresh) favoriteRefresh = null;
         store.setState({ error: readableError(error) });
@@ -403,7 +428,7 @@ export function createHistoryModel(bridge: DesktopBridge) {
       if (active && statusAgain) { statusAgain = false; void refreshStatus(); }
     }
   }
-  function setQuery(value: string) {
+  function setQuery(value: string, input?: SearchInput) {
     if (value === store.getState().query) return;
     clearSelection();
     if (!bridge.available) { store.setState({ query: value }); return; }
@@ -419,7 +444,12 @@ export function createHistoryModel(bridge: DesktopBridge) {
       return;
     }
     store.setState({ loading: true, error: null });
-    timer = setTimeout(() => { timer = null; wantPage1 = true; void pump(); }, QUERY_DEBOUNCE_MS);
+    if (measurement && input && parsed.value) search = { ...input };
+    timer = setTimeout(() => {
+      if (search?.composing) cancelSearchTiming();
+      if (search) search.debounced = performance.now();
+      timer = null; wantPage1 = true; void pump();
+    }, QUERY_DEBOUNCE_MS);
   }
   function setFavoritesOnly(favoritesOnly: boolean) {
     if (favoritesOnly === store.getState().favoritesOnly) return;
@@ -535,6 +565,7 @@ export function createHistoryModel(bridge: DesktopBridge) {
       ready = false;
       if (token === lifetime) {
         committedReceipt = null;
+        cancelSearchTiming();
         const started = measuredStart;
         measuredStart = null; measuredIdentity = null;
         if (measurement && started) void started.then(identity => measurement.stop(identity)).catch(() => {});
@@ -722,5 +753,5 @@ export function createHistoryModel(bridge: DesktopBridge) {
     });
   }
   function copyIdentity() { return `${lifetime}:${generation}:${selection}`; }
-  return { store, start, refresh, more, toggle, setEnabled, setQuery, setFavoritesOnly, setFavorite, selectClip, retryPreview, retryPng, morePreview, copyText: () => copy("text"), copyPng: () => copy("png"), copyIdentity, toggleMergeItem, removeMergeItem, moveMergeItem, clearMergeItems, canCopyMergedText, copyMergedText, mergeIdentity, measurementReceipt, acknowledgeMeasurement };
+  return { store, start, refresh, more, toggle, setEnabled, setQuery, setFavoritesOnly, setFavorite, selectClip, retryPreview, retryPng, morePreview, copyText: () => copy("text"), copyPng: () => copy("png"), copyIdentity, toggleMergeItem, removeMergeItem, moveMergeItem, clearMergeItems, canCopyMergedText, copyMergedText, mergeIdentity, measurementReceipt, acknowledgeMeasurement, cancelSearchTiming, confirmComposition, finishSearchTiming };
 }

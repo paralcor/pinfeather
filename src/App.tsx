@@ -15,7 +15,7 @@ import { useManualPanel } from "./lib/manual-panel-state";
 import { ManualPanelInput, isImeKey, isMergeAction, type PanelAction, type PanelIntent } from "./lib/manual-panel-input";
 import { canPauseWhileStarting, createHistoryModel, isDrainingCaptureQueue } from "./lib/history-store";
 import { normalizeQuery, type ClipSummary, type PngPreview } from "./lib/ipc";
-import { interactiveInput } from "./lib/measurement";
+import { appendSearchSample, interactiveInput, searchSampleLimit, searchTimingsTsv, type SearchSample } from "./lib/measurement";
 import { autoPasteMessage,type AutoPasteSnapshot } from "./lib/auto-paste";
 import type { NativeEditorControl, NativeEditorOpenResult, NativeEditorState, NativeEditorUnavailable } from "./lib/native-editor";
 
@@ -173,6 +173,10 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const viewportRef = useRef<HTMLDivElement>(null);
   const browsing = !!panel && mode === "browse";
   const actionsAllowed = !closing;
+  const timeSearch = !panel && !readOnlyView && !!bridge.measurement;
+  const composingQuery = useRef(false);
+  const [samples, setSamples] = useState<SearchSample[]>([]);
+  const timingsTsv = useMemo(() => samples.length ? searchTimingsTsv(samples) : "", [samples]);
   const libraryEnabled = !panel && !readOnlyView && bridge.available && !bridge.measurement;
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [picks, setPicks] = useState<HistoryPick[]>([]);
@@ -241,6 +245,27 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     window.addEventListener("focus", check); document.addEventListener("focusin", check); document.addEventListener("visibilitychange", check);
     return () => { window.removeEventListener("focus", check); document.removeEventListener("focusin", check); document.removeEventListener("visibilitychange", check); };
   }, [model, view, panel, actionsAllowed]);
+  useEffect(() => {
+    if (!timeSearch) return;
+    const cancel = () => {
+      composingQuery.current = false;
+      model.cancelSearchTiming();
+    };
+    const hidden = () => { if (document.hidden) cancel(); };
+    window.addEventListener("blur", cancel);
+    document.addEventListener("visibilitychange", hidden);
+    return () => {
+      window.removeEventListener("blur", cancel);
+      document.removeEventListener("visibilitychange", hidden);
+    };
+  }, [model, timeSearch]);
+  useEffect(() => {
+    if (!timeSearch) return;
+    const sample = model.finishSearchTiming(view, () =>
+      document.activeElement === searchRef.current &&
+      interactiveInput(searchRef.current, listRef.current, false, view.summaries.length ? "nonempty" : "empty", actionsAllowed));
+    if (sample) setSamples(previous => appendSearchSample(previous, sample));
+  }, [model, timeSearch, view, actionsAllowed]);
   function enterBrowse(id?: string) {
     if (closing) return false;
     const state = model.store.getState();
@@ -259,11 +284,12 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     model.selectClip(null);
     searchRef.current?.focus({ preventScroll: true });
   }
-  function updateQuery(value: string) {
+  function updateQuery(value: string, composing = false) {
+    const timing = timeSearch && value ? { input: performance.now(), composing: composingQuery.current || composing } : undefined;
     if (closing || value === model.store.getState().query) return;
     input.invalidate();
     if (panel) setMode("search");
-    model.setQuery(value);
+    model.setQuery(value, timing);
   }
   function newInput() {
     input.invalidate(); setMode("search");
@@ -402,6 +428,10 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     view.loading || !!view.error || status?.state === "stopping" || status?.services.storage !== "ready";
   return (
     <main className="shell history-shell" onCompositionStartCapture={event => {
+      if (timeSearch && event.target === searchRef.current) {
+        composingQuery.current = true;
+        model.cancelSearchTiming();
+      }
       if (!panel) return;
       input.compositionStart(compositionQuery(event.target));
       setImeBlocksHide(input.imeBlocksHide);
@@ -412,6 +442,10 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       setImeBlocksHide(input.imeBlocksHide);
       newInput();
     }} onCompositionEndCapture={event => {
+      if (timeSearch && event.target === searchRef.current) {
+        composingQuery.current = false;
+        model.confirmComposition(!!event.data && searchRef.current?.value === model.store.getState().query);
+      }
       if (!panel) return;
       const editor = searchRef.current;
       const query = input.compositionEnd(event.target === editor ? event.data : "", event.target === editor ? editor?.value : undefined);
@@ -536,9 +570,10 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         {!panel && startupCaptureControl.available && <StartupCaptureSettings control={startupCaptureControl} closing={closing || status?.state === "stopping"} />}
         {!panel && !readOnlyView && hotkeyControl.available && <HotkeySettings control={hotkeyControl} closing={closing} />}
         {!panel && <ExclusionSettings control={settingsControl} closing={closing} onApplied={() => void model.refresh(false)} onBlocked={setSettingsBlocked} />}
-        {!panel && <HistoryManagement control={nativeManagement} ready={!closing && !!status && !status.capture.user_enabled && status.queue.items === 0 && status.services.storage === "ready" && !view.copyBusy && !view.loading} items={status?.history.items ?? 0} favorites={status?.history.favorites ?? 0} historyRevision={status?.history.revision ?? "0"} selectedId={view.selectedId} selectedFavorited={selectedItem?.favorited ?? false} onChanged={request => {
+        {!panel && <HistoryManagement control={nativeManagement} ready={!closing && !!status && !status.capture.user_enabled && status.queue.items === 0 && status.services.storage === "ready" && !view.copyBusy && !view.loading} items={status?.history.items ?? 0} favorites={status?.history.favorites ?? 0} historyRevision={status?.history.revision ?? "0"} selectedId={view.selectedId} selectedFavorited={selectedItem?.favorited ?? false} onDiscardPicks={request => {
           // A bulk clear can cover hidden pages. Drop the batch instead of retaining stale snippets.
           setPicks(previous => request.action === "clear" ? [] : previous.filter(p => p.id !== request.clip_id));
+        }} onChanged={() => {
           model.selectClip(null);
           void model.refresh();
         }} />}
@@ -547,7 +582,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           <div className="toolbar"><h2 id="history-heading">最近历史</h2><button disabled={!actionsAllowed || view.loading} onClick={() => { if (actionsAllowed) void model.refresh(); }}>刷新</button></div>
           <div className="search-bar">
             <label className="search-label" htmlFor="history-search">搜索历史正文</label>
-            <input ref={searchRef} id="history-search" className="search-input" type="search" value={view.query} onChange={event => updateQuery(event.target.value)} autoComplete="off" />
+            <input ref={searchRef} id="history-search" className="search-input" type="search" value={view.query} onChange={event => updateQuery(event.target.value, (event.nativeEvent as InputEvent).isComposing)}
+              onBlur={timeSearch ? () => { composingQuery.current = false; model.cancelSearchTiming(); } : undefined} autoComplete="off" />
             <button type="button" disabled={!actionsAllowed} onClick={() => { updateQuery(""); if (panel) searchRef.current?.focus({ preventScroll: true }); }}>清空搜索</button>
             <button type="button" className="favorites-filter" aria-pressed={view.favoritesOnly} disabled={!actionsAllowed} onClick={() => {
               if (!actionsAllowed) return;
@@ -556,6 +592,12 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             }}>只看收藏</button>
             {panel && (browsing ? <button key="return-search" type="button" onClick={returnToSearch}>返回搜索</button> : <button key="enter-browse" type="button" disabled={!actionsAllowed || view.loading || !!view.error || view.summaries.length === 0} onClick={() => enterBrowse()}>浏览结果</button>)}
           </div>
+          {timeSearch && samples.length > 0 && <details>
+            <summary>搜索耗时 · 最近 {samples.length} 次</summary>
+            <p className="notice">仅记录当前主窗已可交互的非空搜索，最多保留 {searchSampleLimit} 条。各列依次为防抖、派发等待、查询往返、渲染及总耗时，单位为毫秒。</p>
+            <textarea className="search-input" rows={6} cols={80} wrap="off" readOnly
+              style={{ width: "100%", maxWidth: "100%" }} aria-label="搜索耗时原始数据（毫秒）" value={timingsTsv} />
+          </details>}
           {libraryEnabled && picks.length > 0 && <div className="library-batch">
             <span>{picks.length === 100 ? "已选满 100 条" : "按勾选顺序加入完整正文"}</span>
             <button type="button" disabled={mergeEditingDisabled} onClick={() => setPicks([])}>清除选择</button>
