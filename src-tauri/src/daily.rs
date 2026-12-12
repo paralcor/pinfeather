@@ -194,13 +194,33 @@ pub(crate) struct Candidate {
 impl Candidate {
     pub(super) fn from_capture(item: &crate::runtime::QueuedSnapshot) -> Option<Self> {
         let response = &item.snapshot.response;
+        let has = |format: &str| {
+            item.snapshot
+                .payloads
+                .iter()
+                .any(|p| p.format_name == format)
+        };
+        let image = has("PNG");
+        // Windows also enumerates standard conversions. Accept only numeric
+        // aliases with the corresponding saved representation. Capture escapes
+        // registered names starting with "win32:" before they reach us.
+        let compatible = response
+            .omitted_formats
+            .iter()
+            .all(|name| match name.as_str() {
+                "win32:1" | "win32:7" | "win32:16" => has("CF_UNICODETEXT"),
+                "win32:2" | "win32:9" => image,
+                _ => false,
+            });
         crate::contracts::normalize_windows_exe_path(response.owner.process.as_deref()?).ok()?;
         if item.ticket.observed_sequence != item.ticket.sequence
             || response.owner.hwnd.is_none()
             || response.owner.pid.is_none()
             || item.snapshot.internal_origin.is_some()
             || response.cloud_marker_anomaly
-            || !response.omitted_formats.is_empty()
+            || !compatible
+            // Image retries can mask a damaged preferred representation.
+            || (image && response.attempts != 1)
             || response.sequence_before == 0
             || response.sequence_before != response.sequence_locked
             || item.ticket.sequence != response.sequence_after
@@ -241,8 +261,13 @@ impl Candidate {
         let Ok(Some(old)) = store.get(previous.clip_id) else {
             return false;
         };
+        let omitted = &old.snapshot.omitted_formats;
         let previous = &old.snapshot.payloads;
-        previous.len() == snapshot.payloads.len()
+        omitted.len() == snapshot.omitted_formats.len()
+            && omitted
+                .iter()
+                .all(|name| snapshot.omitted_formats.contains(name))
+            && previous.len() == snapshot.payloads.len()
             && previous.iter().all(|p| snapshot.payloads.contains(p))
     }
 }

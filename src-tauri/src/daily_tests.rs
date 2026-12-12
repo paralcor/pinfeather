@@ -9,6 +9,18 @@ fn input(rt: &HostRuntime, seq: u32, observed: u64, body: &str, pid: u32) {
 }
 
 fn queue(rt: &HostRuntime, notice: u32, seq: u32, observed: u64, body: &str, pid: u32) {
+    queue_with(rt, notice, seq, observed, body, pid, |_, _| {});
+}
+
+fn queue_with(
+    rt: &HostRuntime,
+    notice: u32,
+    seq: u32,
+    observed: u64,
+    body: &str,
+    pid: u32,
+    adjust: impl FnOnce(&mut CaptureResponse, &crate::clipboard::protocol::WorkerMessage),
+) {
     let mut state = rt.shared.state.lock().unwrap();
     state.observe(notice, observed).expect("capture admitted");
     let ticket = state.begin_current(seq).unwrap();
@@ -35,6 +47,7 @@ fn queue(rt: &HostRuntime, notice: u32, seq: u32, observed: u64, body: &str, pid
                 .collect::<Vec<_>>(),
         ),
     }];
+    adjust(&mut r, &ticket.message);
     let data = crate::clipboard::protocol::decode_snapshot(
         &serde_json::to_vec(&r).unwrap(),
         &ticket.message,
@@ -199,6 +212,164 @@ fn tags_combine_with_favorites_and_preserve_the_full_history() {
     .unwrap();
     assert!(rt.search(request, filters).unwrap().summaries.is_empty());
     assert_eq!(rt.list(load(&rt)).unwrap().summaries.len(), 2);
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+#[test]
+fn double_copy_recognizes_windows_aliases_only_for_their_saved_payload() {
+    let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+    rt.daily(Request::DoubleCopy { enabled: true }).unwrap();
+    rt.set_enabled(true).unwrap();
+    let capture = |seq: u32, png: bool, omitted: &[&str]| {
+        queue_with(
+            &rt,
+            seq,
+            seq,
+            300 * u64::from(seq),
+            "中文 test",
+            8,
+            |r, _| {
+                if png {
+                    r.formats = vec![WireFormat {
+                        name: "PNG".into(),
+                        data: STANDARD.encode(crate::png_clip::sample_png(2, 2)),
+                    }];
+                }
+                r.omitted_formats = omitted.iter().map(|n| n.to_string()).collect();
+            },
+        );
+        wait(&rt, |s| s.queue.items == 0);
+    };
+    capture(1, false, &["win32:1", "win32:7", "win32:16"]);
+    capture(2, false, &["win32:16", "win32:1", "win32:7"]);
+    assert_eq!(rt.status().history.favorites, 1);
+    capture(3, false, &["win32:1", "win32:7"]);
+    assert_eq!(rt.status().history.favorites, 1, "format set changed");
+    capture(4, true, &["win32:2", "win32:9"]);
+    capture(5, true, &["win32:2", "win32:9"]);
+    assert_eq!(rt.status().history.favorites, 2);
+    for (idx, (png, extra)) in [
+        (false, "win32:2"),
+        (true, "win32:1"),
+        (false, "registered:win32:1"),
+        (false, "win32:01"),
+        (false, "vendor"),
+        (false, "unsupported:CF_DIB"),
+        (false, "win32:15"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let seq = 6 + idx as u32 * 2;
+        capture(seq, *png, &[extra]);
+        capture(seq + 1, *png, &[extra]);
+        assert_eq!(rt.status().history.favorites, 2, "unexpected match {extra}");
+    }
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+#[test]
+fn double_copy_from_worker_requires_a_complete_pair_and_undo_targets_the_second_clip() {
+    use crate::clipboard::capture::{capture_request, CaptureReason, ClipboardApi, Clock, HISTORY};
+    struct Frozen;
+    impl Clock for Frozen {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+        fn sleep_ms(&mut self, _: u64) {
+            panic!("no delayed retries expected")
+        }
+    }
+    struct Mixed {
+        sequence: u32,
+        extra: Option<(u32, &'static str)>,
+    }
+    impl ClipboardApi for Mixed {
+        fn sequence(&mut self) -> u32 {
+            self.sequence
+        }
+        fn open(&mut self) -> bool {
+            true
+        }
+        fn close(&mut self) -> Result<(), CaptureReason> {
+            Ok(())
+        }
+        fn owner(&mut self) -> Owner {
+            Owner {
+                hwnd: Some("1234".into()),
+                pid: Some(8),
+                process: Some(r"C:\Synthetic\notes.exe".into()),
+            }
+        }
+        fn formats(&mut self) -> Result<Vec<(u32, String)>, CaptureReason> {
+            Ok([
+                (13, "CF_UNICODETEXT"),
+                (1, "win32:1"),
+                (7, "win32:7"),
+                (16, "win32:16"),
+                (8, "CF_DIB"),
+                (2, "win32:2"),
+                (9, "win32:9"),
+            ]
+            .into_iter()
+            .chain(self.extra)
+            .map(|(id, name)| (id, name.into()))
+            .collect())
+        }
+        fn read(&mut self, id: u32, _: usize) -> Result<Vec<u8>, CaptureReason> {
+            Ok(match id {
+                13 => vec![65, 0, 0, 0],
+                8 => crate::png_clip::dib::from_png(&crate::png_clip::sample_png(2, 2)).unwrap(),
+                0xc001 => b"invalid png".to_vec(),
+                0xc002 => vec![0; 4],
+                _ => panic!("must not read alias or registered lookalike {id}"),
+            })
+        }
+    }
+    let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+    rt.daily(Request::DoubleCopy { enabled: true }).unwrap();
+    rt.set_enabled(true).unwrap();
+    let capture = |sequence, extra| {
+        queue_with(
+            &rt,
+            sequence,
+            sequence,
+            300 * u64::from(sequence),
+            "",
+            8,
+            |response, msg| {
+                *response = capture_request(msg, &mut Mixed { sequence, extra }, &mut Frozen);
+                if extra == Some((0xc001, "PNG")) {
+                    assert_eq!(response.attempts, 2);
+                    assert_eq!(response.result, CaptureResult::Captured);
+                }
+            },
+        );
+        wait(&rt, |s| s.queue.items == 0);
+    };
+    capture(1, None);
+    capture(2, None);
+    let page = rt.list(load(&rt)).unwrap();
+    assert_eq!(page.summaries.len(), 2);
+    assert!(page.summaries[0].favorited && !page.summaries[1].favorited);
+    rt.set_favorite(
+        SetFavoriteRequest {
+            request_id: "undo".into(),
+            clip_id: page.summaries[0].id.clone(),
+            favorited: false,
+        },
+        None,
+    )
+    .unwrap();
+    capture(3, Some((0xc000, "win32:1")));
+    capture(4, Some((0xc000, "win32:1")));
+    capture(5, Some((0xc001, "PNG")));
+    capture(6, Some((0xc001, "PNG")));
+    capture(7, None);
+    capture(8, Some((0xc002, HISTORY)));
+    capture(9, None);
+    assert_eq!(rt.status().history.favorites, 0);
+    assert_eq!(rt.status().history.items, 8);
     rt.shutdown(Duration::from_secs(3)).unwrap();
 }
 

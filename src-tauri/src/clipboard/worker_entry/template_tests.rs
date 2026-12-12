@@ -128,15 +128,21 @@ fn template_deadline_expires_in_transit_or_during_marker_rendering() {
             formats: vec![(13, "CF_UNICODETEXT".into()), (0xc000, HISTORY.into())],
             ..Fake::default()
         };
-        let response = dispatch(split_request_frame(&frame).unwrap(), &mut api, &mut clock).unwrap();
-        assert!(!api.reads.iter().any(|&(id, _)| id == 13), "{:?}", api.reads);
+        let response =
+            dispatch(split_request_frame(&frame).unwrap(), &mut api, &mut clock).unwrap();
+        assert!(
+            !api.reads.iter().any(|&(id, _)| id == 13),
+            "{:?}",
+            api.reads
+        );
         assert_eq!(api.opens, usize::from(!in_transit));
         assert_eq!(api.opens, api.closes);
         assert_eq!(api.reads.len(), usize::from(!in_transit));
         assert_eq!(response.reason, Some(CaptureReason::Deadline));
         assert!(response.formats.is_empty());
         let encoded = encode_snapshot(&response).unwrap();
-        let snapshot = decode_snapshot(split_response_frame(&encoded).unwrap(), &request()).unwrap();
+        let snapshot =
+            decode_snapshot(split_response_frame(&encoded).unwrap(), &request()).unwrap();
         template.check_reply(&snapshot).unwrap();
     }
 }
@@ -256,6 +262,21 @@ fn template_rejects_private_markers_before_body() {
     };
     api.formats.push((0xc000, HISTORY.into()));
     assert_no_body(api);
+}
+
+#[test]
+fn local_template_read_accepts_no_cloud_but_honors_local_history_denial() {
+    for (marker, allowed) in [(CLOUD, true), (HISTORY, false)] {
+        let mut api = Fake {
+            marker: vec![0; 4],
+            ..Fake::default()
+        };
+        api.formats.push((0xc000, marker.into()));
+        let response = preview(&mut api);
+        assert_eq!(response.result == CaptureResult::Captured, allowed);
+        assert_eq!(api.reads.iter().any(|(id, _)| *id == 13), allowed);
+        assert_eq!(api.closes, 1);
+    }
 }
 
 #[test]
@@ -380,7 +401,13 @@ fn template_rejects_unknown_duplicate_missing_or_overlong_input_before_open() {
             width = crate::contracts::WORKER_REQUEST_MAX_BYTES + 1
         ),
     ];
-    for key in ["kind", "expected_owner", "expected_sequence", "request", "deadline_ms"] {
+    for key in [
+        "kind",
+        "expected_owner",
+        "expected_sequence",
+        "request",
+        "deadline_ms",
+    ] {
         let mut value = json.clone();
         value.as_object_mut().unwrap().remove(key);
         bad.push(value.to_string());

@@ -123,7 +123,7 @@ function PreferencesBody({ ready, revision, disabled, onApplied, action }: Prefe
           }} />
         连续复制收藏
       </label>
-      <p className="tool-hint">默认关闭。在同一进程、同一窗口连续复制相同内容，间隔 180–1500 毫秒时自动收藏第二条。重复复制可能误触，可在历史中取消收藏。</p>
+      <p className="tool-hint">默认关闭。在同一进程和窗口内，间隔 180–1500 毫秒连续复制两次相同内容，可自动收藏第二条。遇到未识别的附加格式或图片读取重试时跳过。应用重复写入也可能触发，可撤销或手动取消收藏。</p>
     </div>
   </>;
 }
