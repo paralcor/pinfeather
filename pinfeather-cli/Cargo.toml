@@ -1,0 +1,19 @@
+[package]
+name = "pinfeather-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "time", "sync"] }
+uuid = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+rmcp = { version = "=3.13.0", default-features = false, features = ["client"] }
+tokio = { version = "1", features = ["process"] }
+uuid = { version = "1", features = ["v4"] }
