@@ -7,27 +7,24 @@ fn id() -> String {
 }
 
 #[test]
-fn restored_inconsistent_text_cannot_enter_a_collection() {
+fn damaged_live_history_cannot_be_copied_or_appended() {
     let mut store = Store::open_in_memory().unwrap();
+    let first = history(&mut store, Some("第一条"));
     let source = history(&mut store, Some("原始内容"));
     let saved = save(&mut store, sample()).unwrap();
-    store
-        .conn
-        .execute(
-            "UPDATE clips SET text_full='不同正文' WHERE id=?1",
-            [&source],
-        )
-        .unwrap();
-    let root =
-        std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap()).join(id());
-    std::fs::create_dir(&root).unwrap();
-    let backup = root.join("history.sqlite3");
-    store.backup_to(&backup).unwrap();
-    let dest = root.join("restored");
-    Store::restore_to_new_directory(&backup, &dest).unwrap();
-    let mut restored = Store::open(&dest.join("history.sqlite3")).unwrap();
-    assert!(append(&mut restored, &saved, vec![source]).is_err());
-    assert_eq!(restored.library(LibraryRequest::Load).unwrap(), saved);
+    let id = source.parse().unwrap();
+    for damage in [
+        "UPDATE clips SET preview='预览不同' WHERE id=?1",
+        "UPDATE clips SET preview='不同正文',text_full='不同正文' WHERE id=?1",
+    ] {
+        store.conn.execute(damage, [id]).unwrap();
+        assert_eq!(store.get(id).unwrap_err().code, ErrorCode::StorageUnavailable);
+        assert!(store.editor_paste_text(id).is_err());
+        assert!(store.get_merged_utf16_text(&[first.parse().unwrap(), id]).is_err());
+        let error = append(&mut store, &saved, vec![first.clone(), source.clone()]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::StorageUnavailable);
+        assert_eq!(store.library(LibraryRequest::Load).unwrap(), saved);
+    }
 }
 
 fn sample() -> Library {

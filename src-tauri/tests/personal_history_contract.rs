@@ -178,3 +178,75 @@ fn favorites_are_idempotent_protected_and_retained_on_clear() {
     assert!(store.delete(kept).unwrap());
     assert_eq!(store.usage().unwrap().payload_bytes, 0);
 }
+
+#[test]
+fn restore_and_legacy_upgrade_reject_inconsistent_unicode_before_writing() {
+    use pinfeather_lib::contracts::ErrorCode;
+    for version in 1..=3 {
+        for damage in [
+            "UPDATE payloads SET data=x'42000000' WHERE clip_id=9",
+            "UPDATE clips SET preview='B' WHERE id=9",
+            "UPDATE clips SET text_full=NULL, preview='' WHERE id=9",
+            "UPDATE payloads SET format_name='HTML Format' WHERE clip_id=9",
+            "UPDATE payloads SET data=x'41004100' WHERE clip_id=9",
+            "UPDATE clips SET text_full='A'||char(0)||'B', preview='A'||char(0)||'B', payload_bytes=8 WHERE id=9;
+             UPDATE payloads SET byte_size=8, data=x'4100000042000000' WHERE clip_id=9;",
+        ] {
+            let p = root();
+            let backup = p.join("inconsistent.sqlite3");
+            Store::open_in_memory().unwrap().backup_to(&backup).unwrap();
+            let conn = rusqlite::Connection::open(&backup).unwrap();
+            if version < 3 {
+                conn.execute_batch("DROP TABLE library").unwrap();
+            }
+            if version < 2 {
+                conn.execute_batch("DROP TABLE favorites").unwrap();
+            }
+            conn.pragma_update(None, "user_version", version).unwrap();
+            conn.execute_batch(
+                "INSERT INTO clips VALUES (9,'old',123,'A','A',NULL,'unknown','[]',4);
+                 INSERT INTO payloads VALUES (9,'CF_UNICODETEXT',1,4,x'41000000');"
+            ).unwrap();
+            conn.execute_batch(damage).unwrap();
+            drop(conn);
+            let before = std::fs::read(&backup).unwrap();
+            let dest = p.join("rejected");
+            let error = Store::restore_to_new_directory(&backup, &dest).unwrap_err();
+            assert_eq!(error.code, ErrorCode::StorageUnavailable, "v{version}: {damage}");
+            assert!(!dest.exists());
+            if version < 3 {
+                assert!(Store::open(&backup).is_err(), "v{version}: {damage}");
+            }
+            assert_eq!(std::fs::read(&backup).unwrap(), before);
+            assert_eq!(std::fs::read_dir(&p).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn restore_accepts_empty_missing_and_padded_text_with_scalar_preview() {
+    let p = root();
+    let mut store = Store::open_in_memory().unwrap();
+    let text = format!("{}😀尾", "字".repeat(199));
+    for (tag, value) in [("none", None), ("empty", Some("")), ("padded", Some(text.as_str()))] {
+        let payload = match value {
+            Some(s) => Payload {
+                format_name: "CF_UNICODETEXT".into(),
+                data: s.encode_utf16().chain([0, 0xd800]).flat_map(u16::to_le_bytes).collect(),
+            },
+            None => Payload { format_name: "HTML Format".into(), data: b"<b>test</b>".to_vec() },
+        };
+        store.insert(&Snapshot {
+            capture_id: tag.into(), captured_at_ms: 123, source_process: None,
+            source_confidence: SourceConfidence::Unknown, omitted_formats: vec![], payloads: vec![payload],
+        }).unwrap();
+    }
+    let backup = p.join("padded.sqlite3");
+    store.backup_to(&backup).unwrap();
+    let dest = p.join("restored");
+    Store::restore_to_new_directory(&backup, &dest).unwrap();
+    let restored = Store::open(&dest.join("history.sqlite3")).unwrap();
+    for id in 1..=3 {
+        assert_eq!(restored.get(id).unwrap().unwrap(), store.get(id).unwrap().unwrap());
+    }
+}

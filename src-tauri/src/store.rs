@@ -168,7 +168,66 @@ fn check_database(conn: &Connection) -> ContractResult<SchemaState> {
         || !(0..=usage.items).contains(&usage.favorites) {
         return Err(unavailable());
     }
+    // Legacy files must pass before any write access, and again under the
+    // migration lock. Current files are checked per read and on restore.
+    if matches!(state, SchemaState::V1 | SchemaState::V2) {
+        check_history_text(conn)?;
+    }
     Ok(state)
+}
+
+struct CheckedText<'a> {
+    text: &'a str,
+    utf16: &'a [u8],
+}
+
+// CF_UNICODETEXT is terminated at the first aligned NUL. Bytes beyond it
+// belong to allocation padding, not to the preview or the searchable text.
+fn check_text<'a>(
+    text: Option<&'a str>, preview: &str, payload: Option<&'a [u8]>,
+) -> ContractResult<Option<CheckedText<'a>>> {
+    let (text, data) = match (text, payload) {
+        (None, None) if preview.is_empty() => return Ok(None),
+        (Some(text), Some(data)) => (text, data),
+        _ => return Err(unavailable()),
+    };
+    if data.len() > MAX_TEXT_FORMAT_BYTES || data.len() % 2 != 0
+        || !text.chars().take(MAX_PREVIEW_SCALARS).eq(preview.chars()) {
+        return Err(unavailable());
+    }
+    let end = data.chunks_exact(2).position(|pair| pair == [0, 0]).ok_or_else(unavailable)? * 2;
+    let utf16 = &data[..end];
+    if !text.encode_utf16().eq(utf16.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]]))) {
+        return Err(unavailable());
+    }
+    Ok(Some(CheckedText { text, utf16 }))
+}
+
+// Reject oversize values as an invalid (unterminated) blob without loading
+// the full allocation. A missing CF_UNICODETEXT row must remain SQL NULL.
+fn text_statement(conn: &Connection, by_id: bool) -> ContractResult<rusqlite::Statement<'_>> {
+    let filter = if by_id { "WHERE c.id=?1" } else { "" };
+    let sql = format!("SELECT c.text_full, c.preview,
+        CASE WHEN length(p.data) > {MAX_TEXT_FORMAT_BYTES} THEN x'' ELSE p.data END
+        FROM clips c LEFT JOIN payloads p ON p.clip_id=c.id AND p.format_name='CF_UNICODETEXT'
+        {filter}");
+    conn.prepare(&sql).map_err(sql_error)
+}
+
+fn checked_row<'a>(row: &'a rusqlite::Row<'_>) -> ContractResult<Option<CheckedText<'a>>> {
+    let text = row.get_ref(0).map_err(sql_error)?.as_str_or_null().map_err(|_| unavailable())?;
+    let preview = row.get_ref(1).map_err(sql_error)?.as_str().map_err(|_| unavailable())?;
+    let payload = row.get_ref(2).map_err(sql_error)?.as_blob_or_null().map_err(|_| unavailable())?;
+    check_text(text, preview, payload)
+}
+
+fn check_history_text(conn: &Connection) -> ContractResult<()> {
+    let mut statement = text_statement(conn, false)?;
+    let mut rows = statement.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        checked_row(row)?;
+    }
+    Ok(())
 }
 
 fn read_usage(conn: &Connection) -> ContractResult<HistoryUsage> {
@@ -507,14 +566,18 @@ impl Store {
             let rows = statement.query_map([clip_id], |r| Ok(Payload { format_name: r.get(0)?, data: r.get(1)? })).map_err(sql_error)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)?
         };
+        let unicode = payloads.iter().find(|p| p.format_name == "CF_UNICODETEXT");
+        check_text(text_full.as_deref(), &preview, unicode.map(|p| p.data.as_slice()))?;
         tx.commit().map_err(sql_error)?;
         Ok(Some(StoredClip { clip_id, snapshot: Snapshot { capture_id,captured_at_ms,source_process,source_confidence,omitted_formats,payloads },text_full,preview,payload_bytes }))
     }
 
     fn stored_unicode_text(&self, clip_id: i64) -> ContractResult<Option<String>> {
-        let stored:Option<Option<String>>=self.conn.query_row("SELECT text_full FROM clips WHERE id=?1",[clip_id],|r|r.get(0)).optional().map_err(sql_error)?;
-        let Some(stored)=stored else{return Err(ContractError::new(ErrorCode::NotFound,"clip text not found"));};
-        Ok(stored)
+        let mut statement = text_statement(&self.conn, true)?;
+        let mut rows = statement.query([clip_id]).map_err(sql_error)?;
+        let row = rows.next().map_err(sql_error)?
+            .ok_or_else(|| ContractError::new(ErrorCode::NotFound, "clip text not found"))?;
+        Ok(checked_row(row)?.map(|part| part.text.to_owned()))
     }
 
     pub(crate) fn editor_paste_text(&self, clip_id: i64) -> ContractResult<String> {
@@ -534,26 +597,16 @@ impl Store {
         let mut parts = Vec::with_capacity(clip_ids.len());
         let mut total = (clip_ids.len() - 1) * SEPARATOR.len() + 2;
         {
-            let mut statement = tx.prepare(
-                "SELECT CASE WHEN length(p.data) <= ?2 THEN p.data END
-                 FROM clips c LEFT JOIN payloads p ON c.id = p.clip_id AND p.format_name = 'CF_UNICODETEXT'
-                 WHERE c.id = ?1",
-            ).map_err(sql)?;
+            let mut statement = text_statement(&tx, true).map_err(Storage)?;
             for &id in clip_ids {
-                let mut rows = statement.query(params![id, MAX_TEXT_FORMAT_BYTES as i64]).map_err(sql)?;
+                let mut rows = statement.query([id]).map_err(sql)?;
                 let row = rows.next().map_err(sql)?.ok_or(NotFound(id))?;
-                let data = row.get_ref(0).map_err(sql)?.as_blob().map_err(|_| InvalidInput)?;
-                if data.len() % 2 != 0 {
+                let part = checked_row(row).map_err(|_| InvalidInput)?.ok_or(InvalidInput)?;
+                total += part.utf16.len();
+                if total > MAX_TEXT_FORMAT_BYTES {
                     return Err(InvalidInput);
                 }
-                let units = || data.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
-                let count = units().position(|unit| unit == 0).ok_or(InvalidInput)?;
-                let bytes = count * 2;
-                total += bytes;
-                if total > MAX_TEXT_FORMAT_BYTES || char::decode_utf16(units().take(count)).any(|unit| unit.is_err()) {
-                    return Err(InvalidInput);
-                }
-                parts.push(data[..bytes].to_vec());
+                parts.push(part.utf16.to_vec());
             }
         }
         tx.commit().map_err(sql)?;
@@ -643,13 +696,20 @@ impl Store {
         #[cfg(windows)]
         let _lease = { use std::os::windows::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).share_mode(1).open(source).map_err(|_|unavailable())? };
         ensure_no_leftover_sidecars(source)?;
-        if preflight(source)? == SchemaState::Empty { return Err(unavailable()); }
+        // The Windows read lease pins the main file and all sidecars were
+        // refused. Validate the same immutable connection used by VACUUM.
+        #[cfg(not(windows))]
+        preflight(source)?;
         let mut uri = tauri::Url::from_file_path(source).map_err(|_| unavailable())?;
         uri.set_query(Some("mode=ro&immutable=1"));
         let conn = Connection::open_with_flags(uri.as_str(), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
             .map_err(sql_error)?;
         let source_state = check_database(&conn)?;
         if source_state == SchemaState::Empty { return Err(unavailable()); }
+        // Legacy schemas already received the same check before migration.
+        if source_state == SchemaState::Current {
+            check_history_text(&conn)?;
+        }
         std::fs::create_dir(directory).map_err(|_|unavailable())?;
         let target=directory.join("history.sqlite3");
         conn.execute("VACUUM INTO ?1", [target.to_str().ok_or_else(unavailable)?]).map_err(sql_error)?;
