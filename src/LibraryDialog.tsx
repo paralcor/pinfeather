@@ -1,0 +1,302 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { LibraryEditor, replaceCollection, type Edit } from "./LibraryEditor";
+import {
+  deliver, exportPng, libraryError, parameters, requestLibrary, revoke, shareStatus, validText,
+  type Delivery, type Library, type LibraryWrite,
+} from "./lib/library";
+import "./styles/library.css";
+
+export type HistoryPick = { id: string; preview: string };
+
+export function PngExport({ id, disabled }: { id: string; disabled: boolean }) {
+  const [pending, setPending] = useState(false);
+  const [path, setPath] = useState("");
+  const [error, setError] = useState("");
+  async function save() {
+    if (pending || disabled) return;
+    setPending(true);
+    setError("");
+    setPath("");
+    try { setPath(await exportPng(id)); }
+    catch (error) { setError(libraryError(error, true)); }
+    finally { setPending(false); }
+  }
+  return <div className="library-actions">
+    <button disabled={pending || disabled} onClick={save}>{pending ? "正在导出…" : "导出 PNG"}</button>
+    {path && <p role="status">已导出至 {path}</p>}
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>;
+}
+
+type Props = { picks: HistoryPick[]; onAdded(): void; onClose(): void; closing: boolean; copyBusy: boolean };
+
+export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Props) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [library, setLibrary] = useState<Library | null>(null);
+  const [collectionId, setCollectionId] = useState("");
+  const [templateId, setTemplateId] = useState("");
+  const [params, setParams] = useState<Record<string, string>>({});
+  const [edit, setEdit] = useState<Edit | null>(null);
+  const [discard, setDiscard] = useState(false);
+  const [preview, setPreview] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [consent, setConsent] = useState(false);
+  const [shared, setShared] = useState<string | null | undefined>(null);
+  const [token, setToken] = useState<string | null>(null);
+  const [busy, setBusy] = useState("正在读取…");
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const pending = useRef(false);
+  const visibilityEpoch = useRef(0);
+  const collection = library?.collections.find(c => c.id === collectionId);
+  const template = library?.templates.find(t => t.id === templateId);
+  const inputs = template ? parameters(template.body)! : [];
+  const canPreview = !!collection?.items.length && inputs.every(name => Object.hasOwn(params, name) && validText(params[name], 32));
+
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  useEffect(() => {
+    let active = true;
+    void Promise.allSettled([requestLibrary({ op: "load" }), shareStatus()]).then(([data, status]) => {
+      if (!active) return;
+      if (data.status === "fulfilled") {
+        setLibrary(data.value);
+        setCollectionId(data.value.collections[0]?.id ?? "");
+      } else setError("无法读取集合与模板，请关闭后重新打开。");
+      setShared(status.status === "fulfilled" ? status.value : undefined);
+      setBusy("");
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    function forgetToken() {
+      if (!document.hidden) return;
+      ++visibilityEpoch.current;
+      setToken(null);
+    }
+    document.addEventListener("visibilitychange", forgetToken);
+    return () => document.removeEventListener("visibilitychange", forgetToken);
+  }, []);
+
+  function resetOutput() {
+    setPreview("");
+    setConfirming(false);
+    setConsent(false);
+    setMessage("");
+    setError("");
+  }
+  function startEdit(next: Edit | null) {
+    resetOutput();
+    setDiscard(false);
+    setEdit(next);
+  }
+  function dismiss() {
+    if (pending.current) return;
+    if (edit) setDiscard(true);
+    else onClose();
+  }
+
+  // Serialize side effects. A failed transport may already have written; never replay it.
+  async function run(label: string, action: () => Promise<void>) {
+    if (closing || busy || pending.current) return;
+    pending.current = true;
+    setBusy(label);
+    setMessage("");
+    setError("");
+    try { await action(); }
+    catch (error) { setError(libraryError(error)); }
+    finally { pending.current = false; setBusy(""); }
+  }
+  function write(request: LibraryWrite, next?: { collection?: string; template?: string }) {
+    void run("正在保存…", async () => {
+      const saved = await requestLibrary(request).catch(async error => {
+        // The host revokes before attempting the write, but may refuse a busy request even earlier.
+        if (shared !== null) setShared(await shareStatus().catch(() => undefined));
+        throw error;
+      });
+      setLibrary(saved);
+      setShared(null);
+      startEdit(null);
+      if (next?.collection !== undefined) setCollectionId(next.collection);
+      if (next?.template !== undefined) setTemplateId(next.template);
+      setParams({});
+      if (request.op === "append") onAdded();
+      setMessage(request.op === "append" ? "已加入完整正文。" : "已保存。");
+    });
+  }
+  function move(index: number, delta: number) {
+    if (!library || !collection) return;
+    const items = [...collection.items];
+    const to = index + delta;
+    if (!items[to]) return;
+    [items[index], items[to]] = [items[to], items[index]];
+    write({ op: "save", library: replaceCollection(library, { ...collection, items }) });
+  }
+  function output(op: Delivery) {
+    if (!library || !collection || edit || !canPreview || (op !== "preview" && !preview)) return;
+    if (op === "share" && (templateId || !confirming || !consent)) return;
+    void run("正在处理…", async () => {
+      if (op === "share") {
+        setConfirming(false);
+        setConsent(false);
+        setShared(undefined);
+      }
+      const visibleAtRequest = visibilityEpoch.current;
+      const result = await deliver(op, {
+        revision: library.revision, collection_id: collection.id, template_id: templateId || null, params,
+      });
+      if (op === "preview") setPreview(result.text);
+      if (op === "copy") setMessage("已复制结果。");
+      if (op === "export") setMessage("已导出至 " + result.path);
+      if (op === "share") {
+        if (!document.hidden && visibilityEpoch.current === visibleAtRequest) setToken(result.token);
+        setShared(collection.name);
+      }
+    });
+  }
+  function revokeAccess() {
+    void run("正在撤销…", async () => {
+      await revoke();
+      setShared(null);
+      setToken(null);
+      setMessage("已撤销授权。");
+    });
+  }
+
+  return <dialog className="library" ref={dialog} aria-labelledby="library-title"
+    onCancel={event => { event.preventDefault(); dismiss(); }}>
+    <div className="library-head">
+      <h2 id="library-title">集合与模板</h2>
+      <button aria-label="关闭集合与模板" disabled={!!busy && !!library} onClick={dismiss}>关闭</button>
+    </div>
+    <fieldset disabled={closing || !!busy} className="library-content">
+      {shared !== null && <div className="library-warning library-actions">
+        <p>{shared ? <>只读授权中 · <bdi>{shared}</bdi>。更新集合或模板后自动撤销。</> : "授权状态未知，可主动撤销。"}</p>
+        <button className="library-danger" onClick={revokeAccess}>撤销授权</button>
+      </div>}
+      {token ? <div className="library-editor">
+        <h3>本次会话的只读令牌</h3>
+        <p>仅显示一次。请在可信客户端的当前进程中设置以下环境变量，退出片羽后失效。</p>
+        <p className="library-warning">请勿公开或写入配置文件。复制前请暂停系统和第三方剪贴板历史。</p>
+        <label>PINFEATHER_TOKEN
+          <input autoFocus readOnly spellCheck={false} autoComplete="off" value={token} onFocus={event => event.target.select()} />
+        </label>
+        <div className="library-actions"><button className="library-primary" onClick={() => setToken(null)}>隐藏令牌</button></div>
+      </div> : library && (edit ? <>
+        <LibraryEditor edit={edit} library={library} cancel={() => setDiscard(true)}
+          save={(next, selection) => write({ op: "save", library: next }, selection)} />
+        {discard && <div className="library-warning library-actions" role="group" aria-label="放弃编辑确认">
+          <p>放弃未保存的修改？</p>
+          <button onClick={() => setDiscard(false)}>继续编辑</button>
+          <button className="library-danger" onClick={() => startEdit(null)}>放弃修改</button>
+        </div>}
+      </> : confirming ? <div className="library-editor">
+        <h3>授权读取「<bdi>{collection?.name}</bdi>」</h3>
+        <p>持有令牌的本机客户端可读取集合名称和以下全部正文。新授权会替换旧授权，退出片羽后失效。</p>
+        <pre className="preview-body" tabIndex={0}>{preview}</pre>
+        <label className="library-consent">
+          <input autoFocus type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} />
+          我已检查正文，了解客户端可能发送给模型。
+        </label>
+        <div className="library-actions">
+          <button onClick={() => { setConfirming(false); setConsent(false); }}>取消</button>
+          <button className="library-primary" disabled={!consent} onClick={() => output("share")}>确认授权</button>
+        </div>
+      </div> : <div className="library-grid">
+        <section className="library-column" aria-label="集合材料">
+          <div className="library-actions">
+            <label className="library-grow">当前集合
+              <select value={collectionId} disabled={!collection} onChange={e => {
+                resetOutput(); setCollectionId(e.target.value); setParams({});
+              }}>
+                {!collection && <option value="">尚无集合</option>}
+                {library.collections.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </label>
+            <button disabled={library.collections.length >= 64} onClick={() => startEdit({ kind: "集合" })}>新建集合</button>
+          </div>
+          {picks.length > 0 && <div className="library-append">
+            <details>
+              <summary>从历史选中 {picks.length} 条 · 按顺序加入副本</summary>
+              <ol>{picks.map(p => <li key={p.id}>{p.preview || "（无摘要）"}</li>)}</ol>
+            </details>
+            {!collection ? <p>请先新建集合。</p>
+              : picks.length + collection.items.length > 100 ? <p className="error">每个集合最多 100 条，请减少选择。</p>
+              : <button className="library-primary" onClick={() => write({
+                op: "append", revision: library.revision, collection_id: collection.id, clip_ids: picks.map(p => p.id),
+              })}>加入当前集合</button>}
+          </div>}
+          {collection && <div className="library-actions">
+            <h3 className="library-grow">材料 · {collection.items.length}</h3>
+            <button onClick={() => startEdit({ kind: "集合", target: collection })}>编辑集合</button>
+            <button disabled={collection.items.length >= 100} onClick={() => startEdit({ kind: "材料", collection })}>添加材料</button>
+          </div>}
+          {collection?.items.length ? <ol className="library-items">
+            {collection.items.map((item, index) => <li key={item.id}>
+              <span className="library-number">{index + 1}</span>
+              <p className="preview">{item.text}</p>
+              <div className="library-actions">
+                <button aria-label={`上移第 ${index + 1} 条材料`} disabled={!index} onClick={() => move(index, -1)}>↑</button>
+                <button aria-label={`下移第 ${index + 1} 条材料`} disabled={index === collection.items.length - 1}
+                  onClick={() => move(index, 1)}>↓</button>
+                <button aria-label={`编辑第 ${index + 1} 条材料`}
+                  onClick={() => startEdit({ kind: "材料", collection, index })}>编辑</button>
+              </div>
+            </li>)}
+          </ol> : <div className="library-empty">
+            <h3>{collection ? "还没有材料" : "把相关内容放在一起"}</h3>
+            <p>{collection ? "添加文本、链接或代码，也可以关闭窗口，从历史中勾选正文。" : "新建集合后，可从历史中勾选多条正文，或手动添加材料。"}</p>
+          </div>}
+          <p className="library-hint">集合保存在本机。清空历史后，已加入的副本仍会保留。</p>
+        </section>
+        <section className="library-column" aria-label="输出设置">
+          <div className="library-actions">
+            <label className="library-grow">输出模板
+              <select value={templateId} onChange={e => { resetOutput(); setTemplateId(e.target.value); setParams({}); }}>
+                <option value="">不使用模板</option>
+                {library.templates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+              </select>
+            </label>
+            <button disabled={library.templates.length >= 64} onClick={() => startEdit({ kind: "模板" })}>新建模板</button>
+          </div>
+          {template ? <>
+            <div className="library-actions">
+              <p className="library-grow library-hint">参数均为必填，仅用于本次输出。</p>
+              <button onClick={() => startEdit({ kind: "模板", target: template })}>编辑模板</button>
+            </div>
+            {inputs.map(name => <label key={name}>{name}
+              <input value={Object.hasOwn(params, name) ? params[name] : ""} autoComplete="off" required
+                onChange={e => { resetOutput(); setParams({ ...params, [name]: e.target.value }); }} />
+              {Object.hasOwn(params, name) && !validText(params[name], 32) &&
+                <span className="error">请输入非空白内容，最多 32 KiB。</span>}
+            </label>)}
+          </> : <p className="library-hint">按材料顺序拼接，每两条之间留一个空行。</p>}
+          <div className="library-actions">
+            <h3 className="library-grow">Markdown</h3>
+            <button className="library-primary" disabled={!canPreview} onClick={() => output("preview")}>预览结果</button>
+          </div>
+          {preview ? <>
+            <pre className="preview-body" tabIndex={0} aria-label="Markdown 预览">{preview}</pre>
+            <div className="library-actions">
+              <button className="library-primary" disabled={copyBusy} onClick={() => output("copy")}>复制结果</button>
+              <button onClick={() => output("export")}>导出 Markdown</button>
+            </div>
+            {!template && <div className="library-access">
+              <p className="library-hint">允许本机 CLI 或 MCP 客户端读取这份快照。</p>
+              <button onClick={() => { setMessage(""); setError(""); setConfirming(true); }}>授权只读访问</button>
+            </div>}
+          </> : <div className="library-empty">
+            <p>{!collection?.items.length ? "添加材料后即可预览、复制或导出。" : "预览后可复制或导出 Markdown 文件。"}</p>
+          </div>}
+        </section>
+      </div>)}
+    </fieldset>
+    {(error || message || busy) && <div className="library-feedback">
+      {error ? <p role="alert" className="error">{error}</p> : <p role="status">{busy || message}</p>}
+    </div>}
+  </dialog>;
+}

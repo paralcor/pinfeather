@@ -6,7 +6,8 @@ const protectedFavorite = "已收藏条目受保护，请先取消收藏后再�
 
 export function HistoryManagement({ control, ready, items, favorites, historyRevision, selectedId, selectedFavorited, onChanged }: {
   control: ManagementControl; ready: boolean; items: number; favorites: number; historyRevision: string;
-  selectedId: string | null; selectedFavorited: boolean; onChanged(): void;
+  selectedId: string | null; selectedFavorited: boolean;
+  onChanged(request: Exclude<ManagementRequest, { action: "backup" }>): void;
 }) {
   const [confirmation, setConfirmation] = useState<ManagementRequest | null>(null);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState("");
@@ -26,7 +27,7 @@ export function HistoryManagement({ control, ready, items, favorites, historyRev
     try {
       const result = await control.run(request);
       setMessage(request.action === "backup" ? `历史备份已保存：${result.backup_path}` : `已删除 ${result.deleted} 条历史，保留 ${result.favorites} 条已收藏历史。`);
-      if (request.action !== "backup") onChanged();
+      if (request.action !== "backup") onChanged(request);
     } catch (error) {
       setFailed(true);
       if (request.action === "delete" && typeof error === "object" && error !== null &&

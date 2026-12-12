@@ -1,0 +1,111 @@
+import { invoke } from "@tauri-apps/api/core";
+import { parseU64String } from "./ipc";
+
+export type Item = { id: string; text: string };
+export type Collection = { id: string; name: string; items: Item[] };
+export type Template = { id: string; name: string; body: string };
+export type Library = { revision: string; collections: Collection[]; templates: Template[] };
+export type LibraryWrite =
+  | { op: "save"; library: Library }
+  | { op: "append"; revision: string; collection_id: string; clip_ids: string[] };
+export type Output = {
+  revision: string; collection_id: string; template_id: string | null; params: Record<string, string>;
+};
+export type Delivery = "preview" | "copy" | "export" | "share";
+
+const bytes = new TextEncoder();
+export function validText(value: unknown, kib: number): value is string {
+  return typeof value === "string" && /[^\p{White_Space}]/u.test(value) && !value.includes("\0") && bytes.encode(value).length <= kib * 1024;
+}
+
+// Only discover input fields here. The host renders the actual Markdown.
+export function parameters(body: string): string[] | null {
+  if (!validText(body, 32)) return null;
+  const names = new Set<string>();
+  const [prefix, ...slots] = body.split("{{");
+  if (prefix.includes("}}")) return null;
+  for (const slot of slots) {
+    const parts = slot.split("}}");
+    const name = parts[0].replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    if (parts.length !== 2 || !/^[A-Za-z0-9_\u4e00-\u9fff]{1,40}$/.test(name)) return null;
+    names.add(name);
+  }
+  if (!names.delete("材料") || names.size > 64) return null;
+  return [...names];
+}
+
+function fields(value: unknown, keys: string): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).sort().join(",") === keys;
+}
+
+function validName(value: unknown): value is string {
+  return typeof value === "string" && /[^\p{White_Space}]/u.test(value) && !/\p{Cc}/u.test(value) && Array.from(value).length <= 80;
+}
+
+function validLibrary(value: unknown): value is Library {
+  const seen = new Set<string>();
+  function unique(id: unknown) {
+    if (typeof id !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) || id === "00000000-0000-0000-0000-000000000000" || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  }
+  return fields(value, "collections,revision,templates") && parseU64String(value.revision).ok &&
+    Array.isArray(value.collections) && value.collections.length <= 64 &&
+    value.collections.every(c => fields(c, "id,items,name") && unique(c.id) && validName(c.name) &&
+      Array.isArray(c.items) && c.items.length <= 100 && c.items.every(item =>
+        fields(item, "id,text") && unique(item.id) && validText(item.text, 256))) &&
+    Array.isArray(value.templates) && value.templates.length <= 64 && value.templates.every(t =>
+      fields(t, "body,id,name") && unique(t.id) && validName(t.name) && typeof t.body === "string" && !!parameters(t.body));
+}
+
+export async function requestLibrary(request: { op: "load" } | LibraryWrite) {
+  const raw = await invoke("library_v1", { request });
+  if (!validLibrary(raw)) throw new Error("invalid library");
+  if (request.op !== "load") {
+    const revision = request.op === "append" ? request.revision : request.library.revision;
+    if (BigInt(raw.revision) !== BigInt(revision) + 1n) throw new Error("invalid revision");
+  }
+  return raw;
+}
+
+const tokenFormat = /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\.[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/;
+
+export async function deliver(op: Delivery, output: Output) {
+  if (op === "share" && (output.template_id !== null || Object.keys(output.params).length)) throw new Error("invalid share");
+  const raw = await invoke("deliver_v1", { request: { op, ...output } });
+  if (!fields(raw, "path,text,token") || !validText(raw.text, 1024) ||
+      (op === "export" ? typeof raw.path !== "string" || !raw.path.endsWith(".md") : raw.path !== null) ||
+      (op === "share" ? typeof raw.token !== "string" || !tokenFormat.test(raw.token) : raw.token !== null)) {
+    throw new Error("invalid delivery");
+  }
+  return { text: raw.text, token: raw.token as string | null, path: raw.path as string | null };
+}
+
+export async function shareStatus() {
+  const name = await invoke("share_status_v1");
+  if (name !== null && !validName(name)) throw new Error("invalid status");
+  return name;
+}
+
+export async function revoke() {
+  const result = await invoke("revoke_share_v1");
+  if (result !== null && result !== undefined) throw new Error("invalid revocation");
+}
+
+export async function exportPng(id: string) {
+  const path = await invoke("export_png_v1", { request: { clip_id: id } });
+  if (typeof path !== "string" || !path.endsWith(".png")) throw new Error("invalid path");
+  return path;
+}
+
+export function libraryError(error: unknown, png = false) {
+  const code = typeof error === "object" && error && "code" in error ? error.code : null;
+  switch (code) {
+    case "target_changed": return "版本已变化。请保留需要的草稿，关闭后重新打开集合。";
+    case "capacity_exceeded": return png ? "PNG 超出导出大小限制。" : "已超出容量。每条材料最多 256 KiB，库共 4 MiB，输出最多 1 MiB。";
+    case "invalid_input": return png ? "PNG 无效或已损坏。" : "请检查名称、正文和模板参数，空白内容无法使用。";
+    case "not_found": return "条目已不存在，请重新选择。";
+    case "busy": return "操作繁忙，请稍后再试。";
+    default: return "操作结果未确认，请核对后再试。";
+  }
+}
