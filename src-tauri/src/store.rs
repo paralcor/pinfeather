@@ -77,6 +77,7 @@ pub struct InsertResult {
     pub clip_id: i64,
     pub inserted: bool,
     pub usage: HistoryUsage,
+    pub pruned_ids: Vec<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -575,9 +576,9 @@ impl Store {
         let usage = read_usage(&tx)?;
         if let Some(clip_id) = existing {
             tx.commit().map_err(sql_error)?;
-            return Ok(InsertResult { clip_id, inserted: false, usage });
+            return Ok(InsertResult { clip_id, inserted: false, usage, pruned_ids: Vec::new() });
         }
-        let usage = retention::before_insert(&tx, &usage, snapshot.captured_at_ms, bytes)?;
+        let (usage, pruned_ids) = retention::before_insert(&tx, &usage, snapshot.captured_at_ms, bytes)?;
         if usage.items >= limits.0 || usage.payload_bytes.checked_add(bytes).filter(|sum| *sum <= limits.1).is_none() {
             return Err(ContractError::new(ErrorCode::CapacityExceeded, "history capacity reached"));
         }
@@ -596,7 +597,7 @@ impl Store {
         }
         let usage = read_usage(&tx)?;
         tx.commit().map_err(sql_error)?;
-        Ok(InsertResult { clip_id, inserted: true, usage })
+        Ok(InsertResult { clip_id, inserted: true, usage, pruned_ids })
     }
 
     pub fn usage(&self) -> ContractResult<HistoryUsage> { read_usage(&self.conn) }

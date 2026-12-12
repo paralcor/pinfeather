@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use tauri::{Manager, State, WebviewWindow};
 
-fn authorize(window: &WebviewWindow) -> ContractResult<()> {
+pub(super) fn authorize(window: &WebviewWindow) -> ContractResult<()> {
     authorize_main(window)?;
     if window
         .try_state::<Measurement>()
@@ -35,6 +35,26 @@ fn parse<T: serde::de::DeserializeOwned>(request: Value) -> ContractResult<T> {
         return Err(invalid());
     }
     serde_json::from_value(request).map_err(|_| invalid())
+}
+
+#[tauri::command]
+pub(crate) async fn dynamic_template_v1(
+    window: WebviewWindow, runtime: State<'_, Arc<HostRuntime>>, request: Value,
+) -> ContractResult<crate::host::dynamic::Response> {
+    authorize(&window)?;
+    let rt = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rt.dynamic(parse(request)?))
+        .await.map_err(|_| join_failed())?
+}
+
+#[tauri::command]
+pub(crate) async fn clean_text_v1(
+    window: WebviewWindow, runtime: State<'_, Arc<HostRuntime>>, request: Value,
+) -> ContractResult<String> {
+    authorize(&window)?;
+    let rt = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rt.clean(parse(request)?))
+        .await.map_err(|_| join_failed())?
 }
 
 #[tauri::command]

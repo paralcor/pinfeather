@@ -4,6 +4,7 @@ pub mod contracts;
 pub mod platform;
 pub mod store;
 mod render;
+mod clean_text;
 mod sharing;
 mod export;
 pub mod runtime;
@@ -166,6 +167,8 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
         .map_err(|error| format!("WebView startup guard: {error}"))?;
 
     let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        commands::history::history_tools_v1,commands::history::search_history_v1,
+        commands::materials::dynamic_template_v1,commands::materials::clean_text_v1,
         commands::materials::library_v1,commands::materials::deliver_v1,commands::materials::export_png_v1,
         commands::materials::revoke_share_v1,commands::materials::share_status_v1,
         commands::get_native_editor_state,commands::open_native_editor,commands::request_auto_paste_v1,commands::get_auto_paste_state_v1,commands::manage_history,commands::get_status,commands::list_clips,commands::get_clip_text,commands::get_clip_png_preview,commands::set_clip_favorite,commands::copy_clip_text,commands::copy_clip_png,commands::get_manual_panel_state,commands::open_manual_panel,commands::ready_manual_panel,commands::hide_manual_panel,commands::copy_manual_panel_text,commands::copy_manual_panel_png,commands::copy_manual_panel_merged_text,commands::get_residency_state,commands::request_exit,commands::retry_exit_saving,commands::get_settings_state,commands::apply_excluded_apps,commands::get_quick_panel_hotkey_state,commands::apply_quick_panel_hotkey,commands::get_startup_capture,commands::set_startup_capture,commands::measure_start_model,commands::measure_invalidate,commands::measure_stop_model,commands::measure_list_clips,commands::measure_ready];
@@ -178,6 +181,10 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
             app.manage(measurement.clone());
             let handle=app.handle().clone();
             let runtime=std::sync::Arc::new(host::HostRuntime::start(data_dir.clone(),std::sync::Arc::new(move|name,revision|{
+                if name=="double_copy_favorite" {
+                    let _=handle.emit_to("main",name,serde_json::json!({"clip_id":revision.to_string()}));
+                    return;
+                }
                 let _=handle.emit(name,serde_json::json!({"revision":revision.to_string()}));
                 if name == contracts::HOTKEY_CHANGED_EVENT { return; }
                 let startup_changed = name == startup_capture::CHANGED_EVENT;
@@ -189,6 +196,12 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
                     }
                 });
             }),args.start_paused).map_err(|e|std::io::Error::other(e.message))?);
+            let pruned_handle = app.handle().clone();
+            runtime.set_pruned_listener(std::sync::Arc::new(move |change| {
+                for label in ["main", "quick-panel"] {
+                    let _ = pruned_handle.emit_to(label, "history_pruned", change);
+                }
+            }));
             let favorite_handle = app.handle().clone();
             runtime.set_favorite_listener(std::sync::Arc::new(move |change| {
                 let _ = favorite_handle.emit("favorite_changed", change);

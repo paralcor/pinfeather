@@ -61,6 +61,12 @@ pub struct RetentionPreview {
     pub can_apply: bool,
 }
 
+pub(crate) struct AppliedRetention {
+    pub usage: HistoryUsage,
+    pub enabled: bool,
+    pub pruned_ids: Vec<i64>,
+}
+
 pub(super) struct Pending {
     preview: RetentionPreview,
     previous: RetentionPolicy,
@@ -194,7 +200,11 @@ impl Plan {
                 return Ok(None);
             }
             let size: i64 = row.get(2).map_err(sql_error)?;
-            plan.ids.push(row.get(0).map_err(sql_error)?);
+            let id: i64 = row.get(0).map_err(sql_error)?;
+            if id <= 0 || plan.ids.len() >= MAX_HISTORY_ITEMS as usize {
+                return Err(unavailable());
+            }
+            plan.ids.push(id);
             plan.bytes += size;
             bytes -= size;
             items -= 1;
@@ -223,7 +233,7 @@ pub(super) fn before_insert(
     usage: &HistoryUsage,
     captured_at_ms: i64,
     bytes: i64,
-) -> ContractResult<HistoryUsage> {
+) -> ContractResult<(HistoryUsage, Vec<i64>)> {
     let (policy, _) = load(tx)?;
     let incoming = Incoming {
         captured_at_ms,
@@ -233,11 +243,12 @@ pub(super) fn before_insert(
     // The insert hot path only validates actual victims, never rescans all payloads.
     super::check_history_records(tx, Some(&plan.ids))?;
     plan.remove(tx)?;
-    Ok(HistoryUsage {
+    let remaining = HistoryUsage {
         items: usage.items - plan.ids.len() as i64,
         payload_bytes: usage.payload_bytes - plan.bytes,
         favorites: usage.favorites,
-    })
+    };
+    Ok((remaining, plan.ids))
 }
 
 pub(super) fn startup(conn: &mut Connection) -> ContractResult<()> {
@@ -306,6 +317,10 @@ impl Store {
     }
 
     pub fn apply_retention(&mut self, token: &str) -> ContractResult<HistoryUsage> {
+        self.apply_retention_with_pruned(token).map(|applied| applied.usage)
+    }
+
+    pub(crate) fn apply_retention_with_pruned(&mut self, token: &str) -> ContractResult<AppliedRetention> {
         let pending = self.pending_retention.take().ok_or_else(changed)?;
         let preview = pending.preview;
         if token != preview.token {
@@ -339,6 +354,10 @@ impl Store {
         }
         let usage = read_usage(&tx)?;
         tx.commit().map_err(sql_error)?;
-        Ok(usage)
+        Ok(AppliedRetention {
+            usage,
+            enabled: policy.enabled,
+            pruned_ids: plan.ids,
+        })
     }
 }

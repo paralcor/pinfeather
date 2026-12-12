@@ -37,11 +37,26 @@ pub(crate) enum ApplicationSkip {UnknownOwner,ExcludedOwner}
 #[derive(Debug,Default)]
 pub struct Counters {pub observed:u64,pub captured:u64,pub persisted:u64,pub ignored:u64,pub superseded:u64,pub failed:u64,pub overloaded:u64,pub cancelled:u64}
 #[derive(Debug,Clone)]
-pub struct CaptureTicket {pub message:WorkerMessage,pub sequence:u32,pub observed_at_ms:u64}
-pub struct QueuedSnapshot {pub ticket:CaptureTicket,pub snapshot:ValidatedSnapshot,pub captured_at_ms:i64}
+pub struct CaptureTicket {
+    pub message:WorkerMessage,
+    pub sequence:u32,
+    pub observed_at_ms:u64,
+    // begin_current may update sequence when an observation was superseded.
+    pub(crate) observed_sequence:u32,
+    pub(crate) notification:u64,
+}
+pub struct QueuedSnapshot {
+    pub ticket:CaptureTicket,
+    pub snapshot:ValidatedSnapshot,
+    pub captured_at_ms:i64,
+    pub(crate) favorite_on_retry:bool,
+}
 pub struct CaptureState {
     pub admission:Admission,pub counters:Counters,pub epoch:i64,pub notice:Option<Notice>,
     pub user_enabled:bool,pub history:crate::contracts::HistoryUsage,pub storage_inflight:(usize,u64),
+    pub(crate) retention_enabled:bool,
+    pub(crate) double_copy_enabled:bool,
+    pub(crate) previous_copy:Option<crate::host::daily::Candidate>,
     pub storage_ready:bool,pub storage_failed:bool,pub storage_retry:bool,pub listener_ready:bool,pub worker_service:String,
     pub stopping:bool,pub revision:u64,pub history_revision:u64,pub origins:crate::clipboard::origin::OriginRegistry,pub internal_ignored:u64,pub restart_worker:bool,
     pub settings_saving:bool,pub settings_blocked:bool,pub settings_error:Option<String>,
@@ -59,7 +74,7 @@ pub struct CaptureState {
 impl CaptureState {
     pub fn new(instance:&str)->Self{
         assert!(!instance.is_empty()&&instance.len()<=40&&instance.bytes().all(|b|b.is_ascii_graphic()));
-        Self{admission:Admission::UserPaused,counters:Counters::default(),epoch:0,notice:None,user_enabled:false,history:crate::contracts::HistoryUsage{items:0,payload_bytes:0,favorites:0},storage_inflight:(0,0),storage_ready:false,storage_failed:false,storage_retry:false,listener_ready:false,worker_service:"not_started".into(),stopping:false,revision:0,history_revision:0,origins:crate::clipboard::origin::OriginRegistry::new(uuid::Uuid::parse_str(instance).unwrap_or_else(|_|uuid::Uuid::new_v4()).into_bytes(),0),internal_ignored:0,restart_worker:false,settings_saving:false,settings_blocked:false,settings_error:None,settings_known:false,settings_hotkey:None,active_hotkey:None,hotkey_error:None,hotkey_stopping:false,startup_capture_writes:Default::default(),latest_manual_capture:0,last_application_skip:None,instance:instance.into(),next:0,pending:VecDeque::new(),last:None,in_flight:None,queue:VecDeque::new(),bytes:0,exclusions:vec![],acquired:None}
+        Self{admission:Admission::UserPaused,counters:Counters::default(),epoch:0,notice:None,user_enabled:false,history:crate::contracts::HistoryUsage{items:0,payload_bytes:0,favorites:0},storage_inflight:(0,0),retention_enabled:false,double_copy_enabled:false,previous_copy:None,storage_ready:false,storage_failed:false,storage_retry:false,listener_ready:false,worker_service:"not_started".into(),stopping:false,revision:0,history_revision:0,origins:crate::clipboard::origin::OriginRegistry::new(uuid::Uuid::parse_str(instance).unwrap_or_else(|_|uuid::Uuid::new_v4()).into_bytes(),0),internal_ignored:0,restart_worker:false,settings_saving:false,settings_blocked:false,settings_error:None,settings_known:false,settings_hotkey:None,active_hotkey:None,hotkey_error:None,hotkey_stopping:false,startup_capture_writes:Default::default(),latest_manual_capture:0,last_application_skip:None,instance:instance.into(),next:0,pending:VecDeque::new(),last:None,in_flight:None,queue:VecDeque::new(),bytes:0,exclusions:vec![],acquired:None}
     }
     pub(crate) fn accept_manual_capture(&mut self, sequence: u64) -> bool {
         if sequence <= self.latest_manual_capture { return false; }
@@ -69,8 +84,8 @@ impl CaptureState {
 
     pub(crate) fn capture_capacity_notice(&self) -> Option<Notice> {
         let (items, bytes) = self.queue_usage();
-        if self.history.items + items as i64 >= crate::contracts::MAX_HISTORY_ITEMS as i64 ||
-            self.history.payload_bytes + bytes as i64 >= crate::contracts::MAX_HISTORY_PAYLOAD_BYTES as i64 {
+        if !self.retention_enabled && (self.history.items + items as i64 >= crate::contracts::MAX_HISTORY_ITEMS as i64 ||
+            self.history.payload_bytes + bytes as i64 >= crate::contracts::MAX_HISTORY_PAYLOAD_BYTES as i64) {
             Some(Notice::HistoryCapacity)
         } else if items >= MAX_QUEUE_ITEMS as usize || bytes >= MAX_QUEUE_BYTES {
             Some(Notice::SnapshotQueueFull)
@@ -103,21 +118,22 @@ impl CaptureState {
     fn invalidate_policy(&mut self){
         self.epoch=self.epoch.checked_add(1).filter(|e|*e<=crate::contracts::JS_SAFE_INTEGER_MAX).expect("policy epoch exhausted");
         self.counters.cancelled+=self.pending.len() as u64+self.queue.len() as u64;
-        self.pending.clear();self.queue.clear();self.bytes=0;self.last=None;self.acquired=None;self.notice=None;
+        self.pending.clear();self.queue.clear();self.bytes=0;self.last=None;self.acquired=None;self.notice=None;self.previous_copy=None;
     }
     pub fn set_exclusions(&mut self,paths:Vec<String>){self.invalidate_policy();self.exclusions=paths;}
     pub fn observe(&mut self,sequence:u32,at:u64)->Option<String>{
         if self.admission!=Admission::Active{return None;}
         self.revision+=1;
         self.counters.observed+=1;
-        if sequence==0 {self.counters.failed+=1;self.last=None;self.acquired=None;self.notice=Some(Notice::ZeroSequence);return None;}
-        if let Some((seq,id))=&self.last {if *seq==sequence{return Some(id.clone());}}
-        // A sequence value is not a permanent identifier across transitions.
-        self.acquired=None;
-        if self.pending.len()>=MAX_NOTIFICATIONS {self.counters.overloaded+=1;self.admission=Admission::Overloaded;self.notice=Some(Notice::NotificationOverrun);return None;}
+        if let Some((seq,id))=&self.last {if sequence!=0 && *seq==sequence{return Some(id.clone());}}
+        // Consume a position even on an unidentifiable or lost notification.
+        // Clearing only the last committed candidate would miss queued copies.
         self.next=self.next.checked_add(1).expect("capture identity exhausted");
+        self.acquired=None;
+        if sequence==0 {self.counters.failed+=1;self.last=None;self.notice=Some(Notice::ZeroSequence);return None;}
+        if self.pending.len()>=MAX_NOTIFICATIONS {self.counters.overloaded+=1;self.admission=Admission::Overloaded;self.notice=Some(Notice::NotificationOverrun);return None;}
         let id=format!("{}-{}",self.instance,self.next);
-        self.pending.push_back(CaptureTicket{message:WorkerMessage{version:1,capture_id:id.clone(),policy_epoch:self.epoch},sequence,observed_at_ms:at});
+        self.pending.push_back(CaptureTicket{message:WorkerMessage{version:1,capture_id:id.clone(),policy_epoch:self.epoch},sequence,observed_at_ms:at,observed_sequence:sequence,notification:self.next});
         self.last=Some((sequence,id.clone()));Some(id)
     }
     pub fn notification_count(&self)->usize{self.pending.len()}
@@ -175,7 +191,7 @@ impl CaptureState {
         }
         let bytes=response.payloads.iter().map(|p|p.data.len() as u64).sum::<u64>();
         let (reserved,reserved_bytes)=self.queue_usage();
-        if self.history.items as u64+reserved as u64>=crate::contracts::MAX_HISTORY_ITEMS || (self.history.payload_bytes as u64).saturating_add(reserved_bytes).saturating_add(bytes)>crate::contracts::MAX_HISTORY_PAYLOAD_BYTES {
+        if !self.retention_enabled && (self.history.items as u64+reserved as u64>=crate::contracts::MAX_HISTORY_ITEMS || (self.history.payload_bytes as u64).saturating_add(reserved_bytes).saturating_add(bytes)>crate::contracts::MAX_HISTORY_PAYLOAD_BYTES) {
             self.counters.overloaded+=1;self.admission=Admission::Overloaded;self.notice=Some(Notice::HistoryCapacity);return;
         }
         if reserved>=MAX_QUEUE_ITEMS as usize || reserved_bytes.saturating_add(bytes)>MAX_QUEUE_BYTES {
@@ -186,7 +202,7 @@ impl CaptureState {
         self.pending.retain(|t|t.sequence!=seq);
         if let Some((last_seq,last_id))=&mut self.last {if *last_seq==seq {*last_id=ticket.message.capture_id.clone();}}
         let captured_at_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(crate::contracts::JS_SAFE_INTEGER_MAX as u128) as i64;
-        self.bytes+=bytes;self.queue.push_back(QueuedSnapshot{ticket,snapshot:response,captured_at_ms});
+        self.bytes+=bytes;self.queue.push_back(QueuedSnapshot{ticket,snapshot:response,captured_at_ms,favorite_on_retry:false});
     }
     pub fn pop_queued(&mut self)->Option<QueuedSnapshot>{let item=self.queue.pop_front()?;self.bytes-=item.snapshot.payloads.iter().map(|p|p.data.len() as u64).sum::<u64>();Some(item)}
     pub fn capture_failed(&mut self,ticket:&CaptureTicket,terminal:bool){
@@ -244,6 +260,17 @@ impl CapturePipeline {
         #[cfg(feature="test-fixtures")]if let Some(exe)=&self.test_product{self.worker=crate::clipboard::worker::WorkerSupervisor::for_test_product(exe.clone());}
         self.worker.set_close_control(self.closing.clone());
         if self.worker.state()==crate::clipboard::worker::WorkerState::FailedPaused{return Err(crate::contracts::ContractError::new(crate::contracts::ErrorCode::CleanupFailed,"worker resources are still in use"));}Ok(())
+    }
+    pub(crate) fn template_snapshot(&mut self,request:&WorkerMessage,sequence:u32,owner:&crate::clipboard::capture::Owner,deadline:std::time::Instant)
+        ->crate::contracts::ContractResult<crate::clipboard::protocol::ValidatedSnapshot>{
+        let result=self.worker.capture_template(request,sequence,owner,deadline);
+        if self.worker.state()==crate::clipboard::worker::WorkerState::FailedPaused {
+            let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+            state.worker_service="failed".into();
+            state.notice=Some(Notice::WorkerFailed);
+            if state.user_enabled {state.admission=Admission::Failed;}
+        }
+        result
     }
     pub fn poll_capture(&mut self)->crate::contracts::ContractResult<bool>{
         if self.closing.closing(){return Ok(false);}

@@ -183,22 +183,15 @@ impl Drop for WindowsClipboard {
     fn drop(&mut self) {if self.opened {unsafe {CloseClipboard();}}}
 }
 
-impl ClipboardApi for WindowsClipboard {
-    fn sequence(&mut self)->u32 {unsafe {GetClipboardSequenceNumber()}}
-    fn open(&mut self)->bool {
-        if self.opened {return false;}
-        self.opened=unsafe {OpenClipboard(std::ptr::null_mut())!=0};self.opened
+impl WindowsClipboard {
+    /// Source preflight only. Never open the clipboard or request a rendering here.
+    pub(crate) fn current_owner() -> Owner {
+        let owner = Self::query_owner();
+        if owner.known() && owner == Self::query_owner() { owner } else { Owner::default() }
     }
-    fn close(&mut self)->Result<(),CaptureReason>{
-        if self.opened {
-            if unsafe{CloseClipboard()}==0 {return Err(CaptureReason::CloseFailed);}
-            self.opened=false;
-        }
-        Ok(())
-    }
-    fn owner(&mut self)->Owner {
+
+    fn query_owner() -> Owner {
         use windows_sys::Win32::{Foundation::CloseHandle,System::Threading::{OpenProcess,QueryFullProcessImageNameW,PROCESS_QUERY_LIMITED_INFORMATION},UI::WindowsAndMessaging::GetWindowThreadProcessId};
-        if !self.opened {return Owner::default();}
         unsafe {
             let hwnd=GetClipboardOwner();if hwnd.is_null(){return Owner::default();}
             let mut pid=0;GetWindowThreadProcessId(hwnd,&mut pid);
@@ -218,6 +211,25 @@ impl ClipboardApi for WindowsClipboard {
             if GetClipboardOwner()!=hwnd || after_pid!=pid {return Owner::default();}
             result
         }
+    }
+}
+
+impl ClipboardApi for WindowsClipboard {
+    fn sequence(&mut self)->u32 {unsafe {GetClipboardSequenceNumber()}}
+    fn open(&mut self)->bool {
+        if self.opened {return false;}
+        self.opened=unsafe {OpenClipboard(std::ptr::null_mut())!=0};self.opened
+    }
+    fn close(&mut self)->Result<(),CaptureReason>{
+        if self.opened {
+            if unsafe{CloseClipboard()}==0 {return Err(CaptureReason::CloseFailed);}
+            self.opened=false;
+        }
+        Ok(())
+    }
+    fn owner(&mut self)->Owner {
+        if !self.opened {return Owner::default();}
+        Self::query_owner()
     }
     fn formats(&mut self)->Result<Vec<(u32,String)>,CaptureReason>{
         if !self.opened{return Err(CaptureReason::ReadFailed);}

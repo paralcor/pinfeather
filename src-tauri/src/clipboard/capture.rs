@@ -4,6 +4,8 @@ use crate::store::Payload;
 use serde::{Deserialize, Serialize};
 use crate::contracts::{MAX_TEXT_FORMAT_BYTES, MAX_PNG_BYTES, MAX_PAYLOAD_TOTAL_BYTES};
 
+pub(super) mod template;
+
 pub const MAX_FORMATS: usize = 256;
 pub const RETRY_DELAYS_MS: [u64; 4] = [20, 40, 80, 160];
 pub const DEADLINE_MS: u64 = 750;
@@ -30,6 +32,16 @@ pub struct Owner {
     pub hwnd: Option<String>,
     pub pid: Option<u32>,
     pub process: Option<String>,
+}
+
+impl Owner {
+    pub(crate) fn known(&self) -> bool {
+        self.pid.is_some_and(|pid| pid != 0)
+            && self.hwnd.as_ref().is_some_and(|hwnd|
+                hwnd.parse::<usize>().is_ok_and(|n| n != 0 && n.to_string() == *hwnd))
+            && self.process.as_deref().is_some_and(|path|
+                crate::contracts::normalize_windows_exe_path(path).is_ok())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

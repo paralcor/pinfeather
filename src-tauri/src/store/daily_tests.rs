@@ -130,14 +130,61 @@ fn preview_and_insert_rollback_preserve_policy_payload_and_tags_then_retry_once(
     s.conn.execute_batch("DROP TRIGGER reject_commit").unwrap();
     let ack = s.insert(&sample("third")).unwrap();
     assert!(ack.inserted);
+    assert_eq!(ack.pruned_ids, [a]);
     assert!(s.get(a).unwrap().is_none());
     assert!(s.list_tags().unwrap().is_empty());
     let retry = s.insert(&sample("third")).unwrap();
+    assert!(retry.pruned_ids.is_empty());
     assert_eq!(
         (retry.inserted, retry.clip_id, retry.usage),
         (false, ack.clip_id, b.usage)
     );
     assert!(s.get(b.clip_id).unwrap().is_some());
+}
+
+#[test]
+fn pruned_full_expiry_batch_returns_only_real_positive_unique_ids() {
+    let root = std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap());
+    assert!(root.is_absolute());
+    let dir = root.join(format!("pruned-expiry-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut db = Store::open(&dir.join("history.sqlite3")).unwrap();
+    // Populate a full database without 10,000 synchronous disk commits.
+    db.conn.execute_batch(
+        "BEGIN;
+         WITH RECURSIVE n(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM n WHERE id<10000)
+         INSERT INTO clips(id,capture_id,captured_at_ms,text_full,preview,source_confidence,
+             omitted_formats_json,payload_bytes)
+         SELECT id, 'expired-'||id, 123,'A','A','unknown','[]',4 FROM n;
+         INSERT INTO payloads SELECT id,'CF_UNICODETEXT',1,4,x'41000000' FROM clips;
+         COMMIT;",
+    ).unwrap();
+    let policy = RetentionPolicy { max_days: 1, ..limit(10_000) };
+    let preview = db.preview_retention(policy).unwrap();
+    assert_eq!(preview.remove_items, 10_000);
+    let mut applied = db.apply_retention_with_pruned(&preview.token).unwrap();
+    applied.pruned_ids.sort_unstable();
+    assert!(applied.pruned_ids.into_iter().eq(1..=10_000));
+    assert_eq!(db.usage().unwrap().items, 0);
+
+    // Age a second batch in-place instead of sleeping a day between captures.
+    let mut live = sample("current");
+    live.captured_at_ms = JS_SAFE_INTEGER_MAX;
+    let mut ids = Vec::new();
+    for name in ["expired-a", "keep", "expired-b"] {
+        let snapshot = Snapshot { capture_id: name.to_owned(), ..live.clone() };
+        ids.push(db.insert(&snapshot).unwrap().clip_id);
+    }
+    db.set_favorite(ids[1], true, 123).unwrap();
+    db.conn.execute("UPDATE clips SET captured_at_ms=123", []).unwrap();
+    let mut ack = db.insert(&live).unwrap();
+    ack.pruned_ids.sort_unstable();
+    assert_eq!(ack.pruned_ids, [ids[0], ids[2]]);
+    assert_eq!(ack.usage.items, 2);
+    assert!(db.get(ids[1]).unwrap().is_some());
+    let replay = db.insert(&live).unwrap();
+    assert!(!replay.inserted);
+    assert!(replay.pruned_ids.is_empty());
 }
 
 #[test]

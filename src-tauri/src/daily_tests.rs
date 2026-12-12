@@ -1,0 +1,429 @@
+use super::*;
+use crate::clipboard::capture::{CaptureResponse, CaptureResult, Owner, WireFormat};
+use crate::store::{retention::RetentionPolicy, search::Filters};
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+fn input(rt: &HostRuntime, seq: u32, observed: u64, body: &str, pid: u32) {
+    queue(rt, seq, seq, observed, body, pid);
+    wait(rt, |s| s.queue.items == 0);
+}
+
+fn queue(rt: &HostRuntime, notice: u32, seq: u32, observed: u64, body: &str, pid: u32) {
+    let mut state = rt.shared.state.lock().unwrap();
+    state.observe(notice, observed).expect("capture admitted");
+    let ticket = state.begin_current(seq).unwrap();
+    let mut r = CaptureResponse::empty(&ticket.message);
+    r.result = CaptureResult::Captured;
+    r.reason = None;
+    r.sequence_before = seq;
+    r.sequence_after = seq;
+    r.sequence_locked = seq;
+    r.attempts = 1;
+    if pid != 0 {
+        r.owner = Owner {
+            hwnd: Some("1234".into()),
+            pid: Some(pid),
+            process: Some(r"C:\Synthetic\notes.exe".into()),
+        };
+    }
+    r.formats = vec![WireFormat {
+        name: "CF_UNICODETEXT".into(),
+        data: STANDARD.encode(
+            body.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        ),
+    }];
+    let data = crate::clipboard::protocol::decode_snapshot(
+        &serde_json::to_vec(&r).unwrap(),
+        &ticket.message,
+    )
+    .unwrap();
+    state.complete(ticket, data);
+    drop(state);
+    rt.shared.wake.notify_all();
+}
+
+fn wait(rt: &HostRuntime, ready: impl Fn(&StatusResult) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !ready(&rt.status()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn load(rt: &HostRuntime) -> crate::contracts::ListClipsRequest {
+    assert_eq!(rt.status().services.storage, "ready");
+    crate::contracts::parse_list_clips_request(
+        &serde_json::json!({"request_id":"daily","query":""}),
+    )
+    .unwrap()
+}
+
+fn apply(rt: &HostRuntime, items: i64) {
+    let policy = RetentionPolicy {
+        enabled: true,
+        max_items: items,
+        ..Default::default()
+    };
+    let Response::Preview(preview) = rt.daily(Request::Preview { policy }).unwrap() else {
+        panic!()
+    };
+    assert!(preview.can_apply);
+    rt.daily(Request::Apply {
+        token: preview.token,
+    })
+    .unwrap();
+}
+
+#[test]
+fn protected_full_history_refuses_without_freezing_the_unsaved_queue() {
+    let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+    apply(&rt, 1);
+    rt.set_enabled(true).unwrap();
+    input(&rt, 1, 0, "first", 10);
+    input(&rt, 2, 1000, "second", 10);
+    let row = rt.list(load(&rt)).unwrap().summaries.remove(0);
+    assert_eq!(row.preview, "second");
+    assert_eq!(rt.status().history.items, 1);
+    rt.set_favorite(
+        SetFavoriteRequest {
+            request_id: "a".into(),
+            clip_id: row.id.clone(),
+            favorited: true,
+        },
+        None,
+    )
+    .unwrap();
+    input(&rt, 3, 2000, "rejected", 10);
+    let s = rt.status();
+    assert_eq!(s.state, "overloaded");
+    assert_eq!(s.counters.overloaded, "1");
+    assert_eq!(s.queue.items, 0);
+    assert_eq!(s.history.favorites, 1);
+    assert_eq!(rt.list(load(&rt)).unwrap().summaries[0].id, row.id);
+    rt.set_enabled(false).unwrap();
+    apply(&rt, 2);
+    rt.set_enabled(true).unwrap();
+    input(&rt, 4, 3000, "third", 10);
+    assert_eq!(rt.status().history.items, 2);
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+#[test]
+fn tags_combine_with_favorites_and_preserve_the_full_history() {
+    let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+    rt.set_enabled(true).unwrap();
+    input(&rt, 1, 0, "参考", 8);
+    input(&rt, 2, 1000, "文献", 8);
+    assert!(
+        matches!(rt.daily(Request::Preview{policy:RetentionPolicy::default()}),Err(e) if e.code==ErrorCode::Busy)
+    );
+    let edit = || Request::ReplaceTags {
+        clip_id: "1".into(),
+        expected: vec![],
+        tags: vec!["论文".into()],
+    };
+    rt.daily(edit()).unwrap();
+    assert!(matches!(rt.daily(edit()),Err(e) if e.code==ErrorCode::TargetChanged));
+    let mut request = load(&rt);
+    let filters = Filters {
+        tag: "论文".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        rt.search(request.clone(), filters.clone())
+            .unwrap()
+            .summaries[0]
+            .preview,
+        "参考"
+    );
+    request.favorites_only = true;
+    assert!(rt
+        .search(request.clone(), filters.clone())
+        .unwrap()
+        .summaries
+        .is_empty());
+    rt.set_favorite(
+        SetFavoriteRequest {
+            request_id: "a".into(),
+            clip_id: "1".into(),
+            favorited: true,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.search(request.clone(), filters.clone())
+            .unwrap()
+            .summaries
+            .len(),
+        1
+    );
+    assert!(
+        matches!(rt.daily(Request::RemoveTag{name:"论文".into(),expected_count:1,expected_revision:"0".into()}),Err(e) if e.code==ErrorCode::TargetChanged)
+    );
+    rt.daily(Request::RemoveTag {
+        name: "论文".into(),
+        expected_count: 1,
+        expected_revision: rt.status().history.revision,
+    })
+    .unwrap();
+    assert!(rt.search(request, filters).unwrap().summaries.is_empty());
+    assert_eq!(rt.list(load(&rt)).unwrap().summaries.len(), 2);
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+#[test]
+fn double_copy_is_opt_in_consecutive_and_tied_to_a_stable_known_owner() {
+    let (tx, rx) = mpsc::channel();
+    let rt = HostRuntime::for_test_memory(Arc::new(move |name, revision| {
+        if name == "double_copy_favorite" {
+            tx.send(revision).unwrap();
+        }
+    }))
+    .unwrap();
+    rt.set_enabled(true).unwrap();
+    input(&rt, 1, 10, "hello", 8);
+    input(&rt, 2, 510, "hello", 8);
+    assert_eq!(rt.status().history.favorites, 0);
+    rt.set_enabled(false).unwrap();
+    rt.daily(Request::DoubleCopy { enabled: true }).unwrap();
+    rt.set_enabled(true).unwrap();
+    input(&rt, 3, 1010, "hello", 8);
+    input(&rt, 4, 1020, "hello", 8);
+    input(&rt, 5, 3500, "hello", 8);
+    input(&rt, 6, 3900, "hello", 9);
+    input(&rt, 7, 4300, "hello", 0);
+    input(&rt, 8, 4600, "hello", 0);
+    input(&rt, 9, 4950, "hello", 8);
+    input(&rt, 10, 5350, "other", 8);
+    rt.set_enabled(false).unwrap();
+    rt.set_enabled(true).unwrap();
+    input(&rt, 11, 5800, "other", 8);
+    assert_eq!(rt.status().history.favorites, 0);
+    input(&rt, 12, 6100, "other", 8);
+    let latest = rt.list(load(&rt)).unwrap().summaries;
+    assert!(latest[0].favorited && !latest[1].favorited);
+    assert_eq!(rt.status().history.favorites, 1);
+    assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+    rt.set_favorite(
+        SetFavoriteRequest {
+            request_id: "undo".into(),
+            clip_id: latest[0].id.clone(),
+            favorited: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(rt.status().history.favorites, 0);
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+#[test]
+fn failed_zero_sequence_breaks_continuity_even_before_the_first_copy_is_saved() {
+    for pending in [false, true] {
+        let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+        rt.daily(Request::DoubleCopy { enabled: true }).unwrap();
+        rt.set_enabled(true).unwrap();
+        // Hold the commit gate for the pending case, so previous_copy is still None.
+        let gate = pending.then(|| rt.shared.gate.lock().unwrap());
+        queue(&rt, 11, 11, 10, "A", 8);
+        if !pending {
+            wait(&rt, |s| s.queue.items == 0);
+        }
+        assert!(rt.shared.state.lock().unwrap().observe(0, 210).is_none());
+        queue(&rt, 13, 13, 410, "A", 8);
+        drop(gate);
+        wait(&rt, |s| s.queue.items == 0);
+        assert_eq!(rt.status().history.items, 2);
+        assert_eq!(rt.status().history.favorites, 0, "pending={pending}");
+        input(&rt, 14, 810, "A", 8);
+        assert_eq!(
+            rt.status().history.favorites,
+            1,
+            "the next valid pair still qualifies"
+        );
+        rt.shutdown(Duration::from_secs(3)).unwrap();
+    }
+}
+
+#[test]
+fn covered_notifications_never_qualify_even_if_the_current_content_matches() {
+    let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+    rt.daily(Request::DoubleCopy { enabled: true }).unwrap();
+    rt.set_enabled(true).unwrap();
+    input(&rt, 1, 10, "A", 8);
+    queue(&rt, 2, 3, 410, "A", 8);
+    wait(&rt, |s| s.queue.items == 0);
+    assert_eq!(rt.status().history.items, 2);
+    assert_eq!(rt.status().history.favorites, 0);
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+#[test]
+fn a_storage_retry_keeps_the_original_duplicate_decision_and_never_replays_events() {
+    let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+    rt.daily(Request::DoubleCopy { enabled: true }).unwrap();
+    rt.set_enabled(true).unwrap();
+    input(&rt, 1, 10, "A", 8);
+    rt.set_test_fault(true).unwrap();
+    queue(&rt, 2, 2, 410, "A", 8);
+    wait(&rt, |s| s.services.storage == "failed");
+    assert_eq!(rt.status().history.favorites, 0);
+    rt.set_test_fault(false).unwrap();
+    rt.set_enabled(true).unwrap();
+    wait(&rt, |s| s.queue.items == 0);
+    assert_eq!(rt.status().history.items, 2);
+    assert_eq!(rt.status().history.favorites, 1);
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+type HistoryEvents = Arc<Mutex<Vec<serde_json::Value>>>;
+
+fn pruned_fixture() -> (HostRuntime, HistoryEvents) {
+    let root = PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap());
+    assert!(root.is_absolute());
+    let dir = root.join(format!("prune-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let trace = HistoryEvents::default();
+    let changed = trace.clone();
+    let rt = HostRuntime::for_test_file(
+        dir.join("history.sqlite3"),
+        Arc::new(move |name, _| {
+            if name == "history_changed" {
+                changed.lock().unwrap().push(serde_json::json!("changed"));
+            }
+        }),
+    )
+    .unwrap();
+    let pruned = trace.clone();
+    let shared = Arc::downgrade(&rt.shared);
+    rt.set_pruned_listener(Arc::new(move |change| {
+        let rt = shared.upgrade().unwrap();
+        // Status polling may briefly take state on the test thread.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while rt.gate.try_lock().is_err() || rt.state.try_lock().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "listener invoked under a runtime lock"
+            );
+            std::thread::yield_now();
+        }
+        let db = rusqlite::Connection::open_with_flags(
+            dir.join("history.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        for id in &change.clip_ids {
+            let present: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM clips WHERE id=?1)",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                !present,
+                "victim still visible outside the writer transaction"
+            );
+        }
+        pruned
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(change).unwrap());
+    }));
+    (rt, trace)
+}
+
+fn events(rt: &HostRuntime, trace: &HistoryEvents) -> Vec<serde_json::Value> {
+    // A read queued on the same storage thread waits for prior notifications.
+    rt.list(load(rt)).unwrap();
+    std::mem::take(&mut *trace.lock().unwrap())
+}
+
+#[test]
+fn pruned_commit_follows_unlock_and_precedes_revision_once_after_retry() {
+    use serde_json::json;
+    let (rt, trace) = pruned_fixture();
+    apply(&rt, 1);
+    assert!(events(&rt, &trace).is_empty());
+    rt.set_enabled(true).unwrap();
+    input(&rt, 1, 0, "first", 10);
+    assert_eq!(events(&rt, &trace), [json!("changed")]);
+    rt.set_test_fault(true).unwrap();
+    queue(&rt, 2, 2, 500, "replacement", 10);
+    wait(&rt, |s| s.services.storage == "failed");
+    assert!(trace.lock().unwrap().is_empty());
+    rt.set_test_fault(false).unwrap();
+    rt.set_enabled(true).unwrap();
+    wait(&rt, |s| s.queue.items == 0);
+    let actual = events(&rt, &trace);
+    assert_eq!(
+        rt.list(load(&rt)).unwrap().summaries[0].preview,
+        "replacement"
+    );
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+    assert_eq!(actual, [json!({"clip_ids":["1"]}), json!("changed")]);
+}
+
+#[test]
+fn pruned_manual_apply_skips_favorites_and_never_notifies_for_preview_or_replay() {
+    use serde_json::json;
+    let (rt, trace) = pruned_fixture();
+    rt.set_enabled(true).unwrap();
+    for seq in 1..=4 {
+        input(&rt, seq, seq as u64 * 500, "item", 10);
+    }
+    rt.set_enabled(false).unwrap();
+    rt.set_favorite(
+        SetFavoriteRequest {
+            request_id: "keep".into(),
+            clip_id: "2".into(),
+            favorited: true,
+        },
+        None,
+    )
+    .unwrap();
+    events(&rt, &trace);
+    let policy = RetentionPolicy {
+        enabled: true,
+        max_items: 2,
+        ..Default::default()
+    };
+    let Response::Preview(preview) = rt.daily(Request::Preview { policy }).unwrap() else {
+        panic!()
+    };
+    assert_eq!(preview.remove_items, 2);
+    assert!(events(&rt, &trace).is_empty());
+    let apply = || Request::Apply {
+        token: preview.token.clone(),
+    };
+    rt.daily(apply()).unwrap();
+    let mut actual = events(&rt, &trace);
+    if let Some(ids) = actual[0]["clip_ids"].as_array_mut() {
+        ids.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    }
+    assert!(rt.daily(apply()).is_err());
+    assert!(events(&rt, &trace).is_empty());
+    let left = rt.list(load(&rt)).unwrap().summaries;
+    assert_eq!(left.iter().map(|s| &*s.id).collect::<Vec<_>>(), ["4", "2"]);
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+    assert_eq!(actual, [json!({"clip_ids":["1", "3"]}), json!("changed")]);
+}
+
+#[test]
+fn daily_actions_expire_before_any_write() {
+    let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+    let mut db = Some(Store::open_in_memory().unwrap());
+    assert!(on_storage(
+        &rt.shared,
+        &mut db,
+        Request::DoubleCopy { enabled: true },
+        Instant::now()
+    )
+    .is_err());
+    assert!(!db.unwrap().double_copy_enabled().unwrap());
+    rt.shutdown(Duration::from_secs(3)).unwrap();
+}

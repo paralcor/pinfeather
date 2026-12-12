@@ -1,4 +1,6 @@
 //! Only synthetic handles and memory SQLite. The unit under test is the host queue.
+#[path="delivery_tests.rs"]
+mod delivery_tests;
 use super::*;
 use crate::clipboard::{capture::*,origin::Classification,protocol::WorkerMessage};
 use base64::{Engine,engine::general_purpose::STANDARD};

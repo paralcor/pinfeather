@@ -33,7 +33,7 @@ pub(crate) struct Output {
     pub token: Option<String>,
 }
 impl HostRuntime {
-    fn read_materials(&self, request: LibraryRequest) -> ContractResult<Library> {
+    pub(super) fn read_materials(&self, request: LibraryRequest) -> ContractResult<Library> {
         if self.shared.closing.closing() {
             return Err(busy());
         }
@@ -57,6 +57,7 @@ impl HostRuntime {
         let _guard = self.material_gate.try_lock().map_err(|_| busy())?;
         // Invalidate before enqueue, even if the commit receipt is lost.
         if !matches!(request, LibraryRequest::Load) {
+            self.shared.dynamic.clear();
             self.sharing.revoke()
         }
         self.read_materials(request)
@@ -120,30 +121,7 @@ impl HostRuntime {
         };
         match request.op {
             Action::Preview => (),
-            Action::Copy => {
-                let bytes: Vec<u8> = result
-                    .text
-                    .encode_utf16()
-                    .chain([0])
-                    .flat_map(u16::to_le_bytes)
-                    .collect();
-                if bytes.len() > MAX_TEXT_FORMAT_BYTES {
-                    return Err(ContractError::new(
-                        ErrorCode::CapacityExceeded,
-                        "clipboard text too large",
-                    ));
-                }
-                let rx = self
-                    .queue_copy(CopySource::Material(bytes), Instant::now() + COPY_BUDGET)
-                    .map_err(|e| e.error)?;
-                wait_for_copy(rx, COPY_BUDGET).map_err(|failure| {
-                    if failure.may_have_written {
-                        ContractError::new(ErrorCode::Timeout, "copy outcome unknown")
-                    } else {
-                        failure.error
-                    }
-                })?;
-            }
+            Action::Copy => self.copy_before(&result.text, None, None)?,
             Action::Export => {
                 result.path = Some(crate::export::export(
                     Path::new(&self.data_dir),
@@ -162,6 +140,19 @@ impl HostRuntime {
         Ok(result)
     }
 
+    pub(super) fn copy_before(&self, text: &str, expires: Option<Instant>, policy_epoch: Option<i64>) -> ContractResult<()> {
+        let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        if bytes.len() > MAX_TEXT_FORMAT_BYTES {
+            return Err(ContractError::new(ErrorCode::CapacityExceeded, "clipboard text too large"));
+        }
+        let budget = Instant::now() + COPY_BUDGET;
+        let deadline = expires.map_or(budget, |at| at.min(budget));
+        let rx = self.queue_copy(CopySource::Material { data: bytes, policy_epoch }, deadline)
+            .map_err(|e| e.error)?;
+        wait_for_copy(rx, COPY_BUDGET).map_err(|failure| copy_error(failure, deadline, expires))?;
+        Ok(())
+    }
+
     pub(crate) fn export_png(&self, id: i64) -> ContractResult<String> {
         let _guard = self.material_gate.try_lock().map_err(|_| busy())?;
         let bytes = self.get_png_bytes(id, None)?;
@@ -170,6 +161,26 @@ impl HostRuntime {
         }
         crate::export::export(Path::new(&self.data_dir), Format::Png, &bytes)
     }
+}
+
+fn copy_error(failure: CopyFailure, deadline: Instant, expires: Option<Instant>) -> ContractError {
+    if failure.may_have_written {
+        ContractError::new(ErrorCode::Timeout, "copy outcome unknown")
+    } else if failure.error.code == ErrorCode::Timeout && Some(deadline) == expires && Instant::now() >= deadline {
+        ContractError::new(ErrorCode::TargetChanged, "preview expired before copy")
+    } else { failure.error }
+}
+
+#[test]
+fn an_ordinary_material_copy_timeout_is_not_a_stale_preview() {
+    let now = Instant::now();
+    let timeout = || CopyFailure::from(ContractError::new(ErrorCode::Timeout, "expired"));
+    assert_eq!(copy_error(timeout(), now, None).code, ErrorCode::Timeout);
+    assert_eq!(copy_error(timeout(), now, Some(now + COPY_BUDGET)).code, ErrorCode::Timeout);
+    assert_eq!(copy_error(timeout(), now, Some(now)).code, ErrorCode::TargetChanged);
+    let mut unknown = timeout();
+    unknown.may_have_written = true;
+    assert_eq!(copy_error(unknown, now, Some(now)).code, ErrorCode::Timeout);
 }
 
 fn busy() -> ContractError {

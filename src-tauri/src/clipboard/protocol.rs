@@ -49,7 +49,11 @@ pub fn split_response_frame(buf: &[u8]) -> ContractResult<&[u8]> {
     split_frame(buf, WORKER_RESPONSE_MAX_BYTES)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+mod template;
+pub(super) use template::TemplateRequest;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkerMessage {
     pub version: u32,
     pub capture_id: String,
