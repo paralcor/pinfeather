@@ -25,7 +25,10 @@ use crate::store::search::Filters;
 enum CopySource {
     Single(i64, WriteFormat),
     MergedText(Vec<i64>),
-    Material { data: Vec<u8>, policy_epoch: Option<i64> },
+    Material {
+        data: Vec<u8>,
+        policy_epoch: Option<i64>,
+    },
 }
 
 #[derive(Debug)]
@@ -395,17 +398,24 @@ impl SharedRuntime {
                 s.history=ack.usage;s.storage_failed=false;
                 if s.admission == Admission::Failed { self.recover_capture_after_storage(&mut s); }
                 if ack.inserted {
-                    if repeated {auto_favorite=Some(ack.clip_id as u64);}
-                    else {s.previous_copy=candidate.map(|c|c.committed(ack.clip_id));}
-                    s.counters.persisted+=1;s.history_revision+=1;Some((s.history_revision,ack.pruned_ids))
-                } else {None}
+                    if repeated {
+                        auto_favorite = Some(ack.clip_id as u64);
+                    } else {
+                        s.previous_copy = candidate.map(|c| c.committed(ack.clip_id));
+                    }
+                    s.counters.persisted += 1;
+                    s.history_revision += 1;
+                    Some((s.history_revision, ack.pruned_ids))
+                } else {
+                    None
+                }
             }
             // A protected or oversized history cannot be fixed by retrying this
             // capture. Report the refusal without wedging the durable-write queue.
-            Err(e) if e.code==ErrorCode::CapacityExceeded && s.retention_enabled=>{
-                s.counters.overloaded+=1;
-                s.admission=Admission::Overloaded;
-                s.notice=Some(Notice::HistoryCapacity);
+            Err(e) if e.code == ErrorCode::CapacityExceeded && s.retention_enabled => {
+                s.counters.overloaded += 1;
+                s.admission = Admission::Overloaded;
+                s.notice = Some(Notice::HistoryCapacity);
                 None
             }
             Err(_)=>{
@@ -622,7 +632,9 @@ impl HostRuntime {
                 return Ok(runtime);
             }
         }
-        if pending_history { return Ok(runtime); }
+        if pending_history {
+            return Ok(runtime);
+        }
         runtime.restore_capture_at_startup(startup_deadline, |startup| {
             let (tx, rx) = mpsc::sync_channel(1);
             runtime.queries.try_send(Query::VerifyStartupCapture(startup.clone(), tx)).ok()?;
@@ -802,7 +814,8 @@ impl HostRuntime {
         if self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).stopping{return Err(ContractError::new(ErrorCode::Busy,"runtime is stopping"));}
         let deadline = Instant::now() + Duration::from_secs(5);
         let (tx, rx) = mpsc::sync_channel(1);
-        self.queries.try_send(Query::List(request, filters, deadline, tx))
+        self.queries
+            .try_send(Query::List(request, filters, deadline, tx))
             .map_err(|_| ContractError::new(ErrorCode::Busy, "history query queue is full"))?;
         self.shared.wake.notify_all();
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))

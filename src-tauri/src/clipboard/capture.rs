@@ -37,10 +37,14 @@ pub struct Owner {
 impl Owner {
     pub(crate) fn known(&self) -> bool {
         self.pid.is_some_and(|pid| pid != 0)
-            && self.hwnd.as_ref().is_some_and(|hwnd|
-                hwnd.parse::<usize>().is_ok_and(|n| n != 0 && n.to_string() == *hwnd))
-            && self.process.as_deref().is_some_and(|path|
-                crate::contracts::normalize_windows_exe_path(path).is_ok())
+            && self.hwnd.as_ref().is_some_and(|hwnd| {
+                hwnd.parse::<usize>()
+                    .is_ok_and(|n| n != 0 && n.to_string() == *hwnd)
+            })
+            && self
+                .process
+                .as_deref()
+                .is_some_and(|path| crate::contracts::normalize_windows_exe_path(path).is_ok())
     }
 }
 
@@ -146,7 +150,10 @@ pub fn capture_request(request: &WorkerMessage, api: &mut impl ClipboardApi, clo
                 Err(CaptureReason::SequenceChanged)
             } else {
                 if fallback.sequence != response.sequence_locked {
-                    fallback = ImageFallback { sequence: response.sequence_locked, ..Default::default() };
+                    fallback = ImageFallback {
+                        sequence: response.sequence_locked,
+                        ..Default::default()
+                    };
                 }
                 read_locked(api, &mut response, fallback.index)
             };
@@ -194,11 +201,14 @@ pub fn capture_request(request: &WorkerMessage, api: &mut impl ClipboardApi, clo
 fn read_locked(api: &mut impl ClipboardApi, response: &mut CaptureResponse, first_image: usize) -> Result<PendingCapture, CaptureReason> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let formats = api.formats()?;
-    if formats.len() > MAX_FORMATS || formats.iter().any(|(id, name)| {
-        name.is_empty() || name.chars().count() > 256
-            || (*id == 8) != (name == "CF_DIB")
-            || (*id == 17) != (name == "CF_DIBV5")
-    }) {
+    if formats.len() > MAX_FORMATS
+        || formats.iter().any(|(id, name)| {
+            name.is_empty()
+                || name.chars().count() > 256
+                || (*id == 8) != (name == "CF_DIB")
+                || (*id == 17) != (name == "CF_DIBV5")
+        })
+    {
         return Err(CaptureReason::ReadFailed);
     }
     let find = |name: &str| formats.iter().find(|(_,n)| n == name).map(|(id,_)| *id);
@@ -221,13 +231,20 @@ fn read_locked(api: &mut impl ClipboardApi, response: &mut CaptureResponse, firs
     // Windows can offer several renderings of one image. Request exactly one:
     // even reading an alternate format can invoke a delayed renderer.
     let mut pending = PendingCapture::default();
-    let mut images = ["PNG", "CF_DIBV5", "CF_DIB"].into_iter().enumerate()
+    let mut images = ["PNG", "CF_DIBV5", "CF_DIB"]
+        .into_iter()
+        .enumerate()
         .skip(first_image)
         .filter_map(|(index, name)| find(name).map(|id| (index, name, id)));
     if let Some((_, name, id)) = images.next() {
-        let limit = if name == "PNG" { MAX_PNG_BYTES } else { crate::png_clip::dib::MAX_DIB_BYTES };
+        let limit = if name == "PNG" {
+            MAX_PNG_BYTES
+        } else {
+            crate::png_clip::dib::MAX_DIB_BYTES
+        };
         pending.image = Some(RawImage {
-            name, data: api.read(id, limit),
+            name,
+            data: api.read(id, limit),
             next: images.next().map(|(index, _, _)| index),
         });
     } else if first_image != 0 {
@@ -242,8 +259,11 @@ fn read_locked(api: &mut impl ClipboardApi, response: &mut CaptureResponse, firs
         } else if !matches!(name.as_str(),EXCLUDE|IGNORE|HISTORY|CLOUD|INTERNAL) {
             // Registered names can impersonate both a standard format and its
             // escaped spelling. Reserve both namespaces for numeric identities.
-            if id >= 0xc000 && (name.starts_with("registered:") || name.starts_with("win32:")
-                || name.starts_with("unsupported:")) {
+            if id >= 0xc000
+                && (name.starts_with("registered:")
+                    || name.starts_with("win32:")
+                    || name.starts_with("unsupported:"))
+            {
                 response.omitted_formats.push(format!("registered:{id}"));
             } else {
                 response.omitted_formats.push(name);
@@ -285,15 +305,24 @@ impl RawImage {
 }
 
 impl PendingCapture {
-    fn finish(mut self, response: &mut CaptureResponse, fallback: &mut ImageFallback) -> Result<(), CaptureReason> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        if response.result == CaptureResult::Ignored { return Ok(()); }
+    fn finish(
+        mut self,
+        response: &mut CaptureResponse,
+        fallback: &mut ImageFallback,
+    ) -> Result<(), CaptureReason> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        if response.result == CaptureResult::Ignored {
+            return Ok(());
+        }
         if let Some(image) = self.image {
             use crate::png_clip::dib::Conversion;
             let next = image.next;
             let name = image.name;
             match image.into_png() {
-                Ok(Conversion::Png(data)) => self.payloads.push(Payload { format_name: "PNG".into(), data }),
+                Ok(Conversion::Png(data)) => self.payloads.push(Payload {
+                    format_name: "PNG".into(),
+                    data,
+                }),
                 outcome => {
                     let failure = outcome.err();
                     fallback.damaged |= failure.is_some();
@@ -301,7 +330,9 @@ impl PendingCapture {
                         fallback.index = index;
                         return Err(failure.unwrap_or(CaptureReason::InvalidPayload));
                     }
-                    if fallback.damaged { return Err(failure.unwrap_or(CaptureReason::InvalidPayload)); }
+                    if fallback.damaged {
+                        return Err(failure.unwrap_or(CaptureReason::InvalidPayload));
+                    }
                     response.omitted_formats.push(format!("unsupported:{name}"));
                 }
             }
@@ -312,8 +343,14 @@ impl PendingCapture {
             return Ok(());
         }
         validate_payloads(&self.payloads)?;
-        response.formats = self.payloads.into_iter()
-            .map(|p| WireFormat { name: p.format_name, data: STANDARD.encode(p.data) }).collect();
+        response.formats = self
+            .payloads
+            .into_iter()
+            .map(|p| WireFormat {
+                name: p.format_name,
+                data: STANDARD.encode(p.data),
+            })
+            .collect();
         response.result = CaptureResult::Captured;
         response.reason = None;
         Ok(())

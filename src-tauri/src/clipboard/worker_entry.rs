@@ -14,17 +14,24 @@ fn dispatch(
     api: &mut impl super::capture::ClipboardApi,
     clock: &mut impl WorkerClock,
 ) -> Result<super::capture::CaptureResponse, &'static str> {
-    if bytes.len() > crate::contracts::WORKER_REQUEST_MAX_BYTES { return Err("worker request exceeds limit"); }
+    if bytes.len() > crate::contracts::WORKER_REQUEST_MAX_BYTES {
+        return Err("worker request exceeds limit");
+    }
     let body = std::str::from_utf8(bytes).map_err(|_| "invalid worker request")?;
     if let Ok(request) = parse_worker_message_json(body) {
         return Ok(capture_request(&request, api, clock));
     }
-    let request = super::protocol::TemplateRequest::parse(body).map_err(|_| "invalid worker request")?;
+    let request =
+        super::protocol::TemplateRequest::parse(body).map_err(|_| "invalid worker request")?;
     let now = clock.shared_ms().ok_or("worker clock unavailable")?;
     if request.deadline_ms.saturating_sub(now) > super::capture::DEADLINE_MS {
         return Err("invalid template budget");
     }
-    Ok(super::capture::template::capture_template(&request, api, || clock.shared_ms()))
+    Ok(super::capture::template::capture_template(
+        &request,
+        api,
+        || clock.shared_ms(),
+    ))
 }
 
 struct MonotonicClock(std::time::Instant);

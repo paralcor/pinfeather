@@ -1,5 +1,5 @@
 //! Only synthetic handles and memory SQLite. The unit under test is the host queue.
-#[path="delivery_tests.rs"]
+#[path = "delivery_tests.rs"]
 mod delivery_tests;
 use super::*;
 use crate::clipboard::{capture::*,origin::Classification,protocol::WorkerMessage};
@@ -925,8 +925,11 @@ fn png_copy_reports_partial_write_and_releases_untransferred_dib() {
         let png = crate::png_clip::sample_png(2, 1);
         let f = fixture(vec![png_wire(&png)]);
         f.control.fail.store(step, Ordering::Release);
-        assert_outcome(f.runtime.copy_clip(request(), WriteFormat::Png).unwrap(),
-            CopyOutcome::Unknown, Some(ErrorCode::InjectionFailed));
+        assert_outcome(
+            f.runtime.copy_clip(request(), WriteFormat::Png).unwrap(),
+            CopyOutcome::Unknown,
+            Some(ErrorCode::InjectionFailed),
+        );
         let written = f.control.written.lock().unwrap();
         assert_eq!(written.transferred.len(), 4);
         assert_eq!(written.transferred[3].1, png);

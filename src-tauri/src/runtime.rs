@@ -38,18 +38,18 @@ pub(crate) enum ApplicationSkip {UnknownOwner,ExcludedOwner}
 pub struct Counters {pub observed:u64,pub captured:u64,pub persisted:u64,pub ignored:u64,pub superseded:u64,pub failed:u64,pub overloaded:u64,pub cancelled:u64}
 #[derive(Debug,Clone)]
 pub struct CaptureTicket {
-    pub message:WorkerMessage,
-    pub sequence:u32,
-    pub observed_at_ms:u64,
+    pub message: WorkerMessage,
+    pub sequence: u32,
+    pub observed_at_ms: u64,
     // begin_current may update sequence when an observation was superseded.
-    pub(crate) observed_sequence:u32,
-    pub(crate) notification:u64,
+    pub(crate) observed_sequence: u32,
+    pub(crate) notification: u64,
 }
 pub struct QueuedSnapshot {
-    pub ticket:CaptureTicket,
-    pub snapshot:ValidatedSnapshot,
-    pub captured_at_ms:i64,
-    pub(crate) favorite_on_retry:bool,
+    pub ticket: CaptureTicket,
+    pub snapshot: ValidatedSnapshot,
+    pub captured_at_ms: i64,
+    pub(crate) favorite_on_retry: bool,
 }
 pub struct CaptureState {
     pub admission:Admission,pub counters:Counters,pub epoch:i64,pub notice:Option<Notice>,
@@ -84,8 +84,11 @@ impl CaptureState {
 
     pub(crate) fn capture_capacity_notice(&self) -> Option<Notice> {
         let (items, bytes) = self.queue_usage();
-        if !self.retention_enabled && (self.history.items + items as i64 >= crate::contracts::MAX_HISTORY_ITEMS as i64 ||
-            self.history.payload_bytes + bytes as i64 >= crate::contracts::MAX_HISTORY_PAYLOAD_BYTES as i64) {
+        if !self.retention_enabled
+            && (self.history.items + items as i64 >= crate::contracts::MAX_HISTORY_ITEMS as i64
+                || self.history.payload_bytes + bytes as i64
+                    >= crate::contracts::MAX_HISTORY_PAYLOAD_BYTES as i64)
+        {
             Some(Notice::HistoryCapacity)
         } else if items >= MAX_QUEUE_ITEMS as usize || bytes >= MAX_QUEUE_BYTES {
             Some(Notice::SnapshotQueueFull)
@@ -261,14 +264,23 @@ impl CapturePipeline {
         self.worker.set_close_control(self.closing.clone());
         if self.worker.state()==crate::clipboard::worker::WorkerState::FailedPaused{return Err(crate::contracts::ContractError::new(crate::contracts::ErrorCode::CleanupFailed,"worker resources are still in use"));}Ok(())
     }
-    pub(crate) fn template_snapshot(&mut self,request:&WorkerMessage,sequence:u32,owner:&crate::clipboard::capture::Owner,deadline:std::time::Instant)
-        ->crate::contracts::ContractResult<crate::clipboard::protocol::ValidatedSnapshot>{
-        let result=self.worker.capture_template(request,sequence,owner,deadline);
-        if self.worker.state()==crate::clipboard::worker::WorkerState::FailedPaused {
-            let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
-            state.worker_service="failed".into();
-            state.notice=Some(Notice::WorkerFailed);
-            if state.user_enabled {state.admission=Admission::Failed;}
+    pub(crate) fn template_snapshot(
+        &mut self,
+        request: &WorkerMessage,
+        sequence: u32,
+        owner: &crate::clipboard::capture::Owner,
+        deadline: std::time::Instant,
+    ) -> crate::contracts::ContractResult<crate::clipboard::protocol::ValidatedSnapshot> {
+        let result = self
+            .worker
+            .capture_template(request, sequence, owner, deadline);
+        if self.worker.state() == crate::clipboard::worker::WorkerState::FailedPaused {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.worker_service = "failed".into();
+            state.notice = Some(Notice::WorkerFailed);
+            if state.user_enabled {
+                state.admission = Admission::Failed;
+            }
         }
         result
     }

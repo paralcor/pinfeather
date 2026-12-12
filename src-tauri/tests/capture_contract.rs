@@ -245,7 +245,9 @@ fn dib_snapshot_keeps_mixed_text_and_exposes_only_canonical_png() {
     assert_eq!(decoded.payloads[0], text("same"));
     assert_eq!(decoded.payloads[1].format_name, "PNG");
     let data = &decoded.payloads[1].data;
-    let mut png = png::Decoder::new(std::io::Cursor::new(data)).read_info().unwrap();
+    let mut png = png::Decoder::new(std::io::Cursor::new(data))
+        .read_info()
+        .unwrap();
     let mut pixels = [0; 8];
     let image = png.next_frame(&mut pixels).unwrap();
     assert_eq!((image.width, image.height), (1, 2));
@@ -257,7 +259,11 @@ fn dib_snapshot_keeps_mixed_text_and_exposes_only_canonical_png() {
 fn dib_windows_ids_are_fixed_not_registered_names() {
     use pinfeather_lib::clipboard::windows::RegisteredFormats;
     let mut index = 0xc000;
-    let ids = RegisteredFormats::register(|_| { index += 1; index }).unwrap();
+    let ids = RegisteredFormats::register(|_| {
+        index += 1;
+        index
+    })
+    .unwrap();
     for (id, name) in [(8, "CF_DIB"), (17, "CF_DIBV5")] {
         assert_eq!(ids.canonical_name(id), Some(name));
         assert_eq!(ids.id_for(name), Some(id));
@@ -275,7 +281,9 @@ fn dibv5() -> Vec<u8> {
     bytes[16] = 3;
     bytes[20] = 8;
     // Standard BGRA masks, explicit alpha, sRGB, top down.
-    for i in [42, 45, 48, 55] { bytes[i] = 255; }
+    for i in [42, 45, 48, 55] {
+        bytes[i] = 255;
+    }
     bytes[56..60].copy_from_slice(&0x73524742u32.to_le_bytes());
     bytes.extend_from_slice(&[3, 2, 1, 0, 6, 5, 4, 127]);
     bytes
@@ -284,7 +292,11 @@ fn dibv5() -> Vec<u8> {
 fn dib_png(snapshot: &CaptureResponse) -> Vec<u8> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     assert_eq!(snapshot.result, CaptureResult::Captured);
-    let images = snapshot.formats.iter().filter(|f| f.name == "PNG").collect::<Vec<_>>();
+    let images = snapshot
+        .formats
+        .iter()
+        .filter(|f| f.name == "PNG")
+        .collect::<Vec<_>>();
     assert_eq!(images.len(), 1);
     STANDARD.decode(&images[0].data).unwrap()
 }
@@ -292,10 +304,15 @@ fn dib_png(snapshot: &CaptureResponse) -> Vec<u8> {
 #[test]
 fn dib_selection_prefers_valid_png_then_v5_and_retries_invalid_images_safely() {
     let mut api = Api::new();
-    api.formats = vec![(8, "CF_DIB".into(), Ok(dib24())), (17, "CF_DIBV5".into(), Ok(dibv5()))];
+    api.formats = vec![
+        (8, "CF_DIB".into(), Ok(dib24())),
+        (17, "CF_DIBV5".into(), Ok(dibv5())),
+    ];
     let v5 = dib_png(&run(&mut api));
     assert_eq!(api.reads, [17]);
-    let mut png = png::Decoder::new(std::io::Cursor::new(&v5)).read_info().unwrap();
+    let mut png = png::Decoder::new(std::io::Cursor::new(&v5))
+        .read_info()
+        .unwrap();
     let mut pixels = [0; 8];
     png.next_frame(&mut pixels).unwrap();
     assert_eq!(pixels, [1, 2, 3, 0, 4, 5, 6, 127]);
@@ -340,25 +357,55 @@ fn dib_rejects_bad_layouts_before_returning_any_image() {
     let mut api = Api::new();
     api.formats = vec![(17, "CF_DIBV5".into(), Ok(dibv5()))];
     for (offset, bad) in [
-        (0, 108), (4, 0), (4, 8193), (4, u32::MAX), (8, 0), (8, 1 << 31),
-        (12, 32 << 16 | 2), (12, 16 << 16 | 1), (16, 4), (20, 7), (32, 2),
-        (40, 0), (40, 0xff00), (48, 0xee), (52, 0xff), (56, 0x4c494e4b),
-        (56, 0x4d424544), (108, 3), (112, 124), (116, 4), (120, 1),
+        (0, 108),
+        (4, 0),
+        (4, 8193),
+        (4, u32::MAX),
+        (8, 0),
+        (8, 1 << 31),
+        (12, 32 << 16 | 2),
+        (12, 16 << 16 | 1),
+        (16, 4),
+        (20, 7),
+        (32, 2),
+        (40, 0),
+        (40, 0xff00),
+        (48, 0xee),
+        (52, 0xff),
+        (56, 0x4c494e4b),
+        (56, 0x4d424544),
+        (108, 3),
+        (112, 124),
+        (116, 4),
+        (120, 1),
     ] {
         let mut bytes = dibv5();
         bytes[offset..offset + 4].copy_from_slice(&bad.to_le_bytes());
         api.formats[0].2 = Ok(bytes);
-        assert_eq!(run(&mut api).reason, Some(CaptureReason::InvalidPayload), "offset {offset}, {bad}");
+        assert_eq!(
+            run(&mut api).reason,
+            Some(CaptureReason::InvalidPayload),
+            "offset {offset}, {bad}"
+        );
     }
     for end in 0..dibv5().len() {
         api.formats[0].2 = Ok(dibv5()[..end].to_vec());
-        assert_eq!(run(&mut api).reason, Some(CaptureReason::InvalidPayload), "size {end}");
+        assert_eq!(
+            run(&mut api).reason,
+            Some(CaptureReason::InvalidPayload),
+            "size {end}"
+        );
     }
 }
 
 #[test]
 fn dib_rejects_numeric_and_named_format_mismatches() {
-    for (id, name) in [(0xc005, "CF_DIB"), (0xc006, "CF_DIBV5"), (8, "PNG"), (17, "CF_DIB")] {
+    for (id, name) in [
+        (0xc005, "CF_DIB"),
+        (0xc006, "CF_DIBV5"),
+        (8, "PNG"),
+        (17, "CF_DIB"),
+    ] {
         let mut api = Api::new();
         api.formats.push((id, name.into(), Ok(dib24())));
         assert_eq!(run(&mut api).reason, Some(CaptureReason::ReadFailed));
@@ -390,7 +437,9 @@ fn check_dib_pixel(bytes: Vec<u8>, expected: [u8; 4]) {
     assert_eq!(snapshot.formats.len(), 2);
     assert_eq!(snapshot.formats[0].name, "CF_UNICODETEXT");
     let image = dib_png(&snapshot);
-    let mut png = png::Decoder::new(std::io::Cursor::new(image)).read_info().unwrap();
+    let mut png = png::Decoder::new(std::io::Cursor::new(image))
+        .read_info()
+        .unwrap();
     let mut pixels = [0; 16];
     png.next_frame(&mut pixels).unwrap();
     assert_eq!(&pixels[..4], &expected);
@@ -421,7 +470,9 @@ fn dib_palette_and_16_bit_preserve_mixed_text_and_normalized_png() {
         let mut bytes = dib24()[..40].to_vec();
         bytes[8] = 1;
         bytes[14] = 16;
-        if !masks.is_empty() { bytes[16] = 3; }
+        if !masks.is_empty() {
+            bytes[16] = 3;
+        }
         bytes.extend(masks.into_iter().flat_map(u32::to_le_bytes));
         bytes.extend_from_slice(&pixel.to_le_bytes());
         bytes.extend_from_slice(&[0xff, 0xff]);
@@ -435,7 +486,13 @@ fn dib_invalid_palette_size_index_and_padding_cannot_bypass_rejection() {
     let good = indexed_dib(8, 2, 1);
     let mut oversized = good.clone();
     oversized[32..36].copy_from_slice(&257u32.to_le_bytes());
-    for bad in [oversized, good[..47].to_vec(), good[..51].to_vec(), indexed_dib(8, 2, 2), indexed_dib(4, 2, 0x20)] {
+    for bad in [
+        oversized,
+        good[..47].to_vec(),
+        good[..51].to_vec(),
+        indexed_dib(8, 2, 2),
+        indexed_dib(4, 2, 0x20),
+    ] {
         api.formats.truncate(1);
         api.formats.push((8, "CF_DIB".into(), Ok(bad)));
         let snapshot = run(&mut api);
@@ -453,7 +510,9 @@ fn dib_v5_rgb_observes_explicit_alpha_but_not_plain_reserved_bytes() {
         let mut api = Api::new();
         api.formats.push((17, "CF_DIBV5".into(), Ok(bytes)));
         let image = dib_png(&run(&mut api));
-        let mut png = png::Decoder::new(std::io::Cursor::new(image)).read_info().unwrap();
+        let mut png = png::Decoder::new(std::io::Cursor::new(image))
+            .read_info()
+            .unwrap();
         let mut pixels = [0; 8];
         png.next_frame(&mut pixels).unwrap();
         assert_eq!([pixels[3], pixels[7]], expected);
@@ -466,9 +525,14 @@ fn dib_escaped_registered_names_cannot_collide_on_the_wire() {
     let mut api = Api::new();
     // A registered "CF_DIB" is escaped by WindowsClipboard::formats. Its
     // escaped spelling and the numeric placeholder may also be registered.
-    for (id, name) in [(0xc001, "registered:CF_DIB"), (0xc002, "registered:CF_DIB"),
-        (0xc003, "registered:49153"), (0xc004, "win32:8")] {
-        api.formats.push((id, name.into(), Err(CaptureReason::ReadFailed)));
+    for (id, name) in [
+        (0xc001, "registered:CF_DIB"),
+        (0xc002, "registered:CF_DIB"),
+        (0xc003, "registered:49153"),
+        (0xc004, "win32:8"),
+    ] {
+        api.formats
+            .push((id, name.into(), Err(CaptureReason::ReadFailed)));
     }
     let response = run(&mut api);
     assert_eq!(api.reads, [13]);
@@ -482,7 +546,10 @@ fn dib_uncommon_valid_masks_omit_only_the_image_but_cannot_hide_damage() {
     use pinfeather_lib::clipboard::protocol::decode_snapshot;
     let mut bytes = dibv5();
     // Contiguous 10:10:10 RGB and 2-bit alpha. The preview doesn't decode this layout.
-    for (i, mask) in [0x3ff00000u32, 0x000ffc00, 0x000003ff, 0xc0000000].into_iter().enumerate() {
+    for (i, mask) in [0x3ff00000u32, 0x000ffc00, 0x000003ff, 0xc0000000]
+        .into_iter()
+        .enumerate()
+    {
         bytes[40 + i * 4..44 + i * 4].copy_from_slice(&mask.to_le_bytes());
     }
     let mut api = Api::new();
@@ -535,15 +602,24 @@ fn dib_true_color_optimization_table_precedes_pixels_and_follows_masks() {
             bytes[32] = 2;
             bytes[36] = 1;
             for (i, mask) in masks.iter().enumerate() {
-                if header == 40 { bytes.extend_from_slice(&mask.to_le_bytes()); }
-                else { bytes[40 + 4 * i..44 + 4 * i].copy_from_slice(&mask.to_le_bytes()); }
+                if header == 40 {
+                    bytes.extend_from_slice(&mask.to_le_bytes());
+                } else {
+                    bytes[40 + 4 * i..44 + 4 * i].copy_from_slice(&mask.to_le_bytes());
+                }
             }
             // A blue then a green RGBQUAD. The actual pixel is red.
             bytes.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0]);
             bytes.extend_from_slice(&pixel);
             check_dib_pixel(bytes.clone(), [255, 0, 0, 255]);
-            for (used, important, trim) in [(2u32, 1u32, 1), (2, 1, 5), (3, 1, 0),
-                (2, 3, 0), (u32::MAX, 0, 0), (0x40000000, 0, 0)] {
+            for (used, important, trim) in [
+                (2u32, 1u32, 1),
+                (2, 1, 5),
+                (3, 1, 0),
+                (2, 3, 0),
+                (u32::MAX, 0, 0),
+                (0x40000000, 0, 0),
+            ] {
                 let mut bad = bytes[..bytes.len() - trim].to_vec();
                 bad[32..36].copy_from_slice(&used.to_le_bytes());
                 bad[36..40].copy_from_slice(&important.to_le_bytes());

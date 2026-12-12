@@ -364,7 +364,11 @@ impl WorkerSupervisor {
         expected_owner: &super::capture::Owner,
         deadline: Instant,
     ) -> ContractResult<super::protocol::ValidatedSnapshot> {
-        if !self.config.snapshot { return Err(ContractError::protocol_error("control fixture cannot capture")); }
+        if !self.config.snapshot {
+            return Err(ContractError::protocol_error(
+                "control fixture cannot capture",
+            ));
+        }
         // Check maximum encoded width before a spawn. The actual deadline
         // replaces this placeholder after hello and any necessary rebuild.
         let template = TemplateRequest::new(request, expected_sequence, expected_owner, u64::MAX)?;
@@ -467,7 +471,9 @@ impl WorkerSupervisor {
                     }
                     match self.evaluate_frame(request, &bytes, deadline) {
                         FrameOutcome::Accepted(ack) => {
-                            if let (Some((template, _)), WorkerReply::Snapshot(snapshot)) = (&template, &ack) {
+                            if let (Some((template, _)), WorkerReply::Snapshot(snapshot)) =
+                                (&template, &ack)
+                            {
                                 if let Err(err) = template.check_reply(snapshot) {
                                     return Err(self.fail_request(request, err, false));
                                 }
@@ -493,8 +499,9 @@ impl WorkerSupervisor {
                                 self.state=self.state_after_reap();
                             }
                             // A template preview neither trips nor clears the ordinary capture pause.
-                            if ordinary && (matches!(&ack, WorkerReply::Ack(_))
-                                || matches!(&ack, WorkerReply::Snapshot(s)
+                            if ordinary
+                                && (matches!(&ack, WorkerReply::Ack(_))
+                                    || matches!(&ack, WorkerReply::Snapshot(s)
                                     if s.response.result == super::capture::CaptureResult::Captured))
                             {
                                 self.consecutive_timeouts = 0;
@@ -988,9 +995,15 @@ mod r3_spawn_tests {
     }
 
     fn template_input() -> (WorkerMessage, crate::clipboard::capture::Owner) {
-        let request = WorkerMessage { version: 1, capture_id: "deadline".into(), policy_epoch: 7 };
+        let request = WorkerMessage {
+            version: 1,
+            capture_id: "deadline".into(),
+            policy_epoch: 7,
+        };
         let source = crate::clipboard::capture::Owner {
-            hwnd: Some("11".into()), pid: Some(22), process: Some(r"C:\Tools\copy.exe".into()),
+            hwnd: Some("11".into()),
+            pid: Some(22),
+            process: Some(r"C:\Tools\copy.exe".into()),
         };
         (request, source)
     }
@@ -1007,7 +1020,9 @@ mod r3_spawn_tests {
                 owner.worker.as_mut().unwrap().frames = frames;
             }
             for left in [Duration::ZERO, Duration::from_micros(500)] {
-                let err = owner.capture_template(&request, 9, &source, Instant::now() + left).unwrap_err();
+                let err = owner
+                    .capture_template(&request, 9, &source, Instant::now() + left)
+                    .unwrap_err();
                 assert!(effects.writes.lock().unwrap().is_empty());
                 assert_eq!(effects.spawns.load(Ordering::SeqCst), usize::from(warm));
                 assert_eq!(err.code, ErrorCode::Timeout);
@@ -1039,11 +1054,16 @@ mod r3_spawn_tests {
             }
             effects.hello_frame.store(false, Ordering::Release);
             let deadline = Instant::now() + Duration::from_millis(50);
-            let err = owner.capture_template(&request, 9, &source, deadline).unwrap_err();
+            let err = owner
+                .capture_template(&request, 9, &source, deadline)
+                .unwrap_err();
             assert_eq!(err.code, ErrorCode::Timeout);
             assert!(Instant::now() < deadline + Duration::from_millis(500));
             assert!(effects.writes.lock().unwrap().is_empty());
-            assert_eq!(effects.spawns.load(Ordering::SeqCst), 1 + usize::from(replacing));
+            assert_eq!(
+                effects.spawns.load(Ordering::SeqCst),
+                1 + usize::from(replacing)
+            );
             assert_eq!(owner.consecutive_timeouts, 0);
             assert_eq!(owner.state(), WorkerState::Ready);
         }
@@ -1061,7 +1081,9 @@ mod r3_spawn_tests {
         use crate::clipboard::{capture::template::shared_now_ms, protocol::split_request_frame};
         let deadline = Instant::now() + Duration::from_millis(100);
         let started_ms = shared_now_ms().unwrap();
-        let err = owner.capture_template(&request, 9, &source, deadline).unwrap_err();
+        let err = owner
+            .capture_template(&request, 9, &source, deadline)
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::Timeout);
         let writes = effects.writes.lock().unwrap();
         assert_eq!(writes.len(), 1);

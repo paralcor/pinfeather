@@ -126,7 +126,13 @@ fn sql_error(error: rusqlite::Error) -> ContractError {
 }
 
 #[derive(PartialEq, Eq)]
-enum SchemaState { Empty, V1, V2, V3, Current }
+enum SchemaState {
+    Empty,
+    V1,
+    V2,
+    V3,
+    Current,
+}
 
 fn check_database(conn: &Connection) -> ContractResult<SchemaState> {
     check_database_for(conn, false)
@@ -166,7 +172,10 @@ fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<Sche
     if state == SchemaState::Current {
         expected.push(("clip_tags".to_string(), tags::TAGS_SQL.to_string()));
         expected.push(("clip_tags_name".to_string(), tags::INDEX_SQL.to_string()));
-        expected.push(("retention".to_string(), retention::RETENTION_SQL.to_string()));
+        expected.push((
+            "retention".to_string(),
+            retention::RETENTION_SQL.to_string(),
+        ));
     }
     expected.sort_unstable();
     if schema != expected { return Err(unavailable()); }
@@ -238,7 +247,11 @@ fn text_statement(conn: &Connection, by_id: bool) -> ContractResult<rusqlite::St
     history_statement(conn, by_id, false)
 }
 
-fn history_statement(conn: &Connection, by_id: bool, metadata: bool) -> ContractResult<rusqlite::Statement<'_>> {
+fn history_statement(
+    conn: &Connection,
+    by_id: bool,
+    metadata: bool,
+) -> ContractResult<rusqlite::Statement<'_>> {
     let filter = if by_id { "WHERE c.id=?1" } else { "" };
     let extra = if metadata {
         // A missing or malformed format makes the aggregate NULL. Check the
@@ -267,42 +280,73 @@ fn checked_row<'a>(row: &'a rusqlite::Row<'_>) -> ContractResult<Option<CheckedT
 // Mirror the worker's metadata bounds without reinterpreting historical
 // omitted names according to the formats supported by the current worker.
 fn valid_metadata(
-    capture_id: &str, captured_at_ms: i64, process: Option<&str>, owner: bool, omitted: &[String],
+    capture_id: &str,
+    captured_at_ms: i64,
+    process: Option<&str>,
+    owner: bool,
+    omitted: &[String],
 ) -> bool {
-    !capture_id.is_empty() && capture_id.len() <= 64 && capture_id.bytes().all(|b| b.is_ascii_graphic())
+    !capture_id.is_empty()
+        && capture_id.len() <= 64
+        && capture_id.bytes().all(|b| b.is_ascii_graphic())
         && (0..=JS_SAFE_INTEGER_MAX).contains(&captured_at_ms)
         && owner == process.is_some()
         && process.is_none_or(|p| !p.is_empty() && p.chars().count() <= 1024 && !p.contains('\0'))
         && omitted.len() <= crate::clipboard::capture::MAX_FORMATS
-        && omitted.iter().all(|name| !name.is_empty() && name.chars().count() <= 256)
+        && omitted
+            .iter()
+            .all(|name| !name.is_empty() && name.chars().count() <= 256)
 }
 
 fn check_history_record(row: &rusqlite::Row<'_>) -> ContractResult<i64> {
     checked_row(row)?;
-    let capture = row.get_ref(3).map_err(sql_error)?.as_str().map_err(|_| unavailable())?;
+    let capture = row
+        .get_ref(3)
+        .map_err(sql_error)?
+        .as_str()
+        .map_err(|_| unavailable())?;
     let time = row.get(4).map_err(sql_error)?;
-    let process = row.get_ref(5).map_err(sql_error)?.as_str_or_null().map_err(|_| unavailable())?;
-    let owner = match row.get_ref(6).map_err(sql_error)?.as_str().map_err(|_| unavailable())? {
+    let process = row
+        .get_ref(5)
+        .map_err(sql_error)?
+        .as_str_or_null()
+        .map_err(|_| unavailable())?;
+    let owner = match row
+        .get_ref(6)
+        .map_err(sql_error)?
+        .as_str()
+        .map_err(|_| unavailable())?
+    {
         "owner" => true,
         "unknown" => false,
         _ => return Err(unavailable()),
     };
-    let json = row.get_ref(7).map_err(sql_error)?.as_str().map_err(|_| unavailable())?;
+    let json = row
+        .get_ref(7)
+        .map_err(sql_error)?
+        .as_str()
+        .map_err(|_| unavailable())?;
     // At most 256 names of 256 characters each, even escaped as \uXXXX.
-    if json.len() > crate::contracts::MAX_PAGE_JSON_BYTES { return Err(unavailable()); }
+    if json.len() > crate::contracts::MAX_PAGE_JSON_BYTES {
+        return Err(unavailable());
+    }
     let omitted: Vec<String> = serde_json::from_str(json).map_err(|_| unavailable())?;
     let bytes: i64 = row.get(8).map_err(sql_error)?;
     let actual: i64 = row.get(9).map_err(sql_error)?;
-    if row.get::<_, i64>(10).map_err(sql_error)? <= 0 || bytes != actual
+    if row.get::<_, i64>(10).map_err(sql_error)? <= 0
+        || bytes != actual
         || !(0..=MAX_PAYLOAD_TOTAL_BYTES as i64).contains(&bytes)
-        || !valid_metadata(capture, time, process, owner, &omitted) {
+        || !valid_metadata(capture, time, process, owner, &omitted)
+    {
         return Err(unavailable());
     }
     Ok(bytes)
 }
 
 fn check_history_records(conn: &Connection, targets: Option<&[i64]>) -> ContractResult<()> {
-    if targets.is_some_and(<[i64]>::is_empty) { return Ok(()); }
+    if targets.is_some_and(<[i64]>::is_empty) {
+        return Ok(());
+    }
     let mut statement = history_statement(conn, targets.is_some(), true)?;
     if let Some(ids) = targets {
         for id in ids {
@@ -423,7 +467,9 @@ fn initialize_or_check(conn: &mut Connection, permit: InitPermit<'_>) -> Contrac
 }
 
 fn initialize_controlled(
-    conn: &mut Connection, permit: InitPermit<'_>, authorize: &dyn Fn() -> bool,
+    conn: &mut Connection,
+    permit: InitPermit<'_>,
+    authorize: &dyn Fn() -> bool,
 ) -> ContractResult<()> {
     search::register(conn)?;
     conn.busy_timeout(Duration::from_millis(250)).map_err(sql_error)?;
@@ -456,7 +502,10 @@ fn initialize_controlled(
     if matches!(state, SchemaState::Empty | SchemaState::V1) {
         tx.execute_batch(FAVORITES_SQL).map_err(sql_error)?;
     }
-    if matches!(state, SchemaState::Empty | SchemaState::V1 | SchemaState::V2) {
+    if matches!(
+        state,
+        SchemaState::Empty | SchemaState::V1 | SchemaState::V2
+    ) {
         library::initialize(&tx)?;
     }
     if state != SchemaState::Current {
@@ -465,7 +514,9 @@ fn initialize_controlled(
         retention::initialize(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(sql_error)?;
         // An existing database may still be upgrading as the user exits.
-        if state != SchemaState::Empty && !authorize() { return Err(unavailable()); }
+        if state != SchemaState::Empty && !authorize() {
+            return Err(unavailable());
+        }
     }
     tx.commit().map_err(sql_error)
 }
@@ -478,7 +529,14 @@ fn publish_restored(staged: &Path, target: &Path) -> ContractResult<()> {
     let destination: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
     // Both paths live in the same new directory. Omit REPLACE_EXISTING so a
     // competing creator can never lose its file between validation and rename.
-    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
         return Err(unavailable());
     }
     Ok(())
@@ -537,7 +595,9 @@ impl Store {
     }
 
     pub(crate) fn open_controlled(
-        path: &Path, checking: impl FnOnce() -> ContractResult<()>, authorize: &dyn Fn() -> bool,
+        path: &Path,
+        checking: impl FnOnce() -> ContractResult<()>,
+        authorize: &dyn Fn() -> bool,
     ) -> ContractResult<Self> {
         if !path.is_absolute() { return Err(ContractError::invalid_input("history path must be absolute")); }
         let permit = match std::fs::metadata(path) {
@@ -586,14 +646,24 @@ impl Store {
     }
 
     fn from_connection(conn: Connection) -> Self {
-        Self { conn, pending_retention: None, _owner: PhantomData, #[cfg(test)] limits: (MAX_HISTORY_ITEMS as i64, MAX_HISTORY_PAYLOAD_BYTES as i64) }
+        Self {
+            conn,
+            pending_retention: None,
+            _owner: PhantomData,
+            #[cfg(test)]
+            limits: (MAX_HISTORY_ITEMS as i64, MAX_HISTORY_PAYLOAD_BYTES as i64),
+        }
     }
 
     pub fn insert(&mut self, snapshot: &Snapshot) -> ContractResult<InsertResult> {
         self.insert_capture(snapshot, false)
     }
 
-    pub(crate) fn insert_capture(&mut self, snapshot: &Snapshot, favorite: bool) -> ContractResult<InsertResult> {
+    pub(crate) fn insert_capture(
+        &mut self,
+        snapshot: &Snapshot,
+        favorite: bool,
+    ) -> ContractResult<InsertResult> {
         let (text, bytes) = validate_snapshot(snapshot)?;
         let preview = text.as_deref().unwrap_or("").chars().take(MAX_PREVIEW_SCALARS).collect::<String>();
         let omitted = serde_json::to_string(&snapshot.omitted_formats).map_err(|_| unavailable())?;
@@ -607,7 +677,12 @@ impl Store {
         let usage = read_usage(&tx)?;
         if let Some(clip_id) = existing {
             tx.commit().map_err(sql_error)?;
-            return Ok(InsertResult { clip_id, inserted: false, usage, pruned_ids: Vec::new() });
+            return Ok(InsertResult {
+                clip_id,
+                inserted: false,
+                usage,
+                pruned_ids: Vec::new(),
+            });
         }
         let (usage, pruned_ids) = retention::before_insert(&tx, &usage, snapshot.captured_at_ms, bytes)?;
         if usage.items >= limits.0 || usage.payload_bytes.checked_add(bytes).filter(|sum| *sum <= limits.1).is_none() {
@@ -623,12 +698,20 @@ impl Store {
                 params![clip_id,payload.format_name,payload.data.len() as i64,payload.data]).map_err(sql_error)?;
         }
         if favorite {
-            tx.execute("INSERT INTO favorites(clip_id,favorited_at_ms) VALUES(?1,?2)",
-                params![clip_id, snapshot.captured_at_ms]).map_err(sql_error)?;
+            tx.execute(
+                "INSERT INTO favorites(clip_id,favorited_at_ms) VALUES(?1,?2)",
+                params![clip_id, snapshot.captured_at_ms],
+            )
+            .map_err(sql_error)?;
         }
         let usage = read_usage(&tx)?;
         tx.commit().map_err(sql_error)?;
-        Ok(InsertResult { clip_id, inserted: true, usage, pruned_ids })
+        Ok(InsertResult {
+            clip_id,
+            inserted: true,
+            usage,
+            pruned_ids,
+        })
     }
 
     pub fn usage(&self) -> ContractResult<HistoryUsage> { read_usage(&self.conn) }
@@ -810,15 +893,26 @@ impl Store {
         // Never expose a runnable history file with the source's automation
         // still armed, even if migration or validation is interrupted.
         let staged = directory.join("restoring.sqlite3");
-        conn.execute("VACUUM INTO ?1", [staged.to_str().ok_or_else(unavailable)?]).map_err(sql_error)?;
-        let mut restored = Connection::open_with_flags(&staged, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(sql_error)?;
+        conn.execute("VACUUM INTO ?1", [staged.to_str().ok_or_else(unavailable)?])
+            .map_err(sql_error)?;
+        let mut restored = Connection::open_with_flags(&staged, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(sql_error)?;
         initialize_or_check(&mut restored, InitPermit::Denied)?;
-        if restored.execute("UPDATE retention SET enabled=0,double_copy=0 WHERE id=1", []).map_err(sql_error)? != 1 {
+        if restored
+            .execute(
+                "UPDATE retention SET enabled=0,double_copy=0 WHERE id=1",
+                [],
+            )
+            .map_err(sql_error)?
+            != 1
+        {
             return Err(unavailable());
         }
         restored.close().map_err(|(_, error)| sql_error(error))?;
         ensure_no_leftover_sidecars(&staged)?;
-        if preflight(&staged)? != SchemaState::Current { return Err(unavailable()); }
+        if preflight(&staged)? != SchemaState::Current {
+            return Err(unavailable());
+        }
         let target = directory.join("history.sqlite3");
         ensure_no_leftover_sidecars(&target)?;
         publish_restored(&staged, &target)

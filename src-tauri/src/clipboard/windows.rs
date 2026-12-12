@@ -18,7 +18,12 @@ impl RegisteredFormats {
         }
         Ok(Self(formats))
     }
-    pub fn canonical_name(&self,id:u32)->Option<&'static str>{self.0.iter().find(|(key,_)|*key==id).map(|(_,name)|*name)}
+    pub fn canonical_name(&self, id: u32) -> Option<&'static str> {
+        self.0
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map(|(_, name)| *name)
+    }
 }
 
 pub struct WindowsWriter {formats:RegisteredFormats,opened:bool}
@@ -187,7 +192,11 @@ impl WindowsClipboard {
     /// Source preflight only. Never open the clipboard or request a rendering here.
     pub(crate) fn current_owner() -> Owner {
         let owner = Self::query_owner();
-        if owner.known() && owner == Self::query_owner() { owner } else { Owner::default() }
+        if owner.known() && owner == Self::query_owner() {
+            owner
+        } else {
+            Owner::default()
+        }
     }
 
     fn query_owner() -> Owner {
@@ -227,8 +236,10 @@ impl ClipboardApi for WindowsClipboard {
         }
         Ok(())
     }
-    fn owner(&mut self)->Owner {
-        if !self.opened {return Owner::default();}
+    fn owner(&mut self) -> Owner {
+        if !self.opened {
+            return Owner::default();
+        }
         Self::query_owner()
     }
     fn formats(&mut self)->Result<Vec<(u32,String)>,CaptureReason>{

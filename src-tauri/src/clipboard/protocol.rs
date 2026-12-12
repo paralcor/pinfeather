@@ -228,7 +228,9 @@ pub(crate) fn parse_snapshot(body: &[u8], deadline: std::time::Instant) -> Contr
     let omitted_images = r.omitted_formats.iter().filter(|name| name.starts_with("unsupported:"));
     let mut omitted_count = 0;
     for name in omitted_images {
-        if !matches!(name.as_str(), "unsupported:CF_DIB" | "unsupported:CF_DIBV5") { return Err(bad()); }
+        if !matches!(name.as_str(), "unsupported:CF_DIB" | "unsupported:CF_DIBV5") {
+            return Err(bad());
+        }
         omitted_count += 1;
     }
     if omitted_count > 1 || (omitted_count == 1 && r.formats.iter().any(|f| f.name == "PNG")) {
