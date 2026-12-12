@@ -50,6 +50,19 @@ fn previews(result: &ListClipsResult) -> Vec<String> {
 }
 
 #[test]
+fn ascii_folding_is_only_needed_for_queries_with_ascii_letters() {
+    let mut store = Store::open_in_memory().unwrap();
+    let value = "中文AbCÉ 100%_🪶";
+    store.insert(&text_clip("language", 123, value)).unwrap();
+    for query in ["中文", "100%_", "🪶", "É", "中文aB", "cÉ", "ABC"] {
+        assert_eq!(previews(&search(&store, query, 50)), vec![value], "{query}");
+    }
+    for query in ["é", "abcé", "100%a", "文中"] {
+        assert!(search(&store, query, 50).summaries.is_empty(), "{query}");
+    }
+}
+
+#[test]
 fn cn01_short_terms_hit_expected_clip() {
     let mut store = Store::open_in_memory().unwrap();
     store.insert(&text_clip("CN01", 1000, "今天讨论剪贴板项目定位")).unwrap();

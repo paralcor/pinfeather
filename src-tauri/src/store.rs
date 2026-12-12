@@ -442,15 +442,18 @@ impl Store {
         let time=request.cursor.as_ref().map(|c|c.last_captured_at_ms);
         let last=request.cursor.as_ref().map(|c|positive_id_as_i64(&c.last_id)).unwrap_or(0);
         let mut result=ListClipsResult{request_id:request.request_id,normalized_query:request.query.clone(),summaries:vec![],next_cursor:None};
+        // Bundled SQLite lower() only folds ASCII letters. Avoid allocating a
+        // lowercase copy of every row for CJK, emoji and punctuation searches.
+        let fold_ascii = request.query.bytes().any(|b| b.is_ascii_alphabetic());
         let mut statement=tx.prepare("SELECT c.id,c.captured_at_ms,c.preview,c.source_process,c.source_confidence,c.omitted_formats_json,c.payload_bytes,
             (SELECT group_concat(format_name,char(31)) FROM (SELECT format_name FROM payloads WHERE clip_id=c.id ORDER BY format_name)),
             c.text_full IS NOT NULL,
             CASE WHEN lower(substr(c.text_full,1,7))='http://' OR lower(substr(c.text_full,1,8))='https://' THEN c.text_full ELSE NULL END,
             f.clip_id IS NOT NULL
             FROM clips c LEFT JOIN favorites f ON f.clip_id=c.id WHERE c.id<=?1 AND (?2 IS NULL OR c.captured_at_ms<?2 OR (c.captured_at_ms=?2 AND c.id<?3))
-            AND (?5='' OR instr(lower(c.text_full),lower(?5))>0) AND (NOT ?6 OR f.clip_id IS NOT NULL)
+            AND (?5='' OR CASE WHEN ?7 THEN instr(lower(c.text_full),lower(?5)) ELSE instr(c.text_full,?5) END>0) AND (NOT ?6 OR f.clip_id IS NOT NULL)
             ORDER BY c.captured_at_ms DESC,c.id DESC LIMIT ?4").map_err(sql_error)?;
-        let mut rows=statement.query(params![upper,time,last,request.limit+1,request.query,request.favorites_only]).map_err(sql_error)?;
+        let mut rows=statement.query(params![upper,time,last,request.limit+1,request.query,request.favorites_only,fold_ascii]).map_err(sql_error)?;
         while let Some(row)=rows.next().map_err(sql_error)? {
             if result.summaries.len()>=request.limit as usize {break;}
             let id:i64=row.get(0).map_err(sql_error)?;let at:i64=row.get(1).map_err(sql_error)?;
