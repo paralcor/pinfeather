@@ -226,7 +226,9 @@ impl Store {
         if seq <= check_pair(&self.conn, pair)? { return Ok(Received::Duplicate); }
         let packet = wire::decode(&msg.body)?;
         let Some(name) = packet.name else {
-            let item = wire::history(packet, format!("lan-{pair}-{seq}"), now)?;
+            // Replay protection is the transactional watermark, independent
+            // of this local capture identity which persists after revocation.
+            let item = wire::history(packet, uuid::Uuid::new_v4().to_string(), now)?;
             let result = self.insert_with(&item, false, |tx, id| {
                 tx.execute("INSERT INTO lan_received VALUES(?1)", [id]).map_err(sql_error)?;
                 record_incoming(tx, pair, seq)

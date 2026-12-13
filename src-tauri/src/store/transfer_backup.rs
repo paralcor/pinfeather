@@ -152,6 +152,16 @@ fn create(path: &Path) -> ContractResult<std::fs::File> {
     options.open(path).map_err(|_| unavailable())
 }
 
+// Historical receivers embedded the pair and positive, canonical sequence
+// in a UNIQUE identifier. The marker survives revocation, unlike lan_peer.
+fn legacy_received_id(id: &str) -> bool {
+    let Some((pair, seq)) = id.strip_prefix("lan-").and_then(|s| s.split_once('-')) else {
+        return false;
+    };
+    pair.len() == 32 && pair.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && seq.parse::<i64>().is_ok_and(|n| n > 0 && n.to_string() == seq)
+}
+
 fn copy_rows(
     source: &Connection, path: &Path, file: &std::fs::File,
     checkpoint: &dyn Fn() -> ContractResult<()>,
@@ -171,6 +181,8 @@ fn copy_rows(
             tx.execute_batch(sql).map_err(sql_error)?;
         }
     }
+    let mut received = source.prepare("SELECT 1 FROM main.lan_received WHERE clip_id=?1")
+        .map_err(sql_error)?;
     for table in [
         "clips", "payloads", "favorites", "library", "library_png", "clip_tags",
         "retention", "lan_allowed_clip", "lan_allowed_item", "lan_received",
@@ -184,10 +196,19 @@ fn copy_rows(
             checkpoint()?;
             // ValueRef borrows SQLite's current row. No collection or history
             // payload is accumulated across iterations.
-            let values = (0..columns)
+            let mut values = (0..columns)
                 .map(|i| row.get_ref(i).map(rusqlite::types::ToSqlOutput::Borrowed))
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(sql_error)?;
+            // Sanitize before INSERT so the old identifier never reaches
+            // the output pages, capture_id index or journal. Keep clips.id
+            // and every foreign key, local dedup key and modern UUID intact.
+            if table == "clips" && legacy_received_id(row.get_ref("capture_id")
+                .map_err(sql_error)?.as_str().map_err(|_| unavailable())?)
+                && received.exists([row.get::<_, i64>("id").map_err(sql_error)?]).map_err(sql_error)? {
+                let index = row.as_ref().column_index("capture_id").map_err(sql_error)?;
+                values[index] = rusqlite::types::ToSqlOutput::Owned(uuid::Uuid::new_v4().to_string().into());
+            }
             insert.execute(params_from_iter(values)).map_err(sql_error)?;
         }
     }

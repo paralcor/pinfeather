@@ -110,6 +110,106 @@ fn only_visible_text_and_image_cross_the_wire_and_lost_ack_cannot_resurrect_dele
     assert_eq!(receiver.device_queue(A).unwrap().received, 1);
 }
 
+fn receive_root() -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap())
+        .join(format!("received-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
+    path
+}
+
+fn assert_no_pair(path: &std::path::Path) {
+    // Search the complete output, including free pages and SQLite indexes.
+    let raw = std::fs::read(path).unwrap();
+    assert!(!raw.windows(A.len()).any(|window| window == A.as_bytes()), "backup leaked pairing identity");
+}
+
+fn received_id(db: &Store, id: i64) -> String {
+    assert!(db.conn.prepare("SELECT 1 FROM lan_received WHERE clip_id=?1").unwrap().exists([id]).unwrap());
+    assert!(!transfer_policy::clip_allowed(&db.conn, id).unwrap());
+    let record = db.get(id).unwrap().unwrap();
+    assert_eq!(record.text_full.as_deref(), Some("incoming"));
+    record.snapshot.capture_id
+}
+
+#[test]
+fn received_backup_uses_random_local_identity_and_replay_watermark_after_restart() {
+    let root = receive_root();
+    let live = root.join("live.sqlite3");
+    let backup = root.join("backup.sqlite3");
+    let mut sender = paired();
+    sender.insert_local(&snapshot("incoming"), false, true, Some(A)).unwrap();
+    let msg = next(&mut sender);
+    let mut db = Store::open(&live).unwrap();
+    db.bind_device(A).unwrap();
+    let Received::History(row) = db.receive_transfer(A, copy(&msg), 99).unwrap() else { panic!() };
+    let capture = received_id(&db, row.clip_id);
+    db.backup_to(&backup).unwrap();
+    assert_no_pair(&backup);
+    assert_eq!(uuid::Uuid::parse_str(&capture).unwrap().get_version_num(), 4);
+    let mut second = paired();
+    let Received::History(other) = second.receive_transfer(A, copy(&msg), 99).unwrap() else { panic!() };
+    assert_ne!(capture, received_id(&second, other.clip_id));
+    drop(db);
+    let mut reopened = Store::open(&live).unwrap();
+    assert!(matches!(reopened.receive_transfer(A, copy(&msg), 100).unwrap(), Received::Duplicate));
+    assert_eq!(reopened.device_queue(A).unwrap().received, 1);
+    assert_eq!(received_id(&reopened, row.clip_id), capture);
+    reopened.revoke_device(A).unwrap();
+    assert!(reopened.receive_transfer(A, msg, 101).is_err());
+    assert_eq!(received_id(&reopened, row.clip_id), capture);
+
+    let restore = root.join("restore");
+    Store::restore_to_new_directory(&backup, &restore).unwrap();
+    let restored = Store::open(&restore.join("history.sqlite3")).unwrap();
+    assert_eq!(restored.device_pair().unwrap(), None);
+    assert_eq!(received_id(&restored, row.clip_id), capture);
+}
+
+#[test]
+fn received_backup_removes_only_confirmed_legacy_pair_ids_even_after_revocation() {
+    let root = receive_root();
+    let live = root.join("old.sqlite3");
+    let backup = root.join("backup.sqlite3");
+    let mut sender = paired();
+    sender.insert_local(&snapshot("incoming"), false, true, Some(A)).unwrap();
+    let mut db = Store::open(&live).unwrap();
+    db.bind_device(A).unwrap();
+    let mut msg = next(&mut sender);
+    msg.seq = i64::MAX as u64;
+    let Received::History(row) = db.receive_transfer(A, msg, 99).unwrap() else { panic!() };
+    let legacy = format!("lan-{A}-{}", i64::MAX);
+    db.conn.execute("UPDATE clips SET capture_id=?1 WHERE id=?2", params![legacy, row.clip_id]).unwrap();
+    db.set_favorite(row.clip_id, true, 100).unwrap();
+    db.revoke_device(A).unwrap();
+    let local = Snapshot { capture_id: format!("lan-{B}-1"), ..snapshot("local") };
+    let local_id = db.insert_local(&local, false, true, None).unwrap().clip_id;
+    db.backup_to(&backup).unwrap();
+    assert_eq!(received_id(&db, row.clip_id), legacy);
+    drop(db);
+    assert_no_pair(&backup);
+
+    // Restore a raw old database as well as the sanitized logical backup.
+    for (source, name) in [(&live, "raw"), (&backup, "logical")] {
+        let before = std::fs::read(source).unwrap();
+        let target = root.join(name);
+        Store::restore_to_new_directory(source, &target).unwrap();
+        assert_eq!(std::fs::read(source).unwrap(), before);
+        let output = target.join("history.sqlite3");
+        assert_no_pair(&output);
+        let mut restored = Store::open(&output).unwrap();
+        assert_eq!(restored.device_pair().unwrap(), None);
+        let capture = received_id(&restored, row.clip_id);
+        assert_eq!(uuid::Uuid::parse_str(&capture).unwrap().get_version_num(), 4);
+        assert_eq!(restored.get(local_id).unwrap().unwrap().snapshot, local);
+        assert!(transfer_policy::clip_allowed(&restored.conn, local_id).unwrap());
+        assert_eq!(restored.usage().unwrap().favorites, 1);
+        assert!(!restored.insert_local(&local, false, true, None).unwrap().inserted);
+        assert_eq!(restored.usage().unwrap().items, 2);
+        assert_eq!(restored.conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_,String>(0)).unwrap(), "ok");
+        assert!(!restored.conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+    }
+}
+
 fn collection(db: &mut Store) -> library::Library {
     let mut list = library::load(&db.conn).unwrap();
     list.collections.push(library::Collection {
