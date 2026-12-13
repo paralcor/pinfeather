@@ -91,7 +91,7 @@ try {
             $env:CARGO_ENCODED_RUSTFLAGS = $previousEncoded
         }
         $files += Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$target\release\pinfeather-cli.exe")
-        foreach ($asset in @('tools\Start-Preview.cmd', 'PREVIEW.md', 'LICENSE')) {
+        foreach ($asset in @('tools\Start-Preview.cmd', 'PREVIEW.md', 'PRIVACY.md', 'COMPATIBILITY.md', 'CHANGES.md', 'LICENSE')) {
             $files += Get-Item -LiteralPath (Join-Path $repoRoot $asset)
         }
         if ($files | Where-Object { $_ -isnot [IO.FileInfo] -or !$_.Length }) { throw '预览包文件缺失或为空。' }

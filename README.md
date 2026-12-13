@@ -33,13 +33,13 @@ Windows 本地剪贴板历史
 
 ## 试用公开预览候选
 
-**用过旧版预览请先备份。** `Start-Preview.cmd` 会复用原预览目录。首次打开v1 至 v5 库将升级至 v6，旧程序无法再打开升级后的库。请先用旧版备份并退出，保留原目录，按[离线恢复步骤](PREVIEW.md#离线恢复)将备份恢复到新目录。
+**用过旧版预览请先备份。** `Start-Preview.cmd` 会复用原预览目录。首次打开 v1 至 v5 库将升级至 v6，仅支持旧格式的程序无法再打开这个库。请先用旧版备份并退出，保留原目录，按[离线恢复步骤](PREVIEW.md#离线恢复)将备份恢复到新目录。
 
 第一次试用时，将 Windows x64 便携包解压后，双击 `Start-Preview.cmd`。首次使用时主窗暂停收录，数据留在 `%LOCALAPPDATA%\Pinfeather-Preview`。可直接在「集合与模板」新建材料，调整顺序、编辑副本、填写参数，预览后复制或导出。纯文本可导出 Markdown，图文集合可导出内嵌 PNG 的离线 HTML。
 
 只读 CLI 和 MCP 默认关闭。明确授权后，持有临时令牌的本机客户端可读取一个纯文本集合的名称与正文。操作与撤销见[预览指南](PREVIEW.md)，数据与验收范围见[预览设计](rumo_clipboard_handoff/docs/pinfeather_public_preview.md)。
 
-清空历史不会移除集合里的副本。
+清空历史不会移除集合里的副本。试用前请查看[隐私说明](PRIVACY.md)、[兼容性清单](COMPATIBILITY.md)和[版本变更](CHANGES.md)。第一次使用可跟着[图文笔记示例](PREVIEW.md#试做一份图文笔记)操作。
 
 ## 当前状态
 
