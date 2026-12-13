@@ -80,6 +80,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
   }, []);
   useEffect(() => {
     let active = true;
+    const transferAtRequest = lastTransfer.current;
     void Promise.allSettled([requestLibrary({ op: "load" }), shareStatus()]).then(([data, status]) => {
       if (!active) return;
       if (data.status === "fulfilled") {
@@ -95,7 +96,9 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
           setCollectionId(list[0]?.id ?? "");
         }
       } else setError("无法读取集合与模板，请关闭后重新打开。");
-      setShared(status.status === "fulfilled" ? status.value : undefined);
+      if (lastTransfer.current === transferAtRequest) {
+        setShared(status.status === "fulfilled" ? status.value : undefined);
+      }
       setBusy("");
     });
     return () => { active = false; };
@@ -118,7 +121,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
     setMessage("");
     setError("");
   }
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (lastTransfer.current === transferEpoch) return;
     lastTransfer.current = transferEpoch;
     ++visibilityEpoch.current;
@@ -180,9 +183,13 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
   }
   function write(request: LibraryWrite, next?: { collection?: string; template?: string; item?: string }) {
     void run("正在保存…", async () => {
+      const transferAtRequest = lastTransfer.current;
       const saved = await requestLibrary(request).catch(async error => {
         // The host revokes before attempting the write, but may refuse a busy request even earlier.
-        if (shared !== null) setShared(await shareStatus().catch(() => undefined));
+        if (shared !== null && lastTransfer.current === transferAtRequest) {
+          const status = await shareStatus().catch(() => undefined);
+          if (lastTransfer.current === transferAtRequest) setShared(status);
+        }
         throw error;
       });
       setLibrary(saved);
@@ -216,10 +223,12 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
         setConsent(false);
         setShared(undefined);
       }
+      const transferAtRequest = lastTransfer.current;
       const visibleAtRequest = visibilityEpoch.current;
       const result = await deliver(op, {
         revision: library.revision, collection_id: collection.id, template_id: templateId || null, params,
       }, collection.items);
+      if ((op === "preview" || op === "share") && lastTransfer.current !== transferAtRequest) return;
       if (op === "preview") setPreview(result);
       if (op === "copy") setMessage(copied);
       if (op === "export") setMessage("已导出至 " + result.path);
@@ -402,7 +411,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
             </label>)}
           </> : <p className="library-hint">按材料顺序拼接，每两条之间留一个空行。</p>}
           {mixed && <ImageHint />}
-          {template && collection && fields?.dynamic ? <DynamicTemplatePreview items={collection.items}
+          {template && collection && fields?.dynamic ? <DynamicTemplatePreview key={transferEpoch} items={collection.items}
             output={{ revision: library.revision, collection_id: collectionId, template_id: template.id, params }}
             clipboard={fields.clipboard} canPreview={canPreview} copyBusy={copyBusy} disabled={closing || !!busy}
             clearFeedback={resetOutput} finish={outputDynamic} /> : <>

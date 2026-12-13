@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import type { DesktopBridge } from "./lib/desktop";
 import type { ClipSummary, StatusResult } from "./lib/ipc";
+import type { CollectionReceipt } from "./lib/lan";
 import fixtures from "../tests/fixtures/contracts/response_dtos.json";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -798,6 +799,140 @@ it("does not authorize on an invalid preview response", async () => {
   await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
   expect(screen.queryByRole("button", { name: "授权只读访问" })).toBeNull();
   expect(screen.queryByDisplayValue(token)).toBeNull();
+});
+
+const invalidations = [
+  ["confirmed collection", { collection_id: second.id, revision: "5" }],
+  ["unconfirmed import", null],
+] as const;
+
+async function mountReceivingLibrary() {
+  let receive!: (receipt: CollectionReceipt | null) => void;
+  render(<App bridge={{ ...bridge, onLibraryReceived: async cb => { receive = cb; return () => {}; } }} />);
+  await screen.findByText("摘要1");
+  return (receipt: CollectionReceipt | null) => act(() => receive(receipt));
+}
+
+function holdNextReply<T>() {
+  let resolve!: (value: T) => void;
+  invoke.mockImplementationOnce(() => new Promise<T>(finish => { resolve = finish; }));
+  return (value: T) => act(async () => resolve(value));
+}
+
+async function openDynamicOutput() {
+  const dynamic = { ...template, body: "{{@clipboard}}\n{{材料}}\n{{主题}}" };
+  invoke.mockResolvedValueOnce({ ...library, templates: [dynamic] });
+  click("集合与模板");
+  await screen.findByLabelText("当前集合");
+  fill("输出模板", dynamic.id);
+  fill("主题", "保留的参数");
+}
+
+it.each(invalidations)("clears rendered dynamic text and its actions on %s", async (_, event) => {
+  const invalidate = await mountReceivingLibrary();
+  await openDynamicOutput();
+  const dynamic = { ticket: crypto.randomUUID(), text: "先前动态预览的敏感正文" };
+  invoke.mockResolvedValueOnce(dynamic);
+  click("读取当前剪贴板并预览");
+  await screen.findByText(dynamic.text);
+  expect(button("复制结果")).toBeTruthy();
+  expect(button("导出 Markdown")).toBeTruthy();
+
+  invoke.mockResolvedValueOnce({ path: null });
+  invalidate(event);
+  expect(screen.getByText(/原只读授权和交付预览已失效/)).toBeTruthy();
+  expect(screen.queryByText(dynamic.text)).toBeNull();
+  expect(screen.queryByRole("button", { name: "复制结果" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "导出 Markdown" })).toBeNull();
+  expect(screen.getByDisplayValue("保留的参数")).toBeTruthy();
+  expect(invoke).toHaveBeenLastCalledWith("dynamic_template_v1", { request: { op: "discard", ticket: dynamic.ticket } });
+});
+
+it.each(invalidations)("discards a dynamic receipt returned after %s", async (_, event) => {
+  const invalidate = await mountReceivingLibrary();
+  await openDynamicOutput();
+  const dynamic = { ticket: crypto.randomUUID(), text: "迟到的动态敏感正文" };
+  const finish = holdNextReply<typeof dynamic>();
+  click("读取当前剪贴板并预览");
+  expect(screen.getByText("正在生成本地预览…")).toBeTruthy();
+
+  invalidate(event);
+  const clearedPending = screen.queryByText("正在生成本地预览…") === null;
+  invoke.mockResolvedValueOnce({ path: null });
+  await finish(dynamic);
+  expect(screen.queryByText(dynamic.text)).toBeNull();
+  expect(clearedPending).toBe(true);
+  expect(button("读取当前剪贴板并预览").disabled).toBe(false);
+  expect(screen.queryByRole("button", { name: "复制结果" })).toBeNull();
+  expect(invoke).toHaveBeenLastCalledWith("dynamic_template_v1", { request: { op: "discard", ticket: dynamic.ticket } });
+});
+
+it.each(invalidations)("ignores an ordinary delivery preview returned after %s", async (_, event) => {
+  const invalidate = await mountReceivingLibrary();
+  click("集合与模板");
+  await screen.findByLabelText("当前集合");
+  const finish = holdNextReply<typeof result>();
+  click("预览结果");
+  expect(screen.getByText("正在处理…")).toBeTruthy();
+  invalidate(event);
+  await finish({ ...result, text: "迟到的普通预览" });
+  expect(screen.queryByText("迟到的普通预览")).toBeNull();
+  expect(screen.queryByRole("button", { name: "授权只读访问" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "复制结果" })).toBeNull();
+  expect(button("预览结果").disabled).toBe(false);
+});
+
+it.each(invalidations)("ignores a share receipt and token returned after %s", async (_, event) => {
+  const invalidate = await mountReceivingLibrary();
+  click("集合与模板");
+  await screen.findByLabelText("当前集合");
+  invoke.mockResolvedValueOnce(result);
+  click("预览结果");
+  await screen.findByLabelText("Markdown 预览");
+  click("授权只读访问");
+  fireEvent.click(screen.getByRole("checkbox", { name: /可能发送给模型/ }));
+  const finish = holdNextReply<{ text: string; path: null; token: string }>();
+  click("确认授权");
+  expect(invoke).toHaveBeenLastCalledWith("deliver_v1", { request: {
+    op: "share", revision: "4", collection_id: collection.id, template_id: null, params: {},
+  } });
+  invalidate(event);
+  await finish({ ...result, token });
+  expect(screen.queryByLabelText("PINFEATHER_TOKEN")).toBeNull();
+  expect(screen.queryByText(/只读授权中/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "撤销授权" })).toBeNull();
+});
+
+it("ignores late initial grant status while still displaying the library", async () => {
+  const invalidate = await mountReceivingLibrary();
+  invoke.mockResolvedValueOnce(library);
+  const finish = holdNextReply<string>();
+  click("集合与模板");
+  expect(invoke).toHaveBeenLastCalledWith("share_status_v1");
+  invalidate(null);
+  await finish(collection.name);
+  expect(screen.getByLabelText("当前集合")).toBeTruthy();
+  expect(screen.queryByText(/只读授权中/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "撤销授权" })).toBeNull();
+});
+
+it("ignores a late grant refresh after a rejected save and keeps the draft", async () => {
+  const invalidate = await mountReceivingLibrary();
+  invoke.mockResolvedValueOnce(library).mockResolvedValueOnce(collection.name);
+  click("集合与模板");
+  await screen.findByText(/只读授权中/);
+  click("添加材料");
+  fill("材料正文", "编辑中的材料");
+  invoke.mockRejectedValueOnce({ code: "capacity_exceeded" });
+  const finish = holdNextReply<string>();
+  click("保存材料");
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("share_status_v1"));
+  invalidate({ collection_id: second.id, revision: "5" });
+  await finish(collection.name);
+  expect(screen.queryByText(/只读授权中/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "撤销授权" })).toBeNull();
+  expect(screen.getByDisplayValue("编辑中的材料")).toBeTruthy();
+  expect(button("保存材料").disabled).toBe(false);
 });
 
 it("exposes pairing only on the main host, labels received rows and reloads an open library by choice", async () => {
