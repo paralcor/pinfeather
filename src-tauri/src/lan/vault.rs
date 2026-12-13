@@ -22,7 +22,7 @@ pub(super) enum Mode {
     Pending,
     // Storage and the pin are durable. Reconnect only, no offline admission.
     Ready,
-    // Both devices have independently persisted and exchanged readiness.
+    // The authenticated peer returned OPEN. Only this mode allows offline admission.
     Active,
     Paused,
     Revoking,

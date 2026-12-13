@@ -100,21 +100,29 @@ fn pair(
     endpoint.bind(peer)
 }
 
-fn complete(channel: &mut Channel, stopped: &AtomicBool, endpoint: &impl Endpoint) -> io::Result<()> {
-    let until = Instant::now() + Duration::from_secs(30);
+fn complete(
+    channel: &mut Channel,
+    stopped: &AtomicBool,
+    endpoint: &impl Endpoint,
+    until: Instant,
+) -> io::Result<()> {
+    // BOUND reserves the queue and pin. READY is durable preparation,
+    // COMMITTED acknowledges the other's readiness. Neither grants admission.
     for phase in [BOUND, READY, COMMITTED, OPEN] {
         active(stopped)?;
-        match phase {
-            BOUND => {} // Both have reserved their queue and persisted the pin.
-            READY => endpoint.activate()?,
-            COMMITTED => endpoint.persist()?,
-            OPEN => endpoint.publish()?,
-            _ => unreachable!(),
+        if phase == READY {
+            endpoint.activate()?;
         }
         if status(channel, phase, stopped, until)? != phase {
             return Err(ErrorKind::InvalidData.into());
         }
     }
+    // First-time activation requires a valid peer OPEN on this channel.
+    // Only then is it safe for a restart to admit while the peer is offline.
+    active(stopped)?;
+    endpoint.persist()?;
+    active(stopped)?;
+    endpoint.publish()?;
     active(stopped)?;
     endpoint.connected()
 }
@@ -210,7 +218,7 @@ pub(super) fn run(
     if expected_peer.is_none() {
         pair(&mut channel, stopped, endpoint, Instant::now() + PAIR_TIMEOUT)?;
     }
-    complete(&mut channel, stopped, endpoint)?;
+    complete(&mut channel, stopped, endpoint, Instant::now() + Duration::from_secs(30))?;
 
     // A refused head stays in place. Back off just this direction while the
     // opposite direction continues at its own rate, including under load.

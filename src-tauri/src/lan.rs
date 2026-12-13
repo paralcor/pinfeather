@@ -167,15 +167,21 @@ impl Core {
         };
         let (profile, corrupt) = snapshot.inspect_err(|_| self.fail("config"))?;
         let orphan = self.state().orphan.clone();
+        // A readable profile owns the revocation. Only an absent profile
+        // may use the orphaned DB owner observed when this service opened.
+        let expected = profile.as_ref().map(|p| p.pair.clone()).or(orphan);
+        if let Some(mut saved) = profile {
+            // A timed-out ownership query must not undo the user's decision
+            // on restart. Queue deletion still requires a matching owner.
+            if saved.mode != Mode::Revoking {
+                saved.mode = Mode::Revoking;
+                self.save(Some(saved))?;
+            }
+        }
         let owner = self.storage(self.mailbox.paired())?;
-        let expected = orphan.or_else(|| profile.as_ref().map(|p| p.pair.clone()));
         if owner.is_some() && owner != expected {
             self.fail("config");
             return Err(ErrorKind::PermissionDenied.into());
-        }
-        if let Some(mut saved) = profile {
-            saved.mode = Mode::Revoking;
-            self.save(Some(saved))?;
         }
         // An absent sidecar with an orphaned DB still has a known owner.
         // Only explicit recovery of corrupt bytes may clear an unknown owner.

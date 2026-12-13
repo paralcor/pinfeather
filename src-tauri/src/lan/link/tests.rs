@@ -13,6 +13,8 @@ struct Probe {
     checks: Mutex<Vec<([u8; 32], String)>>,
     bound: Mutex<Vec<[u8; 32]>>,
     connections: AtomicUsize,
+    persisted: AtomicUsize,
+    published: AtomicUsize,
     polls: AtomicUsize,
     queued: Option<(u64, Vec<u8>)>,
     previous: Mutex<Vec<(u64, Vec<u8>)>>,
@@ -46,8 +48,14 @@ impl Endpoint for Probe {
     }
 
     fn activate(&self) -> io::Result<()> { Ok(()) }
-    fn persist(&self) -> io::Result<()> { Ok(()) }
-    fn publish(&self) -> io::Result<()> { Ok(()) }
+    fn persist(&self) -> io::Result<()> {
+        self.persisted.fetch_add(1, SeqCst);
+        Ok(())
+    }
+    fn publish(&self) -> io::Result<()> {
+        self.published.fetch_add(1, SeqCst);
+        Ok(())
+    }
     fn progress(&self, _: bool, _: bool) -> io::Result<()> { Ok(()) }
 
     fn next(&self) -> io::Result<Option<Envelope>> {
@@ -84,6 +92,8 @@ impl Endpoint for Probe {
 
 impl Probe {
     fn assert_no_business(&self) {
+        assert_eq!(self.persisted.load(SeqCst), 0);
+        assert_eq!(self.published.load(SeqCst), 0);
         assert_eq!(self.connections.load(SeqCst), 0);
         assert_eq!(self.polls.load(SeqCst), 0);
         assert_eq!(self.deliveries.load(SeqCst), 0);
@@ -210,6 +220,28 @@ fn approve(channel: &mut Channel) {
         assert_eq!(channel.recv(&RUN).unwrap(), [state]);
         channel.send(&[state], &RUN).unwrap();
     }
+}
+
+#[test]
+fn integration_lan_final_open_timeout_does_not_publish_or_persist_active() {
+    let (local, remote) = sockets();
+    let probe = Probe::default();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut channel = Channel::handshake(local, true, &[1; 32], None, &RUN).unwrap();
+            complete(&mut channel, &RUN, &probe, Instant::now() + Duration::from_millis(500))
+        });
+        let mut peer = Channel::handshake(remote, false, &[2; 32], None, &RUN).unwrap();
+        for phase in [BOUND, READY, COMMITTED] {
+            assert_eq!(peer.recv(&RUN).unwrap(), [phase]);
+            peer.send(&[phase], &RUN).unwrap();
+        }
+        assert_eq!(peer.recv(&RUN).unwrap(), [OPEN]);
+        probe.assert_no_business();
+        assert_eq!(worker.join().unwrap().unwrap_err().kind(), ErrorKind::TimedOut);
+        probe.assert_no_business();
+        assert!(peer.recv(&RUN).is_err());
+    });
 }
 
 #[test]

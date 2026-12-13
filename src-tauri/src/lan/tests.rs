@@ -20,10 +20,14 @@ struct Mail {
     fail_publish: AtomicBool,
     fail_activate: AtomicBool,
     fail_revoke: AtomicBool,
+    fail_paired: AtomicBool,
 }
 
 impl Mailbox for Mail {
     fn paired(&self) -> io::Result<Option<String>> {
+        if self.fail_paired.load(Ordering::Acquire) {
+            return Err(ErrorKind::TimedOut.into());
+        }
         Ok(self.owner.lock().unwrap().clone())
     }
 
@@ -179,6 +183,107 @@ fn close(service: &Service) {
     assert!(service.apply(Action::Listen { address: address() }).is_err());
 }
 
+// An authenticated peer that pauses before replying to one confirmation.
+// Explicit wire values also protect the pairing transcript from reordering.
+fn before_confirmation(service: &Service, phase: u8) -> transport::Channel {
+    let address = address();
+    service.apply(Action::Listen { address: address.clone() }).unwrap();
+    wait(service, "listening");
+    let socket = std::net::TcpStream::connect(address).unwrap();
+    let run = AtomicBool::new(false);
+    let mut peer = transport::Channel::handshake(socket, true, &[7; 32], None, &run).unwrap();
+    assert_eq!(peer.recv(&run).unwrap(), [1]); // WAITING
+    service.apply(Action::Confirm { code: peer.verification_code() }).unwrap();
+    peer.send(&[2], &run).unwrap();
+    for record in [2, 3, 7, 8, 10] { // CONFIRMED, BOUND, READY, COMMITTED, OPEN
+        assert_eq!(peer.recv(&run).unwrap(), [record]);
+        if record == phase {
+            return peer;
+        }
+        peer.send(&[record], &run).unwrap();
+    }
+    unreachable!()
+}
+
+fn interrupted_first_pair(phase: u8, invalid_reply: bool) {
+    let dir = directory();
+    let mail = Arc::new(Mail::default());
+    let service = Service::open_loopback(dir.clone(), mail.clone());
+    let mut peer = before_confirmation(&service, phase);
+    // Captures consult the published mailbox, independently of status.active.
+    if mail.active.lock().unwrap().is_some() {
+        *mail.queued.lock().unwrap() = Some(17);
+    }
+    assert!(mail.queued.lock().unwrap().is_none(), "queued before peer record {phase}");
+    assert_eq!(mail.publishes.load(Ordering::Acquire), 0);
+    assert!(service.active_pair().is_none());
+    assert!(service.apply(Action::Resume {}).is_err());
+    let snapshot = Vault::load(dir.clone(), true).0.device;
+    assert!(match phase {
+        2 => snapshot.is_none(),
+        3 => snapshot.is_some_and(|profile| profile.mode == Mode::Pending),
+        _ => snapshot.is_some_and(|profile| profile.mode == Mode::Ready),
+    }, "unexpected durable mode before peer record {phase}");
+    if invalid_reply {
+        peer.send(&[8], &AtomicBool::new(false)).unwrap();
+    }
+    drop(peer);
+    until(|| service.status().error.is_some());
+    close(&service);
+    let restarted = Service::open_loopback(dir, mail.clone());
+    assert!(restarted.active_pair().is_none() && mail.active.lock().unwrap().is_none());
+    assert!(restarted.apply(Action::Resume {}).is_err());
+    if phase == 2 {
+        assert_eq!(restarted.status().phase, "unpaired");
+    } else {
+        assert_eq!(restarted.status().phase, "binding");
+        assert_eq!(restarted.status().actions, ["revoke"]);
+    }
+    assert!(mail.queued.lock().unwrap().is_none());
+    assert_eq!(mail.publishes.load(Ordering::Acquire), 0);
+    close(&restarted);
+}
+
+#[test]
+fn integration_lan_unfinished_decision_bound_and_ready_never_activate() {
+    for phase in [2, 3, 7] {
+        interrupted_first_pair(phase, false);
+    }
+}
+
+#[test]
+fn integration_lan_unanswered_commit_is_not_a_durable_active_pair() {
+    interrupted_first_pair(8, false);
+}
+
+#[test]
+fn integration_lan_unanswered_or_invalid_open_cannot_admit_a_capture() {
+    for invalid in [false, true] {
+        interrupted_first_pair(10, invalid);
+    }
+}
+
+#[test]
+fn integration_lan_confirmed_open_survives_restart_with_peer_offline() {
+    let dir = directory();
+    let mail = Arc::new(Mail::default());
+    let service = Service::open_loopback(dir.clone(), mail.clone());
+    let mut peer = before_confirmation(&service, 10);
+    assert!(mail.active.lock().unwrap().is_none());
+    peer.send(&[10], &AtomicBool::new(false)).unwrap();
+    wait(&service, "connected");
+    let pair = service.active_pair().unwrap();
+    assert_eq!(mail.active.lock().unwrap().as_ref(), Some(&pair));
+    assert!(Vault::load(dir.clone(), true).0.device.unwrap().mode == Mode::Active);
+    drop(peer);
+    close(&service);
+    let restarted = Service::open_loopback(dir, mail.clone());
+    wait(&restarted, "listening");
+    assert_eq!(restarted.active_pair().as_ref(), Some(&pair));
+    assert_eq!(mail.active.lock().unwrap().as_ref(), Some(&pair));
+    close(&restarted);
+}
+
 #[test]
 fn pair_resume_relocate_restart_transfer_and_revoke() {
     let (dir_a, dir_b) = (directory(), directory());
@@ -295,6 +400,83 @@ fn saved_device(dir: PathBuf, mode: Mode) -> String {
     };
     vault.save(Some(profile)).unwrap();
     pair
+}
+
+#[test]
+fn integration_lan_revoke_before_owner_query_survives_storage_timeout_and_restart() {
+    let dir = directory();
+    let pair = saved_device(dir.clone(), Mode::Active);
+    let mail = Arc::new(Mail::default());
+    mail.bind(&pair).unwrap();
+    *mail.queued.lock().unwrap() = Some(11);
+    let service = Service::open_loopback(dir.clone(), mail.clone());
+    wait(&service, "listening");
+    mail.fail_paired.store(true, Ordering::Release);
+    assert!(matches!(service.apply(Action::Revoke {}), Err(e) if e.kind() == ErrorKind::TimedOut));
+    assert_eq!(service.status().error, Some("storage"));
+    assert!(mail.active.lock().unwrap().is_none());
+    close(&service);
+    mail.fail_paired.store(false, Ordering::Release);
+    let restarted = Service::open_loopback(dir.clone(), mail.clone());
+    assert!(restarted.active_pair().is_none() && mail.active.lock().unwrap().is_none());
+    assert!(Vault::load(dir, true).0.device.unwrap().mode == Mode::Revoking);
+    assert!(restarted.worker.lock().unwrap().is_none());
+    assert_eq!(restarted.status().actions, ["revoke"]);
+    assert!(restarted.apply(Action::Resume {}).is_err());
+    assert_eq!(*mail.queued.lock().unwrap(), Some(11));
+    assert!(mail.revoked.lock().unwrap().is_empty());
+    restarted.apply(Action::Revoke {}).unwrap();
+    assert_eq!(*mail.revoked.lock().unwrap(), [pair]);
+    assert!(mail.queued.lock().unwrap().is_none());
+    close(&restarted);
+}
+
+#[test]
+fn integration_lan_revoke_never_clears_another_profiles_queue() {
+    let dir = directory();
+    let pair = saved_device(dir.clone(), Mode::Active);
+    let mail = Arc::new(Mail::default());
+    mail.bind(&pair).unwrap();
+    let service = Service::open_loopback(dir.clone(), mail.clone());
+    wait(&service, "listening");
+    let other = uuid::Uuid::new_v4().simple().to_string();
+    *mail.owner.lock().unwrap() = Some(other.clone());
+    *mail.queued.lock().unwrap() = Some(10);
+    assert!(service.apply(Action::Revoke {}).is_err());
+    close(&service);
+    let restarted = Service::open_loopback(dir.clone(), mail.clone());
+    assert!(restarted.apply(Action::Revoke {}).is_err());
+    let staged = Vault::load(dir, true).0.device.unwrap();
+    assert!(staged.mode == Mode::Revoking);
+    assert_eq!(staged.pair, pair);
+    assert_eq!(mail.paired().unwrap(), Some(other));
+    assert_eq!(*mail.queued.lock().unwrap(), Some(10));
+    assert!(mail.revoked.lock().unwrap().is_empty());
+    close(&restarted);
+}
+
+#[test]
+fn integration_lan_stale_revoke_preserves_replaced_profile_and_its_queue() {
+    let dir = directory();
+    let original = saved_device(dir.clone(), Mode::Active);
+    let mail = Arc::new(Mail::default());
+    mail.bind(&original).unwrap();
+    let service = Service::open_loopback(dir.clone(), mail.clone());
+    wait(&service, "listening");
+    let ticket = service.status().ticket;
+    let replacement = saved_device(dir.clone(), Mode::Paused);
+    *mail.owner.lock().unwrap() = Some(replacement.clone());
+    *mail.queued.lock().unwrap() = Some(10);
+    let path = dir.join(vault::NAME);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(service.apply_checked(&ticket, Action::Revoke {}).is_err());
+    assert_eq!(service.status().error, Some("config"));
+    assert!(service.active_pair().is_none() && mail.active.lock().unwrap().is_none());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert_eq!(mail.paired().unwrap(), Some(replacement));
+    assert_eq!(*mail.queued.lock().unwrap(), Some(10));
+    assert!(mail.revoked.lock().unwrap().is_empty());
+    close(&service);
 }
 
 #[test]
@@ -470,10 +652,11 @@ fn review_channel_failed_publication_stays_inert_and_resumes_with_matching_pin()
     mb.fail_publish.store(true, Ordering::Release);
     let code = prepare(&a, &b);
     b.apply(Action::Confirm { code }).unwrap();
-    until(|| a.status().error.is_some() || a.active_pair().is_some());
-    assert!(a.active_pair().is_none() && b.active_pair().is_none());
-    assert!(ma.active.lock().unwrap().is_none());
-    assert!(mb.publishes.load(Ordering::Acquire) > 0);
+    // Both have returned OPEN. Publication is now a local operation, and a
+    // failed publication cannot admit captures on the failing device.
+    until(|| mb.publishes.load(Ordering::Acquire) > 0 && b.status().error == Some("storage"));
+    assert!(b.active_pair().is_none() && mb.active.lock().unwrap().is_none());
+    assert!(b.with_active(&b.status().ticket, |_| panic!()).is_err());
     mb.fail_publish.store(false, Ordering::Release);
     wait(&a, "connected");
     wait(&b, "connected");
