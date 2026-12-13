@@ -2,7 +2,7 @@
 //! socket operation on the storage thread or hold a service lock across IPC.
 use super::{finish_thread, materials, unavailable, HostRuntime, Query, SharedRuntime};
 use crate::contracts::{ContractError, ContractResult, ErrorCode, JS_SAFE_INTEGER_MAX};
-use crate::lan::{self, Action, Envelope, Mailbox, Service};
+use crate::lan::{self, Action, Envelope, Mailbox, PendingSend, Service};
 use crate::store::{transfer::{is_collection, Queue, Received}, Store};
 use std::{
     io,
@@ -42,15 +42,13 @@ pub(super) enum Reply {
     Ok,
     Pair(Option<String>),
     Stats(Queue),
-    Outgoing(Option<Envelope>),
-    Imported,
+    Outgoing(Option<PendingSend>),
 }
 
 struct Local {
     shared: Arc<SharedRuntime>,
     sender: SyncSender<Query>,
     material_gate: Arc<Mutex<Option<String>>>,
-    sharing: Arc<crate::sharing::Sharing>,
 }
 
 fn busy() -> ContractError {
@@ -139,9 +137,16 @@ impl Mailbox for Local {
         self.submit(Work::Revoke(pair.to_owned())).map(|_| ())
     }
 
-    fn next(&self, pair: &str) -> io::Result<Option<Envelope>> {
+    fn next(&self, pair: &str) -> io::Result<Option<PendingSend>> {
         match self.submit(Work::Next(pair.to_owned()))? {
-            Reply::Outgoing(message) => Ok(message),
+            Reply::Outgoing(message) => {
+                #[cfg(all(test, feature = "test-fixtures"))]
+                if message.is_some() {
+                    let before_write = self.shared.before_device_write.lock().unwrap().take();
+                    if let Some(hook) = before_write { hook(); }
+                }
+                Ok(message)
+            }
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
@@ -155,9 +160,9 @@ impl Mailbox for Local {
         // Imported collections have fresh identifiers, never replace a granted
         // collection. Treat a lost commit receipt conservatively as a change.
         let uncertain = matches!(&result, Err(e) if e.code == ErrorCode::Timeout);
-        if collection && (matches!(result, Ok(Reply::Imported)) || uncertain) {
+        if collection && uncertain {
             self.shared.dynamic.clear();
-            self.sharing.revoke();
+            self.shared.sharing.revoke();
         }
         drop(guard);
         if collection && uncertain {
@@ -200,17 +205,36 @@ pub(super) fn on_storage(shared: &SharedRuntime, store: &mut Option<Store>, work
             // unreadable or changing policy into a permissive empty list or
             // into a permanent rejection that would remove the queue head.
             let Ok(_policy) = shared.gate.try_lock() else { return Ok(Reply::Outgoing(None)); };
-            {
+            let (policy, device) = {
                 let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !state.settings_known || state.settings_blocked || state.settings_saving {
                     return Ok(Reply::Outgoing(None));
                 }
-            }
+                (state.epoch, state.device_epoch)
+            };
             let next = db.next_transfer(&pair, |source| {
                 shared.state.lock().unwrap_or_else(|e| e.into_inner()).transfer_source_allowed(source)
             })?;
             active(&pair)?;
-            return Ok(Reply::Outgoing(next));
+            let runtime = shared.state.clone();
+            let closing = shared.closing.clone();
+            return Ok(Reply::Outgoing(next.map(|envelope| PendingSend {
+                envelope,
+                // Selecting the head isn't permission to write it later. Serialize
+                // each nonblocking write with policy publication and suspension.
+                // Abort this stream on a stale permit; no ACK or head removal.
+                write: Box::new(move |attempt| {
+                    let state = runtime.lock().unwrap_or_else(|e| e.into_inner());
+                    if closing.closing() || state.stopping || !state.settings_known
+                        || state.settings_blocked || state.settings_saving
+                        || state.epoch != policy || state.device_epoch != device
+                        || state.active_device.as_ref().is_none_or(|(id, _)| id != &pair)
+                    {
+                        return Err(io::ErrorKind::ConnectionAborted.into());
+                    }
+                    attempt()
+                }),
+            })));
         }
         Work::Ack(pair, seq) => {
             active(&pair)?;
@@ -255,8 +279,9 @@ pub(super) fn on_storage(shared: &SharedRuntime, store: &mut Option<Store>, work
                 Received::Collection(receipt) => {
                     // A timeout at the caller may revoke grants conservatively,
                     // but only a committed, non-duplicate import is an arrival.
+                    shared.dynamic.clear();
+                    shared.sharing.revoke();
                     if let Some(emit) = shared.transfer_events.get() { emit(Some(&receipt)); }
-                    return Ok(Reply::Imported);
                 }
                 Received::History(ack) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -281,7 +306,7 @@ impl HostRuntime {
     fn mailbox(&self) -> Arc<Local> {
         Arc::new(Local {
             shared: self.shared.clone(), sender: self.queries.clone(),
-            material_gate: self.material_gate.clone(), sharing: self.sharing.clone(),
+            material_gate: self.material_gate.clone(),
         })
     }
 

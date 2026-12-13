@@ -103,6 +103,7 @@ pub struct SharedRuntime {
     pub state:Arc<Mutex<CaptureState>>,
     pub gate:Mutex<()>,
     dynamic:dynamic::State,
+    sharing: Arc<crate::sharing::Sharing>,
     wake:Condvar,
     events:Events,
     favorite_events: OnceLock<FavoriteEvents>,
@@ -140,6 +141,8 @@ pub struct SharedRuntime {
     auto_copy_queued:Mutex<Option<SyncSender<()>>>,
     #[cfg(all(test,feature="test-fixtures"))]
     before_startup_capture_write: Mutex<Option<Arc<dyn Fn()+Send+Sync>>>,
+    #[cfg(all(test,feature="test-fixtures"))]
+    before_device_write: Mutex<Option<Box<dyn FnOnce()+Send>>>,
 }
 enum Target {File(PathBuf),#[cfg(feature="test-fixtures")] Memory,#[cfg(feature="test-fixtures")] Manual{path:PathBuf,product:PathBuf}}
 #[derive(Debug,serde::Deserialize)]
@@ -176,7 +179,6 @@ pub struct HostRuntime {
     devices: devices::Devices,
     thumbnail_gate: Mutex<()>,
     clean_preview: Mutex<Option<cleaning::Preview>>,
-    sharing: Arc<crate::sharing::Sharing>,
     pub shared:Arc<SharedRuntime>,
     queries:SyncSender<Query>,
     storage:Mutex<Option<JoinHandle<()>>>,
@@ -490,7 +492,7 @@ impl HostRuntime {
     ) -> ContractResult<Self> {
         if !RETAINED.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){return Err(cleanup());}
         let state=Arc::new(Mutex::new(CaptureState::new(&uuid::Uuid::new_v4().simple().to_string())));
-        let shared=Arc::new(SharedRuntime{state,gate:Mutex::new(()),dynamic:dynamic::State::default(),wake:Condvar::new(),events,favorite_events:OnceLock::new(),pruned_events:OnceLock::new(),transfer_events:OnceLock::new(),_instance:instance,listener_failed:std::sync::atomic::AtomicBool::new(false),cleanup_failed:std::sync::atomic::AtomicBool::new(false),native_writes:production,
+        let shared=Arc::new(SharedRuntime{state,gate:Mutex::new(()),dynamic:dynamic::State::default(),sharing:Default::default(),wake:Condvar::new(),events,favorite_events:OnceLock::new(),pruned_events:OnceLock::new(),transfer_events:OnceLock::new(),_instance:instance,listener_failed:std::sync::atomic::AtomicBool::new(false),cleanup_failed:std::sync::atomic::AtomicBool::new(false),native_writes:production,
             copy_busy:Arc::new(AtomicBool::new(false)),copy_stopping:AtomicBool::new(false),
             copy_owner:Mutex::new(CopyOwner{owner:None,borrowers:0}),owner_idle:Condvar::new(),
             closing:Arc::new(crate::runtime::CloseControl::default()),
@@ -507,6 +509,7 @@ impl HostRuntime {
             #[cfg(feature="test-fixtures")]before_policy:Mutex::new(None),
             #[cfg(feature="test-fixtures")]before_settings_replace:Mutex::new(None),
             #[cfg(all(test,feature="test-fixtures"))]before_startup_capture_write:Mutex::new(None),
+            #[cfg(all(test,feature="test-fixtures"))]before_device_write:Mutex::new(None),
         });
         let writer_shared = shared.clone();
         let startup_writer = std::thread::Builder::new().name("startup-capture-writer".into())
@@ -589,7 +592,7 @@ impl HostRuntime {
             drop(store);
             storage_shared.notify_status();
         });
-        let runtime=Self{clean_preview:Mutex::new(None),material_gate:Default::default(),devices:Default::default(),thumbnail_gate:Mutex::new(()),sharing:Default::default(),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
+        let runtime=Self{clean_preview:Mutex::new(None),material_gate:Default::default(),devices:Default::default(),thumbnail_gate:Mutex::new(()),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
         let receive = || ready_rx.recv_timeout(startup_deadline.saturating_duration_since(Instant::now()));
         let initial = match receive() {
             Ok(StorageStartup::Ready(Some(startup))) => Some((startup, false)),
@@ -1099,7 +1102,7 @@ impl HostRuntime {
     pub fn begin_shutdown(&self,deadline:Instant){
         {let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.closing.publish(deadline);state.stop_observing();}
         self.devices.begin_close();
-        self.sharing.seal();
+        self.shared.sharing.seal();
         self.shared.dynamic.clear();
         self.shared.revoke_copy_owner();
         self.shared.wake.notify_all();

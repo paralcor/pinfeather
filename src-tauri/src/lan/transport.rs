@@ -49,6 +49,8 @@ fn check_public_key(key: &[u8; 32]) -> io::Result<()> {
 // One budget for the entire operation, including partial I/O and all chunks.
 // Nonblocking sockets let us cancel stalled writes without retrying a send
 // after a Windows socket timeout with an unknown number of bytes transferred.
+pub(super) type WriteGate = dyn Fn(&mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize> + Send;
+
 struct Deadline<'a> {
     end: Instant,
     stopped: &'a AtomicBool,
@@ -93,9 +95,17 @@ impl<'a> Deadline<'a> {
         Ok(())
     }
 
-    fn write(&self, mut socket: &TcpStream, mut bytes: &[u8]) -> io::Result<()> {
+    fn write(&self, socket: &TcpStream, bytes: &[u8]) -> io::Result<()> {
+        self.write_checked(socket, bytes, &|write| write())
+    }
+
+    fn write_checked(&self, mut socket: &TcpStream, mut bytes: &[u8], gate: &WriteGate) -> io::Result<()> {
         while !bytes.is_empty() {
-            let n = self.retry(|| socket.write(bytes))?;
+            // No lock around encryption, backpressure waits or the next chunk.
+            let n = self.retry(|| gate(&mut || {
+                self.check()?;
+                socket.write(bytes)
+            }))?;
             if n == 0 {
                 return Err(ErrorKind::WriteZero.into());
             }
@@ -224,6 +234,18 @@ impl Channel {
         stopped: &AtomicBool,
         until: Instant,
     ) -> io::Result<()> {
+        self.send_checked(bytes, stopped, until, &|write| write())
+    }
+
+    pub(super) fn send_data(
+        &mut self, bytes: &[u8], stopped: &AtomicBool, gate: &WriteGate,
+    ) -> io::Result<()> {
+        self.send_checked(bytes, stopped, Instant::now() + MESSAGE_TIMEOUT, gate)
+    }
+
+    fn send_checked(
+        &mut self, bytes: &[u8], stopped: &AtomicBool, until: Instant, gate: &WriteGate,
+    ) -> io::Result<()> {
         self.transfer(stopped, until, |session, socket, deadline| {
             if bytes.len() > MAX_MESSAGE_BYTES {
                 return Err(ErrorKind::InvalidInput.into());
@@ -233,7 +255,7 @@ impl Channel {
             for part in std::iter::once(length.as_slice()).chain(bytes.chunks(CHUNK)) {
                 deadline.check()?;
                 let n = session.write_message(part, &mut wire).map_err(noise_error)?;
-                deadline.write(socket, &wire[..n])?;
+                deadline.write_checked(socket, &wire[..n], gate)?;
             }
             Ok(())
         })

@@ -58,7 +58,7 @@ impl Endpoint for Probe {
     }
     fn progress(&self, _: bool, _: bool) -> io::Result<()> { Ok(()) }
 
-    fn next(&self) -> io::Result<Option<Envelope>> {
+    fn next(&self) -> io::Result<Option<PendingSend>> {
         let count = self.polls.fetch_add(1, SeqCst);
         if count > 4 || !self.acknowledgements.lock().unwrap().is_empty() {
             // Terminate this synthetic stream once our queued item is acknowledged.
@@ -67,7 +67,7 @@ impl Endpoint for Probe {
         Ok(self.queued.as_ref().map(|(seq, body)| Envelope {
             seq: *seq,
             body: body.clone(),
-        }))
+        }.into()))
     }
 
     fn accept(&self, msg: Envelope) -> io::Result<()> {

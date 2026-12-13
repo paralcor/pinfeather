@@ -79,13 +79,13 @@ impl Mailbox for Mail {
         Ok(())
     }
 
-    fn next(&self, pair: &str) -> io::Result<Option<Envelope>> {
+    fn next(&self, pair: &str) -> io::Result<Option<PendingSend>> {
         assert_eq!(self.active.lock().unwrap().as_deref(), Some(pair));
         if let Some((entered, wait)) = self.block.lock().unwrap().take() {
             entered.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
         }
-        Ok(self.queued.lock().unwrap().map(|seq| Envelope { seq, body: vec![7, 0, 21] }))
+        Ok(self.queued.lock().unwrap().map(|seq| Envelope { seq, body: vec![7, 0, 21] }.into()))
     }
 
     fn accept(&self, pair: &str, msg: Envelope) -> io::Result<()> {

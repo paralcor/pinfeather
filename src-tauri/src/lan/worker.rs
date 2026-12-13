@@ -154,7 +154,7 @@ impl Endpoint for Session {
         Ok(())
     }
 
-    fn next(&self) -> io::Result<Option<Envelope>> {
+    fn next(&self) -> io::Result<Option<PendingSend>> {
         self.mail(|mailbox, pair| mailbox.next(pair))
     }
 

@@ -6,7 +6,7 @@ mod transport;
 mod vault;
 mod worker;
 
-pub(crate) use link::{Envelope, MAX_BODY_BYTES};
+pub(crate) use link::{Envelope, PendingSend, MAX_BODY_BYTES};
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddrV4;
@@ -27,7 +27,7 @@ pub(crate) trait Mailbox: Send + Sync {
     // Publish admission only after both sides acknowledged durable readiness.
     fn publish(&self, pair: &str) -> io::Result<()>;
     fn revoke(&self, pair: &str) -> io::Result<()>;
-    fn next(&self, pair: &str) -> io::Result<Option<Envelope>>;
+    fn next(&self, pair: &str) -> io::Result<Option<PendingSend>>;
     fn accept(&self, pair: &str, msg: Envelope) -> io::Result<()>;
     fn ack(&self, pair: &str, seq: u64) -> io::Result<()>;
 }

@@ -128,7 +128,7 @@ fn only_notifications_after_mutual_publish_can_enqueue_even_if_a_capture_finishe
     assert!(local.next(PEER).unwrap().is_none());
     capture(&rt, 4, "allowed", true);
     let next = local.next(PEER).unwrap().expect("missing committed clipboard row");
-    assert_eq!(next.seq, 1);
+    assert_eq!(next.envelope.seq, 1);
     local.suspend();
     assert!(local.next(PEER).is_err());
     local.activate(PEER, true).unwrap();
@@ -314,4 +314,86 @@ fn integration_expired_import_is_not_an_arrival_then_one_commit_emits_exactly_on
     }));
     assert!(notices.try_recv().is_err(), "duplicate arrival");
     rt.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn integration_saved_exclusion_stops_a_selected_but_unsent_message() {
+    let a = open(&directory());
+    let b = open(&directory());
+    pair(&a, &b);
+    let (reached, after_selection) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    *a.shared.before_device_write.lock().unwrap() = Some(Box::new(move || {
+        reached.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+    capture(&a, 1, "never start a stale transmission", true);
+    after_selection.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The synthetic capture has no owner, so adding any exclusion now blocks it.
+    a.set_exclusions(vec![r"C:\Private\vault.exe".into()]).unwrap();
+    resume.send(()).unwrap();
+    until(|| status(&a).queue.is_some_and(|q| q.clips == 0));
+    let skipped = status(&a).queue.unwrap().skipped;
+    let received = history(&b);
+    close(a);
+    close(b);
+    assert!(received.is_empty(), "the earlier selection leaked after settings publication");
+    assert_eq!(skipped, 1);
+}
+
+#[test]
+fn integration_collection_grant_is_closed_before_arrival_becomes_visible() {
+    let rt = open(&directory());
+    let local = active_mailbox(&rt);
+    let grants = rt.shared.sharing.clone();
+    grants.publish("local", "local material", "grant snapshot").unwrap();
+    let (observed, events) = mpsc::channel();
+    rt.set_transfer_listener(Arc::new(move |receipt| {
+        observed.send((receipt.is_some(), grants.name())).unwrap();
+    }));
+    let message = || Envelope { seq: 1, body: b"PF1M\0\0\0\x01x\x01\x01\0\0\0\x01A".to_vec() };
+    local.accept(PEER, message()).unwrap();
+    let at_event = events.try_recv().unwrap();
+    rt.shared.sharing.publish("new", "explicit regrant", "new snapshot").unwrap();
+    local.accept(PEER, message()).unwrap();
+    assert!(events.try_recv().is_err());
+    assert_eq!(rt.share_status().as_deref(), Some("explicit regrant"));
+    close(rt);
+    assert_eq!(at_event, (true, None));
+}
+
+#[test]
+fn integration_each_write_requires_the_current_policy_and_active_pair() {
+    let rt = open(&directory());
+    let local = active_mailbox(&rt);
+    capture(&rt, 1, "preserve the head on a refused write", true);
+    let select = || local.next(PEER).unwrap().unwrap();
+    let first = select();
+    let attempts = AtomicUsize::new(0);
+    let may_send = |item: &PendingSend| (item.write)(&mut || {
+        attempts.fetch_add(1, Ordering::Relaxed);
+        Ok(8)
+    }).is_ok();
+    assert!(may_send(&first));
+    rt.shared.state.lock().unwrap().settings_saving = true;
+    assert!(!may_send(&first));
+    {
+        let mut state = rt.shared.state.lock().unwrap();
+        state.settings_saving = false;
+        state.settings_blocked = true;
+    }
+    assert!(!may_send(&first));
+    rt.shared.state.lock().unwrap().settings_blocked = false;
+    local.suspend();
+    assert!(!may_send(&first));
+    local.activate(PEER, true).unwrap();
+    local.publish(PEER).unwrap();
+    assert!(!may_send(&first), "stale session reused");
+    let retry = select();
+    assert_eq!(first.envelope.seq, retry.envelope.seq);
+    assert!(may_send(&retry));
+    rt.begin_shutdown(Instant::now() + Duration::from_secs(5));
+    assert!(!may_send(&retry));
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    close(rt);
 }

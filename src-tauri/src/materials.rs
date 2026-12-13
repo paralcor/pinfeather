@@ -108,7 +108,7 @@ impl HostRuntime {
         // while waiting for SQLite, and never return the collection to the panel.
         let reply = panel.admit(session, || {
             self.shared.dynamic.clear();
-            self.sharing.revoke();
+            self.shared.sharing.revoke();
             self.queue_materials(request)
         })??;
         let saved = Self::wait_materials(reply)?;
@@ -125,7 +125,7 @@ impl HostRuntime {
         // Invalidate before enqueue, even if the commit receipt is lost.
         if !matches!(request, LibraryRequest::Load) {
             self.shared.dynamic.clear();
-            self.sharing.revoke()
+            self.shared.sharing.revoke()
         }
         let library = self.read_materials(request)?;
         if current.as_ref().is_some_and(|id| !library.collections.iter().any(|c| c.id == *id)) {
@@ -135,10 +135,10 @@ impl HostRuntime {
     }
     pub(crate) fn revoke_share(&self) {
         let _guard = self.material_gate.lock().unwrap_or_else(|e| e.into_inner());
-        self.sharing.revoke();
+        self.shared.sharing.revoke();
     }
     pub(crate) fn share_status(&self) -> Option<String> {
-        self.sharing.name()
+        self.shared.sharing.name()
     }
 
     pub(crate) fn deliver(&self, request: Delivery) -> ContractResult<Output> {
@@ -202,7 +202,7 @@ impl HostRuntime {
                 result.path = Some(self.export_material(&result.text, html.as_deref())?)
             }
             Action::Share => {
-                result.token = Some(self.sharing.publish(
+                result.token = Some(self.shared.sharing.publish(
                     &collection.id,
                     &collection.name,
                     &result.text,

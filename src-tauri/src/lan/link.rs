@@ -9,6 +9,19 @@ pub(crate) struct Envelope {
     pub body: Vec<u8>,
 }
 
+// Local authorization travels with one selected head. It never crosses the wire.
+pub(crate) struct PendingSend {
+    pub(crate) envelope: Envelope,
+    pub(crate) write: Box<super::transport::WriteGate>,
+}
+
+#[cfg(test)]
+impl From<Envelope> for PendingSend {
+    fn from(envelope: Envelope) -> Self {
+        Self { envelope, write: Box::new(|attempt| attempt()) }
+    }
+}
+
 pub(super) trait Endpoint {
     fn check_code(&self, peer: [u8; 32], code: &str) -> io::Result<bool>;
     fn peer_confirmed(&self, _confirmed: bool) -> io::Result<()> { Ok(()) }
@@ -18,7 +31,7 @@ pub(super) trait Endpoint {
     fn publish(&self) -> io::Result<()>;
     fn connected(&self) -> io::Result<()>;
     fn progress(&self, blocked: bool, advanced: bool) -> io::Result<()>;
-    fn next(&self) -> io::Result<Option<Envelope>>;
+    fn next(&self) -> io::Result<Option<PendingSend>>;
     fn accept(&self, msg: Envelope) -> io::Result<()>;
     fn ack(&self, seq: u64) -> io::Result<()>;
 }
@@ -149,18 +162,19 @@ fn send_one(
     endpoint: &impl Endpoint,
 ) -> io::Result<Turn> {
     active(stopped)?;
-    let Some(Envelope { seq, mut body }) = endpoint.next()? else {
+    let Some(pending) = endpoint.next()? else {
         channel.send(&[IDLE], stopped)?;
         return Ok(Turn::Idle);
     };
     active(stopped)?;
+    let Envelope { seq, mut body } = pending.envelope;
     if body.len() > MAX_BODY_BYTES {
         return Err(ErrorKind::InvalidInput.into());
     }
     let prefix = header(DATA, seq)?;
     body.reserve_exact(HEADER);
     body.splice(..0, prefix);
-    channel.send(&body, stopped)?;
+    channel.send_data(&body, stopped, &pending.write)?;
     drop(body);
 
     // Leave the queue head intact on disconnect, failed ingestion or bogus ACK.
