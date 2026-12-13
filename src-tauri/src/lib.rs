@@ -169,6 +169,7 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
 
     let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         commands::history::history_tools_v1,commands::history::search_history_v1,
+        commands::lan::lan_status_v1,commands::lan::lan_control_v1,commands::lan::lan_send_collection_v1,
         commands::materials::choose_collection_v1,commands::materials::current_collection_v1,
         commands::materials::append_panel_collection_v1,
         commands::materials::dynamic_template_v1,commands::materials::clean_text_v1,
@@ -186,6 +187,10 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
             app.manage(measurement.clone());
             let handle=app.handle().clone();
             let runtime=std::sync::Arc::new(host::HostRuntime::start(data_dir.clone(),std::sync::Arc::new(move|name,revision|{
+                if name == "library_received" {
+                    let _ = handle.emit_to("main", name, ());
+                    return;
+                }
                 if name=="double_copy_favorite" {
                     let _=handle.emit_to("main",name,serde_json::json!({"clip_id":revision.to_string()}));
                     return;
@@ -234,6 +239,9 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
                 if let Ok(panel) = &quick { let _ = panel.destroy(); }
                 let _ = window.destroy();
                 return Err(error.into());
+            }
+            if measurement.0.is_none() && args.editor_observation.is_none() {
+                runtime.start_devices();
             }
             let panel_hwnd = quick.as_ref().ok().and_then(|window| window.hwnd().ok()).map(|handle| handle.0 as usize);
             let (auto_paste, editor) = native_pairing.panel_settings();

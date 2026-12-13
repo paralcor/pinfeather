@@ -65,13 +65,23 @@ fn record_incoming(db: &Connection, pair: &str, seq: i64) -> ContractResult<()> 
 }
 
 impl Store {
+    pub(crate) fn device_pair(&self) -> ContractResult<Option<String>> {
+        self.conn.query_row("SELECT pair FROM lan_peer WHERE id=1", [], |row| row.get(0))
+            .optional().map_err(sql_error)
+    }
+
     /// This path is exclusive to mutual confirmation, never restart/reconnect.
     pub(crate) fn bind_device(&mut self, pair: &str) -> ContractResult<()> {
         if pair.len() != 32 || !pair.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(invalid());
         }
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
-        tx.execute_batch("DELETE FROM lan_outbox; DELETE FROM lan_peer;").map_err(sql_error)?;
+        let current: Option<String> = tx.query_row("SELECT pair FROM lan_peer WHERE id=1",
+            [], |r| r.get(0)).optional().map_err(sql_error)?;
+        if let Some(current) = current {
+            if current != pair { return Err(denied()); }
+            return tx.commit().map_err(sql_error);
+        }
         tx.execute("INSERT INTO lan_peer VALUES(1,?1,0,0,1,0,0,0)", [pair]).map_err(sql_error)?;
         tx.commit().map_err(sql_error)
     }
@@ -82,6 +92,9 @@ impl Store {
         // Never touch another identity's outbox during that recovery.
         let current: Option<String> = tx.query_row("SELECT pair FROM lan_peer WHERE id=1",
             [], |r| r.get(0)).optional().map_err(sql_error)?;
+        if !pair.is_empty() && current.as_deref().is_some_and(|bound| bound != pair) {
+            return Err(denied());
+        }
         if pair.is_empty() || current.as_deref() == Some(pair) {
             tx.execute_batch("DELETE FROM lan_outbox; DELETE FROM lan_peer;").map_err(sql_error)?;
         }

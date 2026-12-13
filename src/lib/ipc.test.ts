@@ -529,3 +529,13 @@ it("validates merged copy requests and ordered receipts against shared fixtures"
     expect(parseCopyMergedTextResult(value, request.value).ok, JSON.stringify(value)).toBe(valid);
   }
 });
+
+it("accepts a paired history label without importing the remote process name", () => {
+  const entry = {
+    id: "12", captured_at_ms: 1000, kind: "text", preview: "hi",
+    format_names: ["CF_UNICODETEXT"], omitted_format_count: 0, payload_bytes: 6,
+    source_process: null, source_confidence: "remote", favorited: false,
+  };
+  expect(parseClipSummary(entry).ok).toBe(true);
+  expect(parseClipSummary({ ...entry, source_process: "private.exe" }).ok).toBe(false);
+});

@@ -7,24 +7,61 @@ type Block = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 #[derive(Default)]
 struct Mail {
     block: Mutex<Option<Block>>,
+    preparing: Mutex<Option<Block>>,
+    owner: Mutex<Option<String>>,
+    reject: AtomicBool,
     active: Mutex<Option<String>>,
+    prepared: Mutex<Option<String>>,
     queued: Mutex<Option<u64>>,
     received: Mutex<Vec<u64>>,
     revoked: Mutex<Vec<String>>,
     activations: AtomicUsize,
+    publishes: AtomicUsize,
+    fail_publish: AtomicBool,
     fail_activate: AtomicBool,
     fail_revoke: AtomicBool,
 }
 
 impl Mailbox for Mail {
-    fn bind(&self, pair: &str) -> io::Result<()> { self.activate(pair, true) }
+    fn paired(&self) -> io::Result<Option<String>> {
+        Ok(self.owner.lock().unwrap().clone())
+    }
+
+    fn bind(&self, pair: &str) -> io::Result<()> {
+        let mut owner = self.owner.lock().unwrap();
+        if owner.as_deref().is_some_and(|previous| previous != pair) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        *owner = Some(pair.to_owned());
+        Ok(())
+    }
+
+    fn suspend(&self) {
+        self.active.lock().unwrap().take();
+        self.prepared.lock().unwrap().take();
+    }
 
     fn activate(&self, pair: &str, active: bool) -> io::Result<()> {
+        if let Some((entered, wait)) = self.preparing.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(8)).unwrap();
+        }
         self.activations.fetch_add(1, Ordering::Relaxed);
         if self.fail_activate.load(Ordering::Acquire) {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        *self.active.lock().unwrap() = active.then(|| pair.to_owned());
+        *self.prepared.lock().unwrap() = active.then(|| pair.to_owned());
+        Ok(())
+    }
+
+    fn publish(&self, pair: &str) -> io::Result<()> {
+        self.publishes.fetch_add(1, Ordering::Relaxed);
+        if self.fail_publish.load(Ordering::Acquire)
+            || self.prepared.lock().unwrap().as_deref() != Some(pair)
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        *self.active.lock().unwrap() = Some(pair.to_owned());
         Ok(())
     }
 
@@ -33,6 +70,7 @@ impl Mailbox for Mail {
             return Err(ErrorKind::PermissionDenied.into());
         }
         self.revoked.lock().unwrap().push(pair.to_owned());
+        self.owner.lock().unwrap().take();
         self.queued.lock().unwrap().take();
         Ok(())
     }
@@ -47,6 +85,9 @@ impl Mailbox for Mail {
     }
 
     fn accept(&self, pair: &str, msg: Envelope) -> io::Result<()> {
+        if self.reject.load(Ordering::Acquire) {
+            return Err(ErrorKind::StorageFull.into());
+        }
         assert_eq!(self.active.lock().unwrap().as_deref(), Some(pair));
         assert_eq!(msg.body, [7, 0, 21]);
         self.received.lock().unwrap().push(msg.seq);
@@ -283,8 +324,8 @@ fn pending_activation_and_failed_revocation_cannot_resume_work() {
 #[test]
 fn activation_failure_and_pause_failure_remain_inactive() {
     let dir = directory();
-    saved_device(dir.clone(), Mode::Active);
     let mail = Arc::new(Mail::default());
+    mail.bind(&saved_device(dir.clone(), Mode::Active)).unwrap();
     mail.fail_activate.store(true, Ordering::Release);
     let failed = Service::open_loopback(dir.clone(), mail.clone());
     assert!(failed.active_pair().is_none());
@@ -320,7 +361,29 @@ fn shutdown_timeout_retains_join_ownership_until_callback_returns() {
     assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
     assert!(b.active_pair().is_none());
     assert!(b.worker.lock().unwrap().is_some());
+    assert!(mail_b.active.lock().unwrap().is_none());
     assert_eq!(b.status().error, Some("shutdown"));
+    release.send(()).unwrap();
+    close(&b);
+    close(&a);
+}
+
+#[test]
+fn review_channel_timed_out_pause_closes_admission_before_worker_join() {
+    let mail = Arc::new(Mail::default());
+    let a = Service::open_loopback(directory(), Arc::new(Mail::default()));
+    let dir = directory();
+    let b = Service::open_loopback(dir.clone(), mail.clone());
+    let (entered, observed) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *mail.block.lock().unwrap() = Some((entered, wait));
+    let code = prepare(&a, &b);
+    b.apply(Action::Confirm { code }).unwrap();
+    observed.recv_timeout(Duration::from_secs(6)).unwrap();
+    assert!(mail.active.lock().unwrap().is_some());
+    assert!(matches!(b.apply(Action::Pause {}), Err(e) if e.kind() == ErrorKind::TimedOut));
+    assert!(b.active_pair().is_none() && mail.active.lock().unwrap().is_none());
+    assert!(Vault::load(dir, true).0.device.unwrap().mode == Mode::Paused);
     release.send(()).unwrap();
     close(&b);
     close(&a);
@@ -329,8 +392,8 @@ fn shutdown_timeout_retains_join_ownership_until_callback_returns() {
 #[test]
 fn externally_changed_config_is_preserved_and_blocks_pause() {
     let dir = directory();
-    saved_device(dir.clone(), Mode::Active);
     let mail = Arc::new(Mail::default());
+    mail.bind(&saved_device(dir.clone(), Mode::Active)).unwrap();
     let service = Service::open_loopback(dir.clone(), mail.clone());
     wait(&service, "listening");
     let file = dir.join(vault::NAME);
@@ -354,4 +417,211 @@ fn stale_corruption_view_cannot_clear_unrelated_queues() {
     assert!(mail.revoked.lock().unwrap().is_empty());
     assert_eq!(std::fs::read(file).unwrap(), b"replaced");
     close(&service);
+}
+
+#[test]
+fn review_channel_ticket_is_not_a_pair_identifier() {
+    let service = Service::open_loopback(directory(), Arc::new(Mail::default()));
+    let view = serde_json::to_value(service.status()).unwrap();
+    assert_eq!(view["ticket"].as_str().map(str::len), Some(32));
+    close(&service);
+}
+
+#[test]
+fn review_channel_delayed_revoke_resume_and_send_are_bound_to_a_ticket() {
+    let dir = directory();
+    let mail = Arc::new(Mail::default());
+    let original = saved_device(dir.clone(), Mode::Paused);
+    mail.bind(&original).unwrap();
+    let service = Service::open_loopback(dir, mail.clone());
+    let paused = service.status().ticket;
+    assert_ne!(paused, original);
+    assert!(paused.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    let live = service.apply_checked(&paused, Action::Resume {}).unwrap().ticket;
+    service.with_active(&live, |pair| {
+        assert_eq!(pair, original);
+        assert_eq!(service.status().ticket, live);
+        assert!(service.apply_checked(&live, Action::Revoke {}).is_err());
+    }).unwrap();
+    let again = service.apply_checked(&live, Action::Pause {}).unwrap().ticket;
+    assert!(service.apply_checked(&paused, Action::Resume {}).is_err());
+    assert!(service.with_active(&live, |_| panic!()).is_err());
+    assert!(service.with_active(&again, |_| panic!()).is_err());
+    service.apply_checked(&again, Action::Revoke {}).unwrap();
+    let other = Service::open_loopback(directory(), Arc::new(Mail::default()));
+    let code = prepare(&service, &other);
+    other.apply(Action::Confirm { code }).unwrap();
+    wait(&service, "connected");
+    let replacement = service.active_pair().unwrap();
+    assert_ne!(original, replacement);
+    assert!(service.apply_checked(&again, Action::Revoke {}).is_err());
+    assert!(service.with_active(&live, |_| panic!()).is_err());
+    assert_eq!(service.active_pair(), Some(replacement));
+    assert_eq!(*mail.revoked.lock().unwrap(), [original]);
+    close(&service);
+    close(&other);
+}
+
+#[test]
+fn review_channel_failed_publication_stays_inert_and_resumes_with_matching_pin() {
+    let (ma, mb) = (Arc::new(Mail::default()), Arc::new(Mail::default()));
+    let a = Service::open_loopback(directory(), ma.clone());
+    let b = Service::open_loopback(directory(), mb.clone());
+    mb.fail_publish.store(true, Ordering::Release);
+    let code = prepare(&a, &b);
+    b.apply(Action::Confirm { code }).unwrap();
+    until(|| a.status().error.is_some() || a.active_pair().is_some());
+    assert!(a.active_pair().is_none() && b.active_pair().is_none());
+    assert!(ma.active.lock().unwrap().is_none());
+    assert!(mb.publishes.load(Ordering::Acquire) > 0);
+    mb.fail_publish.store(false, Ordering::Release);
+    wait(&a, "connected");
+    wait(&b, "connected");
+    assert_eq!(ma.paired().unwrap(), a.active_pair());
+    assert_eq!(mb.paired().unwrap(), b.active_pair());
+    let publishes = mb.publishes.load(Ordering::Acquire);
+    a.apply(Action::Pause {}).unwrap();
+    wait(&b, "reconnecting");
+    a.apply(Action::Resume {}).unwrap();
+    wait(&b, "connected");
+    assert_eq!(mb.publishes.load(Ordering::Acquire), publishes);
+    close(&a);
+    close(&b);
+}
+
+#[test]
+fn review_channel_missing_sidecar_blocks_orphaned_queue_until_explicit_reset() {
+    let mail = Arc::new(Mail::default());
+    let pair = uuid::Uuid::new_v4().simple().to_string();
+    *mail.owner.lock().unwrap() = Some(pair.clone());
+    *mail.queued.lock().unwrap() = Some(7);
+    let service = Service::open_loopback(directory(), mail.clone());
+    assert_eq!(service.status().actions, ["revoke"]);
+    assert_eq!(service.status().error, Some("config"));
+    assert!(service.active_pair().is_none() && service.worker.lock().unwrap().is_none());
+    assert_eq!(*mail.queued.lock().unwrap(), Some(7));
+    service.apply(Action::Revoke {}).unwrap();
+    assert_eq!(*mail.revoked.lock().unwrap(), [pair]);
+    assert_eq!(service.status().phase, "unpaired");
+    close(&service);
+}
+
+#[test]
+fn review_channel_failed_first_stage_can_cancel_with_no_persistent_state() {
+    let dir = directory();
+    let a = Service::open_loopback(dir.clone(), Arc::new(Mail::default()));
+    let b = Service::open_loopback(directory(), Arc::new(Mail::default()));
+    let code = prepare(&a, &b);
+    let missing = dir.join("unavailable");
+    *a.core.vault.lock().unwrap() = Vault::load(missing.clone(), true).0;
+    b.apply(Action::Confirm { code }).unwrap();
+    wait(&a, "error");
+    assert!(a.active_pair().is_none());
+    std::fs::create_dir_all(missing).unwrap();
+    a.apply(Action::Cancel {}).unwrap();
+    assert_eq!(a.status().phase, "unpaired");
+    close(&a);
+    close(&b);
+}
+
+#[test]
+fn review_channel_rejected_connector_does_not_starve_listener() {
+    let (ma, mb) = (Arc::new(Mail::default()), Arc::new(Mail::default()));
+    let a = Service::open_loopback(directory(), ma.clone());
+    let b = Service::open_loopback(directory(), mb.clone());
+    ma.reject.store(true, Ordering::Release);
+    *ma.queued.lock().unwrap() = Some(1);
+    *mb.queued.lock().unwrap() = Some(2);
+    let code = prepare(&a, &b);
+    b.apply(Action::Confirm { code }).unwrap();
+    until(|| ma.queued.lock().unwrap().is_none());
+    assert_eq!(*mb.received.lock().unwrap(), [1]);
+    assert_eq!(*mb.queued.lock().unwrap(), Some(2));
+    until(|| b.status().error == Some("storage"));
+    ma.reject.store(false, Ordering::Release);
+    until(|| mb.queued.lock().unwrap().is_none() && b.status().error.is_none());
+    assert_eq!(*ma.received.lock().unwrap(), [2]);
+    close(&a);
+    close(&b);
+}
+
+#[test]
+fn review_channel_failed_activation_does_not_open_either_direction() {
+    let (ma, mb) = (Arc::new(Mail::default()), Arc::new(Mail::default()));
+    let a = Service::open_loopback(directory(), ma.clone());
+    let b = Service::open_loopback(directory(), mb.clone());
+    mb.fail_activate.store(true, Ordering::Release);
+    let code = prepare(&a, &b);
+    b.apply(Action::Confirm { code }).unwrap();
+    until(|| a.status().error.is_some() && b.status().error.is_some());
+    for service in [&a, &b] {
+        assert!(service.active_pair().is_none());
+        assert_eq!(service.status().actions, ["revoke"]);
+    }
+    assert!(ma.active.lock().unwrap().is_none() && mb.active.lock().unwrap().is_none());
+    assert_eq!(ma.publishes.load(Ordering::Acquire), 0);
+    assert_eq!(mb.publishes.load(Ordering::Acquire), 0);
+    mb.fail_activate.store(false, Ordering::Release);
+    for service in [&a, &b] {
+        service.apply(Action::Revoke {}).unwrap();
+        close(service);
+    }
+}
+
+#[test]
+fn review_channel_matching_pending_restart_needs_pinned_completion() {
+    let (ma, mb) = (Arc::new(Mail::default()), Arc::new(Mail::default()));
+    let (da, db) = (directory(), directory());
+    let a = Service::open_loopback(da.clone(), ma.clone());
+    let b = Service::open_loopback(db.clone(), mb.clone());
+    mb.fail_activate.store(true, Ordering::Release);
+    let code = prepare(&a, &b);
+    b.apply(Action::Confirm { code }).unwrap();
+    until(|| a.status().error.is_some() && b.status().error.is_some());
+    close(&a);
+    close(&b);
+    assert!(Vault::load(da.clone(), true).0.device.unwrap().mode == Mode::Ready);
+    assert!(Vault::load(db.clone(), true).0.device.unwrap().mode == Mode::Pending);
+    mb.fail_activate.store(false, Ordering::Release);
+    let a = Service::open_loopback(da, ma.clone());
+    assert_eq!(a.status().actions, ["revoke"]);
+    assert!(a.with_active(&a.status().ticket, |_| panic!()).is_err());
+    let b = Service::open_loopback(db, mb.clone());
+    wait(&a, "connected");
+    wait(&b, "connected");
+    assert_eq!(a.active_pair(), ma.paired().unwrap());
+    assert_eq!(b.active_pair(), mb.paired().unwrap());
+    close(&a);
+    close(&b);
+}
+
+#[test]
+fn review_channel_peer_cannot_restart_active_if_final_storage_never_became_ready() {
+    let (ma, mb) = (Arc::new(Mail::default()), Arc::new(Mail::default()));
+    let (da, db) = (directory(), directory());
+    let a = Service::open_loopback(da.clone(), ma.clone());
+    let b = Service::open_loopback(db.clone(), mb.clone());
+    let (entered, observed) = std::sync::mpsc::channel();
+    let (release, wait_for_release) = std::sync::mpsc::channel();
+    *mb.preparing.lock().unwrap() = Some((entered, wait_for_release));
+    let code = prepare(&a, &b);
+    b.apply(Action::Confirm { code }).unwrap();
+    observed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(ma.publishes.load(Ordering::Acquire), 0);
+    let file = db.join(vault::NAME);
+    std::fs::write(&file, b"external").unwrap();
+    release.send(()).unwrap();
+    wait(&b, "error");
+    assert_eq!(b.status().error, Some("config"));
+    until(|| a.status().error.is_some());
+    assert_eq!(std::fs::read(file).unwrap(), b"external");
+    assert_eq!(ma.publishes.load(Ordering::Acquire), 0);
+    assert!(a.active_pair().is_none() && b.active_pair().is_none());
+    close(&a);
+    close(&b);
+    let reopened = Service::open_loopback(da, ma.clone());
+    assert!(reopened.active_pair().is_none());
+    assert!(ma.active.lock().unwrap().is_none());
+    assert_eq!(reopened.status().actions, ["revoke"]);
+    close(&reopened);
 }

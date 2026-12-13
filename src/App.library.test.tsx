@@ -793,3 +793,54 @@ it("does not authorize on an invalid preview response", async () => {
   expect(screen.queryByRole("button", { name: "授权只读访问" })).toBeNull();
   expect(screen.queryByDisplayValue(token)).toBeNull();
 });
+
+it("exposes pairing only on the main host, labels received rows and reloads an open library by choice", async () => {
+  let arrival!: () => void;
+  const host: DesktopBridge = {
+    ...bridge,
+    onLibraryReceived: async cb => { arrival = cb; return () => {}; },
+    list: async id => ({ request_id: id, normalized_query: "", next_cursor: null,
+      summaries: [{ ...rows[0], source_confidence: "remote", source_process: null }] }),
+  };
+  render(<App bridge={host} />);
+  await screen.findByText("摘要1");
+  expect(screen.getAllByText("来自配对设备").length).toBeGreaterThan(0);
+  expect(screen.getByText("局域网同步")).toBeTruthy();
+  click("集合与模板");
+  await screen.findByText("局域网发送集合");
+  const received = { ...second, id: crypto.randomUUID(), name: "收到 · 样例" };
+  act(() => arrival());
+  expect(screen.queryByText(received.name)).toBeNull();
+  invoke.mockResolvedValueOnce({ ...library, revision: "5", collections: [...library.collections, received] });
+  click("载入收到的集合");
+  await screen.findByText(received.name);
+  expect((screen.getByLabelText("当前集合") as HTMLSelectElement).value).toBe(received.id);
+  expect(invoke.mock.calls.every(([command]) => !command.startsWith("lan_"))).toBe(true);
+});
+
+it("keeps an open draft while loading a newly appended device collection", async () => {
+  let arrival!: () => void;
+  const host: DesktopBridge = {
+    ...bridge, onLibraryReceived: async cb => { arrival = cb; return () => {}; },
+  };
+  render(<App bridge={host} />);
+  await screen.findByText("摘要1");
+  click("集合与模板");
+  await screen.findByLabelText("当前集合");
+  click("添加材料");
+  fill("材料正文", "未保存草稿");
+  act(() => arrival());
+  const incoming = { ...second, id: crypto.randomUUID(), name: "收到 · 样例" };
+  const loaded = { ...library, revision: "5", collections: [...library.collections, incoming] };
+  invoke.mockResolvedValueOnce(loaded);
+  click("载入收到的集合");
+  await waitFor(() => expect(screen.queryByText("载入收到的集合")).toBeNull());
+  expect(screen.getByDisplayValue("未保存草稿")).toBeTruthy();
+  invoke.mockImplementationOnce(async (_, args) => ({ ...args.request.library, revision: "6" }));
+  click("保存材料");
+  await screen.findByText("已保存。");
+  const saved = invoke.mock.lastCall![1].request.library;
+  expect(saved.revision).toBe("5");
+  expect(saved.collections[0].items[1].text).toBe("未保存草稿");
+  expect(saved.collections[2]).toEqual(incoming);
+});

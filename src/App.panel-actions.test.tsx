@@ -198,7 +198,7 @@ it("only appends through a fresh Ctrl+Shift+S and reports a missing destination"
 });
 
 it("assigns a PNG history selection to the quick collection and identifies the image result", async () => {
-  const append = vi.fn(async () => "项目");
+  const append = vi.fn(async () => ({ name: "项目", material: "png" as const }));
   const f = await fixture(true, append);
   click(screen.getByText("摘录3"));
   stroke(f.list, "S", "KeyS", { ctrlKey: true, shiftKey: true });
@@ -208,7 +208,7 @@ it("assigns a PNG history selection to the quick collection and identifies the i
 });
 
 it("uses text for a mixed history selection and blocks an HTML-only selection before IPC", async () => {
-  const append = vi.fn(async () => "项目");
+  const append = vi.fn(async () => ({ name: "项目", material: "text" as const }));
   await fixture(false, append, undefined, ["CF_UNICODETEXT", "PNG"]);
   click(screen.getByText("摘录3"));
   click(screen.getByRole("button", { name: "加入快捷集合" }));
@@ -234,7 +234,7 @@ it("reports a definite capacity failure without hiding it as an unknown append r
 });
 
 it("respects an existing global Ctrl+Shift+S and preserves a clickable collection entry", async () => {
-  const append = vi.fn(async () => "项目");
+  const append = vi.fn(async () => ({ name: "项目", material: "text" as const }));
   const binding = { modifiers: "ctrl_shift", key: "S" } as const;
   const hotkey = {
     available: true, snapshot: vi.fn(async () => ({
@@ -271,4 +271,28 @@ it("Ctrl+D and Shift+Enter activate only the browsed item", async () => {
   stroke(f.list, "Enter", "Enter", { shiftKey: true });
   await screen.findByText("已发送粘贴指令，请在目标应用确认。");
   expect(f.listEnter.mock.calls).toEqual([[expect.any(String), "7"]]);
+});
+
+it.each([1, 5, 6])("cancels a body press after %i pixels of movement even when it returns", async distance => {
+  const f = await fixture();
+  enable("单击回贴");
+  fireEvent.pointerDown(f.first, { ...primary, clientX: 10, clientY: 10 });
+  fireEvent.pointerMove(f.first, { ...primary, buttons: 1, clientX: 10 + distance, clientY: 10 });
+  fireEvent.pointerUp(f.first, { ...primary, clientX: 10, clientY: 10 });
+  fireEvent.click(f.first, { detail: 1, clientX: 10, clientY: 10 });
+  expect(f.paste).not.toHaveBeenCalled();
+  fireEvent.pointerDown(f.first, { ...primary, clientX: 10, clientY: 10 });
+  fireEvent.pointerUp(f.first, { ...primary, clientX: 10 + distance, clientY: 10 });
+  fireEvent.click(f.first, { detail: 1, clientX: 10 + distance, clientY: 10 });
+  expect(f.paste).not.toHaveBeenCalled();
+  expect(f.copy).not.toHaveBeenCalled();
+});
+
+it("reports the actual image receipt when a mixed row has no usable text", async () => {
+  const append = vi.fn(async () => ({ name: "项目", material: "png" as const }));
+  await fixture(false, append, undefined, ["CF_UNICODETEXT", "PNG"]);
+  click(screen.getByText("摘录3"));
+  click(screen.getByRole("button", { name: "加入快捷集合" }));
+  await screen.findByText("图片已加入「项目」。");
+  expect(append).toHaveBeenCalledExactlyOnceWith("3");
 });

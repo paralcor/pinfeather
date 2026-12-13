@@ -181,6 +181,42 @@ mod editor_paste {
     }
 
     #[test]
+    fn followup_quick_collection_checks_the_body_and_reports_what_was_saved() {
+        use crate::store::library::{Collection, LibraryRequest};
+        let png = crate::png_clip::sample_png(3, 2);
+        for (body, with_png) in [("", true), (" \t\r\n　", true), ("正文", true), ("  ", false)] {
+            let mut formats = vec![text(body)];
+            if with_png { formats.push(png_wire(&png)); }
+            let data = fixture(formats);
+            let rt = &data.runtime;
+            let mut library = rt.materials(LibraryRequest::Load).unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            library.collections.push(Collection { id: id.clone(), name: "示例".into(), items: vec![] });
+            let before = rt.materials(LibraryRequest::Save { library }).unwrap();
+            let panel = PanelSessions::new(true);
+            let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+            panel.ready(&session, &TestWindow).unwrap();
+            rt.choose_collection(&before.revision, Some(id)).unwrap();
+            let result = rt.append_to_current(&panel, &session, "1".into());
+            let after = rt.materials(LibraryRequest::Load).unwrap();
+            if !with_png {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, ErrorCode::InvalidInput);
+                assert!(error.message.contains("neither nonblank Unicode text nor a valid PNG"));
+                assert_eq!(after, before);
+                continue;
+            }
+            let kind = if body.trim().is_empty() { "png" } else { "text" };
+            assert_eq!(serde_json::json!(result.unwrap()), serde_json::json!(["示例", kind]));
+            assert_eq!(after.collections[0].items.len(), 1);
+            let saved = &after.collections[0].items[0];
+            assert_eq!(saved.png.is_some(), body.trim().is_empty());
+            assert_eq!(saved.text, if body.trim().is_empty() { "" } else { body });
+            assert_eq!(data.control.written.lock().unwrap().emptied, 0);
+        }
+    }
+
+    #[test]
     fn quick_collection_requires_a_current_selection_and_live_panel() {
         use crate::store::library::{Collection, LibraryRequest};
         let data = fixture(vec![text("保留历史原文")]);
@@ -197,7 +233,8 @@ mod editor_paste {
         rt.choose_collection(&before.revision, Some(uuid.clone())).unwrap();
         assert!(rt.append_to_current(&panel, "expired", "1".into()).is_err());
         assert_eq!(rt.materials(LibraryRequest::Load).unwrap(), before);
-        assert_eq!(rt.append_to_current(&panel, &session, "1".into()).unwrap().as_deref(), Some("项目"));
+        assert_eq!(rt.append_to_current(&panel, &session, "1".into()).unwrap(),
+            Some(("项目".into(), materials::AppendedMaterial::Text)));
         let mut saved = rt.materials(LibraryRequest::Load).unwrap();
         assert_eq!(saved.collections[0].items.len(), 1);
         assert_eq!(saved.collections[0].items[0].text, "保留历史原文");
@@ -271,6 +308,51 @@ mod editor_paste {
     }
     fn desktop_observation() -> crate::auto_paste::Observation {
         crate::auto_paste::Observation { editable_edge: false, ime: crate::auto_paste::Ime::Idle, ..auto_observation() }
+    }
+
+    #[test]
+    fn followup_hotkey_target_changed_click_allows_only_a_fresh_enter_copy() {
+        struct ChangedIme;
+        impl crate::auto_paste::TargetValidity for ChangedIme {
+            fn valid(&self) -> bool { true }
+            fn desktop_ime_epoch(&self) -> Option<u32> { Some(2) }
+        }
+        let data = fixture(vec![text("copy after target change")]);
+        let host = Host::new(true);
+        let panel = Arc::new(PanelSessions::new(true));
+        let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+        assert!(host.coordinator.bind_desktop(&session, &desktop_observation()));
+        panel.ready(&session, &TestWindow).unwrap();
+        let io = auto_ports(&data);
+        let request = |id: &str, list: bool| host.desktop_action_with(&panel, &Request {
+            session_id: session.clone(), request_id: id.into(), clip_id: "1".into(),
+        }, list, |_| (DesktopFixturePorts {
+            io: io.clone(), panel: panel.clone(), held_trigger: false,
+            boundary: Box::new(|_| panic!("spent target cannot restore or dispatch")),
+        }, (!list).then(|| Arc::new(ChangedIme) as Arc<dyn crate::auto_paste::TargetValidity>)));
+
+        let click = request("click", false).unwrap();
+        assert_eq!(click.reason.as_deref(), Some("target_changed"));
+        assert_eq!(click.clipboard, ClipboardFact::NotWritten);
+        assert_eq!(click.input, InputFact::NotSent);
+        assert!(!click.eligible);
+        assert_eq!(panel.snapshot().phase, "ready");
+        assert_eq!(request("click", true).unwrap().operation_id, click.operation_id);
+        assert!(request("another-click", false).is_err());
+        assert_eq!(data.control.written.lock().unwrap().calls, 0);
+        assert_eq!(io.sends.load(Ordering::Acquire), 0);
+
+        let copied = request("enter", true).unwrap();
+        assert_ne!(click.operation_id, copied.operation_id);
+        assert_eq!(copied.reason.as_deref(), Some("copied"));
+        assert_eq!(copied.clipboard, ClipboardFact::Written);
+        assert_eq!(copied.input, InputFact::NotSent);
+        assert_eq!(panel.snapshot().phase, "hidden");
+        assert_eq!(request("enter", true).unwrap().operation_id, copied.operation_id);
+        assert!(request("click", true).is_err());
+        assert!(request("click", false).is_err());
+        assert_eq!(data.control.written.lock().unwrap().emptied, 1);
+        assert_eq!(io.sends.load(Ordering::Acquire), 0);
     }
 
     #[test]

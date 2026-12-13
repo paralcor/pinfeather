@@ -1,4 +1,6 @@
 //! The caller is the Tauri-injected window, never a client-supplied label.
+#[path="lan_commands.rs"]
+pub(crate) mod lan;
 #[path="material_commands.rs"]
 pub(crate) mod materials;
 #[path="history_commands.rs"]

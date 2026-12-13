@@ -13,6 +13,8 @@ enum SettingsEdit {
 
 struct WritePermit(Arc<AtomicBool>);
 impl Drop for WritePermit {fn drop(&mut self){self.0.store(false,Ordering::Release);}}
+#[path="devices.rs"]
+pub(crate) mod devices;
 #[path="materials.rs"]
 pub(crate) mod materials;
 #[path="daily.rs"]
@@ -149,6 +151,7 @@ pub enum HistoryManagement {
 pub struct HistoryManagementResult { pub items:u64, pub favorites:u64, pub deleted:u64, pub backup_path:Option<String> }
 
 enum Query {
+    Device(devices::Work, Instant, SyncSender<ContractResult<devices::Reply>>),
     MaterialImages(String, Vec<String>, Instant, SyncSender<ContractResult<materials::Images>>),
     Library(crate::store::library::LibraryRequest, Instant, SyncSender<ContractResult<crate::store::library::Library>>),
     AutoCopy(i64,u32,Arc<crate::auto_paste::Cancellation>,Arc<WritePermit>,SyncSender<Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>>),
@@ -167,10 +170,11 @@ enum Query {
 }
 pub struct HostRuntime {
     // The main window alone can designate the quick-panel destination for this run.
-    material_gate: Mutex<Option<String>>,
+    material_gate: Arc<Mutex<Option<String>>>,
+    devices: devices::Devices,
     thumbnail_gate: Mutex<()>,
     clean_preview: Mutex<Option<cleaning::Preview>>,
-    sharing: crate::sharing::Sharing,
+    sharing: Arc<crate::sharing::Sharing>,
     pub shared:Arc<SharedRuntime>,
     queries:SyncSender<Query>,
     storage:Mutex<Option<JoinHandle<()>>>,
@@ -390,6 +394,10 @@ impl SharedRuntime {
         let source=s.queue.front().unwrap().snapshot.response.owner.process.clone();
         if !s.owner_allowed(source.as_deref()){s.pop_queued();s.counters.ignored+=1;drop(s);drop(gate);self.notify_status();return true;}
         let mut item=s.pop_queued().unwrap();
+        let destination = s.transfer_destination(&item.ticket).map(str::to_owned);
+        let transfer_allowed = item.snapshot.response.transfer_allowed
+            && !item.snapshot.response.cloud_marker_anomaly
+            && !item.snapshot.contains_grant && item.snapshot.internal_origin.is_none();
         let candidate=if s.double_copy_enabled {daily::Candidate::from_capture(&item)} else {None};
         let previous=s.previous_copy.take();
         let bytes=item.snapshot.payloads.iter().map(|p|p.data.len() as u64).sum::<u64>();
@@ -398,7 +406,7 @@ impl SharedRuntime {
         let source=item.snapshot.response.owner.process.clone();
         let mut snapshot=crate::store::Snapshot{capture_id:item.ticket.message.capture_id.clone(),captured_at_ms:item.captured_at_ms,source_confidence:if source.is_some(){crate::store::SourceConfidence::Owner}else{crate::store::SourceConfidence::Unknown},source_process:source,omitted_formats:std::mem::take(&mut item.snapshot.response.omitted_formats),payloads:std::mem::take(&mut item.snapshot.payloads)};
         let repeated=item.favorite_on_retry || matches!((&candidate,&previous),(Some(now),Some(prior)) if now.repeated(prior,store,&snapshot));
-        let result=store.insert_capture(&snapshot,repeated);
+        let result = store.insert_local(&snapshot, repeated, transfer_allowed, destination.as_deref());
         let mut auto_favorite=None;
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.storage_inflight=(0,0);
         let history=match result {
@@ -579,7 +587,7 @@ impl HostRuntime {
             drop(store);
             storage_shared.notify_status();
         });
-        let runtime=Self{clean_preview:Mutex::new(None),material_gate:Mutex::new(None),thumbnail_gate:Mutex::new(()),sharing:Default::default(),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
+        let runtime=Self{clean_preview:Mutex::new(None),material_gate:Default::default(),devices:Default::default(),thumbnail_gate:Mutex::new(()),sharing:Default::default(),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
         let receive = || ready_rx.recv_timeout(startup_deadline.saturating_duration_since(Instant::now()));
         let initial = match receive() {
             Ok(StorageStartup::Ready(Some(startup))) => Some((startup, false)),
@@ -1083,6 +1091,7 @@ impl HostRuntime {
     #[cfg(feature="test-fixtures")]
     pub fn set_test_fault(&self,enabled:bool)->ContractResult<()> {let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::Fault(enabled,tx)).map_err(|_|unavailable())?;self.shared.wake.notify_all();rx.recv_timeout(Duration::from_secs(3)).map_err(|_|unavailable())?}
     pub fn begin_shutdown(&self,deadline:Instant){
+        self.devices.begin_close();
         self.sharing.seal();
         {let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.closing.publish(deadline);state.stop_observing();}
         self.shared.dynamic.clear();
@@ -1108,13 +1117,15 @@ impl HostRuntime {
         let startup_pending=state.startup_capture_writes.saving != 0;
         let automatic_cleaning_pending=state.automatic_cleaning_saving;
         drop(state);
+        let devices = self.devices.shutdown(deadline, &self.shared);
         let capture=finish_thread(&self.capture,deadline,&self.shared.cleanup_failed);
         let storage=finish_thread(&self.storage,deadline,&self.shared.cleanup_failed);
         let writer = finish_thread(&self.startup_writer, deadline, &self.shared.cleanup_failed);
         let terminal=self.shared.cleanup_failed.load(Ordering::Acquire);
-        if capture.is_err()||storage.is_err()||writer.is_err()||terminal||settings_pending||startup_pending||automatic_cleaning_pending{
+        if devices.is_err()||capture.is_err()||storage.is_err()||writer.is_err()||terminal||settings_pending||startup_pending||automatic_cleaning_pending{
             let mut errors=self.shared.cleanup_errors.lock().unwrap_or_else(|e|e.into_inner()).clone();
             if capture.is_err(){errors.push("抓取资源仍在回收或已失败".into());}if storage.is_err(){errors.push("存储资源仍在回收或已失败".into());}
+            if devices.is_err(){errors.push("局域网同步资源仍在回收或已失败".into());}
             if settings_pending{errors.push("设置保存仍在结束；尚不能退出".into());}
             if automatic_cleaning_pending{errors.push("自动清洗设置仍在保存；尚不能退出".into());}
             if startup_pending{errors.push("启动恢复设置仍在保存；尚不能退出".into());}
@@ -1391,6 +1402,9 @@ fn favorite_on_storage(
 fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<Query>,read_preference:impl Fn(&Path)->std::io::Result<Option<Vec<u8>>>){
     loop {
         for _ in 0..4 {match queries.try_recv(){
+            Ok(Query::Device(work, deadline, reply)) => {
+                let _ = reply.send(devices::on_storage(shared, store, work, deadline));
+            }
             Ok(Query::AutoCopy(id,baseline,cancel,permit,reply))=>{
                 use crate::auto_paste::ClipboardFact;
                 let(result,receipt)=execute_copy_checked(shared,store,CopySource::ReuseText(id),cancel.deadline(),Some((baseline,cancel.clone())));

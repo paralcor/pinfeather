@@ -69,7 +69,8 @@ impl Snapshot {
         self.phase == "terminal" && self.clipboard == ClipboardFact::NotWritten
             && self.input == InputFact::NotSent
             && (self.editor_result == Some(EditorResult::Refused)
-                || matches!(self.reason.as_deref(), Some("busy" | "permission_unknown" | "write_not_executed" | "timeout")))
+                || matches!(self.reason.as_deref(),
+                    Some("busy" | "permission_unknown" | "write_not_executed" | "timeout" | "target_changed")))
     }
 }
 mod desktop;

@@ -178,7 +178,9 @@ impl PanelSessions {
             if matches!(s.phase,Phase::Stopping|Phase::Unavailable)||expected_revision.is_some_and(|r|r!=s.revision){return Err(denied());}
             let deadline = native.as_ref().map(|(_, deadline)| *deadline)
                 .or_else(|| copy_origin.as_ref().map(|(_, deadline)| *deadline));
-            let register = || {
+            // Own the panel guard so an expired dispatch can release it with
+            // the unused binding before notifying this same panel.
+            let register = move || {
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) { return Err(denied()); }
                 if !bind() || auto.as_ref().is_some_and(|p|!p.bind_panel(&id)){return Err(denied());}
                 if s.editor.is_some() { self.trace_editor(EditorPanelEvent::Replaced); }
@@ -731,6 +733,7 @@ impl DispatchGate {
         if !state.pending.as_ref().is_some_and(|pending| pending.ticket == ticket) { return Err(denied()); }
         if let Some(expired) = state.take_expired(Instant::now()) {
             drop(state);
+            drop(install); // Timeout notification re-enters PanelSessions::hotkey.
             self.revoke_expired(expired, NativeEditorTarget::revoke);
             return Err(denied());
         }
@@ -1275,6 +1278,44 @@ mod tests {
         assert!(panel.ready_desktop(&session, &window, &host).is_err());
         assert!(host.coordinator.snapshot().eligible);
         assert!(host.generation_is(generation));
+    }
+
+    #[test]
+    fn followup_hotkey_expiry_at_commit_can_publish_and_reopen() {
+        let panel = Arc::new(PanelSessions::new(true));
+        let window = Arc::new(Window::default());
+        let gate = DispatchGate::default();
+        let now = Instant::now();
+        let budget = Some(Duration::from_secs(2));
+        let ticket = gate.begin_with_trigger(now, budget, 0, || {}).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        gate.on_timeout(ticket, {
+            let (panel, window, calls) = (panel.clone(), window.clone(), calls.clone());
+            move || {
+                // Probe the exact re-entry lock without blocking a failing test.
+                assert!(panel.state.try_lock().is_ok(), "timeout callback still holds the panel lock");
+                calls.fetch_add(1, Ordering::Release);
+                panel.hotkey("ready", Some("timeout".into()), window.as_ref());
+            }
+        });
+        assert!(gate.store_capture(ticket, now, HotkeyCapture::Native(None)));
+        assert!(gate.take_capture(ticket, now).is_some());
+        gate.shorten_deadline(ticket, Instant::now());
+        assert!(panel.open_guarded_copy(window.as_ref(), 0, ticket.deadline.unwrap(),
+            Arc::new(|| true), Some((&gate, ticket))).is_err());
+        assert!(gate.commit(ticket, || Ok(())).is_err());
+        gate.expire(Instant::now());
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        let previous = window.published.lock().unwrap().clone().unwrap();
+        assert_eq!(previous.phase, "hidden");
+        assert_eq!(previous.error.as_deref(), Some("timeout"));
+
+        let fresh = gate.begin_with_trigger(Instant::now(), budget, 0, || {}).unwrap();
+        let opened = panel.open_guarded_copy(window.as_ref(), panel.observation_revision().unwrap(),
+            fresh.deadline.unwrap(), Arc::new(|| true), Some((&gate, fresh))).unwrap();
+        assert!(gate.release(fresh));
+        assert!(panel.ready(opened.session_id.as_deref().unwrap(), window.as_ref()).is_ok());
+        assert_eq!(calls.load(Ordering::Acquire), 1);
     }
 
     #[test]

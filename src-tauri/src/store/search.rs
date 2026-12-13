@@ -255,7 +255,9 @@ impl Store {
                 .map_err(sql_error)?
         };
         let mut args = vec![Value::Integer(upper)];
-        let mut sql = String::from("SELECT c.id,c.captured_at_ms,c.preview,c.source_process,c.source_confidence,c.omitted_formats_json,c.payload_bytes,
+        let mut sql = String::from("SELECT c.id,c.captured_at_ms,c.preview,c.source_process,
+            CASE WHEN EXISTS(SELECT 1 FROM lan_received WHERE clip_id=c.id)
+                 THEN 'remote' ELSE c.source_confidence END,c.omitted_formats_json,c.payload_bytes,
             (SELECT group_concat(format_name,char(31)) FROM (SELECT format_name FROM payloads WHERE clip_id=c.id ORDER BY format_name)),
             c.text_full IS NOT NULL,
             CASE WHEN lower(substr(c.text_full,1,7))='http://' OR lower(substr(c.text_full,1,8))='https://' THEN c.text_full ELSE NULL END,

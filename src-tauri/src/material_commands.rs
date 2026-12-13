@@ -6,7 +6,7 @@ use crate::{
         parse_positive_id_str, positive_id_as_i64, ContractError, ContractResult, ErrorCode,
     },
     host::{
-        materials::{Delivery, Output},
+        materials::{AppendedMaterial, Delivery, Output},
         HostRuntime,
     },
     measurement::Measurement,
@@ -81,6 +81,14 @@ pub(crate) struct PanelAppend {
     session_id: String,
     request_id: String,
     name: Option<String>,
+    material: Option<AppendedMaterial>,
+}
+
+impl PanelAppend {
+    fn receipt(session_id: String, request_id: String, saved: Option<(String, AppendedMaterial)>) -> Self {
+        let (name, material) = saved.unzip();
+        Self { session_id, request_id, name, material }
+    }
 }
 
 #[tauri::command]
@@ -96,8 +104,8 @@ pub(crate) async fn append_panel_collection_v1(
     let panel = panel.inner().clone();
     let rt = runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let name = rt.append_to_current(&panel.sessions, &session_id, request.clip_id)?;
-        Ok(PanelAppend { session_id, request_id: request.request_id, name })
+        let saved = rt.append_to_current(&panel.sessions, &session_id, request.clip_id)?;
+        Ok(PanelAppend::receipt(session_id, request.request_id, saved))
     })
     .await
     .map_err(|_| join_failed())?
@@ -223,6 +231,20 @@ pub(crate) async fn share_status_v1(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn followup_quick_receipt_always_serializes_material_and_name_together() {
+        for (saved, name, material) in [
+            (None, None, None),
+            (Some(("项目".into(), AppendedMaterial::Text)), Some("项目"), Some("text")),
+            (Some(("项目".into(), AppendedMaterial::Png)), Some("项目"), Some("png")),
+        ] {
+            let receipt = PanelAppend::receipt("s".into(), "r".into(), saved);
+            assert_eq!(json!(receipt), json!({
+                "session_id": "s", "request_id": "r", "name": name, "material": material
+            }));
+        }
+    }
+
     #[test]
     fn no_arbitrary_write_or_path_from_webview() {
         let request = json!({"op":"export","collection_id":"c","revision":"1","template_id":null,"params":{}});

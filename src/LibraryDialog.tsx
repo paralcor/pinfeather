@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { SendCollection } from "./LanSettings";
 import { LibraryEditor, replaceCollection, type Edit } from "./LibraryEditor";
 import { CollectionBoard } from "./CollectionBoard";
 import { ImageHint, MaterialPreview } from "./MaterialPreview";
@@ -31,9 +32,14 @@ export function PngExport({ id, disabled }: { id: string; disabled: boolean }) {
   </div>;
 }
 
-type Props = { picks: HistoryPick[]; onAdded(): void; onClose(): void; closing: boolean; copyBusy: boolean };
+type Props = { picks: HistoryPick[]; onAdded(): void; onClose(): void; closing: boolean; copyBusy: boolean;
+  devicesEnabled?: boolean; arrivals?: number; showNewest?: boolean; onLoaded?(version: number): void };
 
-export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Props) {
+export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
+  devicesEnabled = false, arrivals = 0, showNewest = false, onLoaded }: Props) {
+  const first = useRef({ arrivals, showNewest });
+  const [loaded, setLoaded] = useState(arrivals);
+  const changed = loaded !== arrivals;
   const dialog = useRef<HTMLDialogElement>(null);
   const [library, setLibrary] = useState<Library | null>(null);
   const [collectionId, setCollectionId] = useState("");
@@ -76,7 +82,9 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
       if (!active) return;
       if (data.status === "fulfilled") {
         setLibrary(data.value);
-        setCollectionId(data.value.collections[0]?.id ?? "");
+        const list = data.value.collections;
+        setCollectionId(list[first.current.showNewest ? list.length - 1 : 0]?.id ?? "");
+        onLoaded?.(first.current.arrivals);
       } else setError("无法读取集合与模板，请关闭后重新打开。");
       setShared(status.status === "fulfilled" ? status.value : undefined);
       setBusy("");
@@ -101,6 +109,31 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
     setMessage("");
     setError("");
   }
+  useEffect(() => {
+    if (!changed) return;
+    ++visibilityEpoch.current;
+    setToken(null);
+    setShared(null);
+    resetOutput();
+  }, [changed, arrivals]);
+
+  async function loadReceived() {
+    if (!library) return;
+    const saved = await requestLibrary({ op: "load" });
+    // Loading a received collection may preserve a draft only if its base
+    // has not been edited elsewhere. Do not overwrite another local edit.
+    if (edit && (JSON.stringify(library.templates) !== JSON.stringify(saved.templates)
+        || JSON.stringify(library.collections) !== JSON.stringify(saved.collections.slice(0, library.collections.length)))) {
+      setError("原集合或模板也有修改。请先保留编辑中的文字，再重新打开集合。");
+      return;
+    }
+    resetOutput();
+    setLibrary(saved);
+    if (!edit) selectCollection(saved.collections.at(-1)?.id ?? "");
+    setLoaded(arrivals);
+    onLoaded?.(arrivals);
+  }
+
   function startEdit(next: Edit | null) {
     resetOutput();
     setDiscard(false);
@@ -213,6 +246,10 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
       <button aria-label="关闭集合与模板" disabled={!!busy && !!library} onClick={dismiss}>关闭</button>
     </div>
     <fieldset disabled={closing || !!busy} className="library-content">
+      {changed && library && <div className="library-warning library-actions" role="status">
+        <span>材料库有新收件，原只读授权和交付预览已失效。</span>
+        <button type="button" onClick={() => void run("正在载入…", loadReceived)}>载入收到的集合</button>
+      </div>}
       {shared !== null && <div className="library-warning library-actions">
         <p>{shared ? <>只读授权中 · <bdi>{shared}</bdi>。更新集合或模板后自动撤销。</> : "授权状态未知，可主动撤销。"}</p>
         <button className="library-danger" onClick={revokeAccess}>撤销授权</button>
@@ -305,6 +342,9 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
             <button onClick={() => startEdit({ kind: "集合", target: collection })}>编辑集合</button>
             <button disabled={collection.items.length >= 100} onClick={() => startEdit({ kind: "材料", collection })}>添加材料</button>
           </div>}
+          {devicesEnabled && collection && <SendCollection key={collection.id} revision={library.revision}
+            collectionId={collection.id} collectionName={collection.name}
+            disabled={closing || !!busy || changed || !collection.items.length} />}
           {collection?.items.length ? <ol className="library-items">
             {collection.items.map((item, index) => <li key={item.id}>
               <span className="library-number">{index + 1}</span>

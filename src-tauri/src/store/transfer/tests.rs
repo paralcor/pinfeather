@@ -15,7 +15,7 @@ fn snapshot(text: &str) -> Snapshot {
 }
 
 fn paired() -> Store {
-    let mut db = Store::open_in_memory().unwrap();
+    let db = Store::open_in_memory().unwrap();
     db.conn.execute("INSERT INTO lan_peer VALUES(1,?1,0,0,1,0,0,0)", [A]).unwrap();
     db
 }
@@ -191,9 +191,14 @@ fn fresh_pair_has_no_access_to_previous_queue_and_revoke_retains_history() {
     assert!(db.next_transfer(B, |_| true).is_err());
     assert!(db.bind_device("bad").is_err());
     assert_eq!(db.device_queue(A).unwrap().collections, MAX_PENDING_COLLECTIONS);
+    assert!(db.bind_device(B).is_err());
+    db.bind_device(A).unwrap();
+    assert_eq!(db.device_queue(A).unwrap().collections, MAX_PENDING_COLLECTIONS);
+    db.revoke_device(A).unwrap();
+    db.revoke_device(A).unwrap();
     db.bind_device(B).unwrap();
     assert_eq!(db.device_queue(B).unwrap(), Queue::default());
-    db.revoke_device(A).unwrap();
+    assert!(db.revoke_device(A).is_err());
     db.insert_local(&snapshot("b"), false, true, Some(B)).unwrap();
     db.revoke_device(B).unwrap();
     assert!(db.device_queue(B).is_err());

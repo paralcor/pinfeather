@@ -36,6 +36,13 @@ pub(crate) struct Output {
     pub path: Option<String>,
     pub token: Option<String>,
 }
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AppendedMaterial {
+    Text,
+    Png,
+}
+
 impl HostRuntime {
     fn queue_materials(&self, request: LibraryRequest) -> ContractResult<Receiver<ContractResult<Library>>> {
         if self.shared.closing.closing() {
@@ -83,7 +90,7 @@ impl HostRuntime {
         panel: &crate::manual_panel::PanelSessions,
         session: &str,
         clip_id: String,
-    ) -> ContractResult<Option<String>> {
+    ) -> ContractResult<Option<(String, AppendedMaterial)>> {
         panel.admit(session, || ())?;
         let mut current = self.material_gate.try_lock().map_err(|_| busy())?;
         let Some(id) = current.as_ref() else { return Ok(None); };
@@ -104,8 +111,13 @@ impl HostRuntime {
             self.sharing.revoke();
             self.queue_materials(request)
         })??;
-        Self::wait_materials(reply)?;
-        Ok(Some(collection.name.clone()))
+        let saved = Self::wait_materials(reply)?;
+        // Report the actual item from this commit, never infer the chosen
+        // representation from the history format labels or a later read.
+        let appended = saved.collections.iter().find(|c| c.id == *id)
+            .and_then(|c| c.items.get(collection.items.len())).ok_or_else(unavailable)?;
+        let material = if appended.png.is_some() { AppendedMaterial::Png } else { AppendedMaterial::Text };
+        Ok(Some((collection.name.clone(), material)))
     }
 
     pub(crate) fn materials(&self, request: LibraryRequest) -> ContractResult<Library> {

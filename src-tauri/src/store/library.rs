@@ -424,7 +424,9 @@ fn append_items(
             .map_err(sql_error)?
             .ok_or_else(|| ContractError::new(ErrorCode::NotFound, "clip not found"))?;
         let part = super::checked_row(row)?;
-        if selected.unwrap_or(part.is_none()) {
+        // Automatic append prefers a usable body. Explicit mixed selections
+        // keep the caller's per-item choice even when both formats exist.
+        if selected.unwrap_or_else(|| part.as_ref().is_none_or(|p| p.text.trim().is_empty())) {
             if let Some(png) = appended.get(&id) {
                 image_bytes += png.bytes;
                 if image_bytes > MAX_COLLECTION_PNG { return Err(capacity()); }
@@ -436,7 +438,11 @@ fn append_items(
                  AND encoding_version=1 AND byte_size=length(data) AND byte_size<=?2",
                 rusqlite::params![id, MAX_PNG_BYTES as i64], |r| r.get(0),
             ).optional().map_err(sql_error)?
-                .ok_or_else(|| ContractError::invalid_input("clip has no valid PNG"))?;
+                .ok_or_else(|| ContractError::invalid_input(if selected.is_some() {
+                    "clip has no valid PNG"
+                } else {
+                    "clip has neither nonblank Unicode text nor a valid PNG"
+                }))?;
             image_bytes += data.len();
             if image_bytes > MAX_COLLECTION_PNG { return Err(capacity()); }
             budget.charge(&data)?;

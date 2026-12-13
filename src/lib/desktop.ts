@@ -82,8 +82,9 @@ export interface DesktopBridge {
   search?: typeof searchHistory;
   onPruned?(callback: (ids: Set<string>) => void): Promise<() => void>;
   onAutoFavorite?(callback: (clipId: string) => void): Promise<() => void>;
+  onLibraryReceived?(callback: () => void): Promise<() => void>;
   autoPaste?:AutoPasteControl;
-  appendToCurrent?(clipId: string): Promise<string | null>;
+  appendToCurrent?(clipId: string): Promise<{ name: string; material: "text" | "png" } | null>;
   available: boolean;
   measurement?: MeasurementTransport;
   status(): Promise<StatusResult>;
@@ -147,11 +148,13 @@ export const nativePanelControl: ManualPanelControl = {
         const request = checked(parseCopyClipTextRequest({ request_id: "append-" + crypto.randomUUID(), clip_id: clipId }));
         const envelope = checked(parseManualPanelCopyRequest({ session_id: session, request }));
         const reply = await invoke<Record<string, unknown>>("append_panel_collection_v1", { request: envelope });
-        if (!reply || Object.keys(reply).sort().join(",") !== "name,request_id,session_id" ||
+        if (!reply || Object.keys(reply).sort().join(",") !== "material,name,request_id,session_id" ||
             reply.session_id !== session || reply.request_id !== request.request_id ||
             (reply.name !== null && (typeof reply.name !== "string" || !reply.name.trim() ||
               /\p{Cc}/u.test(reply.name) || Array.from(reply.name).length > 80))) throw new Error("invalid append receipt");
-        return reply.name;
+        if (reply.name === null && reply.material === null) return null;
+        if (!reply.name || (reply.material !== "text" && reply.material !== "png")) throw new Error("invalid material type");
+        return { name: reply.name, material: reply.material };
       },
       copyText: (requestId, clipId) => copyFromPanel("copy_manual_panel_text", session, requestId, clipId),
       copyOriginalText: (requestId, clipId) => copyFromPanel("copy_manual_panel_original_text", session, requestId, clipId),
@@ -255,6 +258,9 @@ export const nativeBridge: DesktopBridge = {
       }
       callback(ids);
     });
+  },
+  async onLibraryReceived(callback) {
+    return listen("library_received", () => callback());
   },
   async onAutoFavorite(callback) {
     return listen("double_copy_favorite", ({ payload }) => {

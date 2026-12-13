@@ -1,4 +1,4 @@
-//! Pinfeather LAN v1. Only the caller can authorize application data after
+//! Pinfeather LAN v2. Only the caller can authorize application data after
 //! comparing the complete pairing code on both devices and exchanging approval.
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use snow::{Builder, TransportState};
@@ -125,8 +125,8 @@ impl Channel {
         socket.set_nonblocking(true)?;
         socket.set_nodelay(true)?;
         let prologue: &[u8] = match expected_peer {
-            None => b"Pinfeather/LAN/1/pair",
-            Some(_) => b"Pinfeather/LAN/1/reconnect",
+            None => b"Pinfeather/LAN/2/pair",
+            Some(_) => b"Pinfeather/LAN/2/reconnect",
         };
         let params = "Noise_XX_25519_ChaChaPoly_SHA256".parse().map_err(noise_error)?;
         let builder = Builder::new(params)

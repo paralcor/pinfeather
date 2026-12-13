@@ -1,4 +1,5 @@
 import { LibraryDialog, PngExport, type HistoryPick } from "./LibraryDialog";
+import { LanSettings } from "./LanSettings";
 import { HistoryManagement } from "./HistoryManagement";
 import { AdvancedSearch } from "./AdvancedSearch";
 import { ClipTagsEditor, HistoryPreferences } from "./HistoryTools";
@@ -46,7 +47,7 @@ function HistoryItem({ item, selected, disabled, onSelect, merge, pick }: {
         {item.favorited && <span className="favorite-mark">★ 已收藏</span>}
         <time dateTime={validTime ? date.toISOString() : undefined} title={validTime ? date.toLocaleString() : undefined}>{validTime ? date.toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "时间超出可显示范围"}</time>
         <span>{item.kind === "png" ? "PNG" : item.kind === "link" ? "链接" : "文本"}</span>
-        <span>{item.source_confidence === "unknown" ? "来源未知" : "来源已核对"}</span>
+        <span>{item.source_confidence === "remote" ? "来自配对设备" : item.source_confidence === "unknown" ? "来源未知" : "来源已核对"}</span>
       </p>
       {merge ? <div className="history-row-actions">
         {previewButton}
@@ -201,7 +202,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const appendAvailable = quickActionsEnabled && !!bridge.appendToCurrent;
   const appendShortcutConflict = useQuickCollectionShortcutConflict(hotkeyControl, appendAvailable);
   const previewHeading = useRef<HTMLHeadingElement>(null);
-  const pressPoint = useRef<{ x: number; y: number } | null>(null);
+  const pressPoint = useRef<{ x: number; y: number; summary: boolean } | null>(null);
   const lastPointer = useRef<{ x: number; y: number } | null>(null);
   const hoverSelection = useRef<string | null>(null);
   const [quickNote, setQuickNote] = useState("");
@@ -224,6 +225,17 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   }, [autoFavoriteId]);
   const settingsRef = useRef<HTMLHeadingElement>(null);
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [arrivals, setArrivals] = useState(0);
+  const [lastVisit, setLastVisit] = useState(0);
+  const devicesEnabled = libraryEnabled && !!bridge.onLibraryReceived;
+  useEffect(() => {
+    if (!devicesEnabled || !bridge.onLibraryReceived) return;
+    let live = true;
+    const off = bridge.onLibraryReceived(() => {
+      if (live) setArrivals(n => n + 1);
+    }).catch(() => null);
+    return () => { live = false; void off.then(dispose => dispose?.()); };
+  }, [bridge, devicesEnabled]);
   const picks = Array.isArray(selection) ? selection : [];
   function afterRemoval(request: Exclude<ManagementRequest, { action: "backup" }>) {
     model.refreshAfterRemoval();
@@ -520,8 +532,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     appending.current = true;
     setQuickNote("正在加入集合…");
     try {
-      const name = await bridge.appendToCurrent(clipId);
-      setQuickNote(name ? (material === "png" ? "图片已加入「" : "已加入「") + name + "」。"
+      const saved = await bridge.appendToCurrent(clipId);
+      setQuickNote(saved ? (saved.material === "png" ? "图片已加入「" : "已加入「") + saved.name + "」。"
         : "请先在主窗口的集合页指定当前集合。");
     } catch (error) {
       const code = typeof error === "object" && error !== null && "code" in error ? error.code : null;
@@ -702,7 +714,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       if (!panel) return;
       const { clientX: x, clientY: y } = event;
       if (pressPoint.current) {
-        if (Math.hypot(x - pressPoint.current.x, y - pressPoint.current.y) > 6) input.invalidate();
+        const point = pressPoint.current;
+        if (Math.hypot(x - point.x, y - point.y) > (point.summary ? 0 : 6)) input.invalidate();
         return;
       }
       if (!quick.choices.hover || event.pointerType !== "mouse" || event.buttons || input.imeBlocksHide ||
@@ -718,13 +731,14 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       if (pressPoint.current) input.invalidate();
     }} onPointerDownCapture={event => {
       if (!panel) return;
-      pressPoint.current = { x: event.clientX, y: event.clientY };
-      input.pointerDown(event.nativeEvent, pointerIntent(event.target, event.ctrlKey || event.altKey || event.metaKey || event.shiftKey));
+      const candidate = pointerIntent(event.target, event.ctrlKey || event.altKey || event.metaKey || event.shiftKey);
+      pressPoint.current = { x: event.clientX, y: event.clientY, summary: candidate?.action === "row" };
+      input.pointerDown(event.nativeEvent, candidate);
     }} onPointerUpCapture={event => {
       if (!panel) return;
       const point = pressPoint.current;
       pressPoint.current = null;
-      if (point && Math.hypot(event.clientX - point.x, event.clientY - point.y) > 6) {
+      if (point && Math.hypot(event.clientX - point.x, event.clientY - point.y) > (point.summary ? 0 : 6)) {
         input.invalidate();
         return;
       }
@@ -814,6 +828,10 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           </div>
           {libraryEnabled && bridge.search && <AdvancedSearch value={view.filters} revision={historyRevision}
             disabled={mergeEditingDisabled} apply={model.setFilters} beforeTagChange={model.beginTagChange} />}
+          {devicesEnabled && !libraryOpen && arrivals > lastVisit && <div className="auto-favorite" role="status">
+            <span>配对设备发来了新集合。</span>
+            <button type="button" disabled={mergeEditingDisabled} onClick={() => setLibraryOpen(true)}>查看收到的集合</button>
+          </div>}
           {libraryEnabled && autoFavoriteId && <div className="auto-favorite" role="status">
             <span>已收藏连续复制的内容。</span>
             <button type="button" disabled={undoDisabled} onClick={() => {
@@ -910,7 +928,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             {hasPng && bridge.copyPng && <button type="button" data-copy-action="png" disabled={copyDisabled || view.pngPreview?.phase !== "ready"} onClick={copyPng}>{view.copyBusy === "png" ? "复制中…" : "复制图片"}</button>}
             {appendAvailable && <button type="button" data-append-action="true" disabled={copyDisabled || !!view.error ||
               appending.current || !quickCollectionMaterial(selectedItem)}
-              title="有文字时加入文字，其余 PNG 条目加入图片">加入快捷集合</button>}
+              title="非空正文优先，没有可用正文时加入 PNG 图片">加入快捷集合</button>}
             {panel && <button type="button" data-paste-action="true" disabled={copyDisabled || !bridge.autoPaste || !autoState?.eligible || !!view.error || !copyHasText}>回贴原应用</button>}
             {selectedItem && bridge.setFavorite && <button type="button" data-favorite-action="true" disabled={favoriteDisabled} onClick={() => {
               if (!panel && !favoriteDisabled) void model.setFavorite();
@@ -957,7 +975,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
                   ? <p className="notice">无可预览正文。</p>
                   : <p className="notice" role="status">读取完毕。</p>)}
             {selectedItem && <dl className="preview-details">
-              <div><dt>来源进程</dt><dd><bdi>{selectedItem.source_confidence === "owner" && selectedItem.source_process || "来源未知"}</bdi></dd></div>
+              <div><dt>来源进程</dt><dd><bdi>{selectedItem.source_confidence === "remote" ? "来自配对设备" : selectedItem.source_confidence === "owner" && selectedItem.source_process || "来源未知"}</bdi></dd></div>
               <div><dt>收录时间</dt><dd>{Number.isFinite(new Date(selectedItem.captured_at_ms).getTime()) ? new Date(selectedItem.captured_at_ms).toLocaleString() : "时间超出可显示范围"}</dd></div>
               <div><dt>保存格式</dt><dd>{selectedItem.format_names.join(" · ")}</dd></div>
               <div><dt>大小</dt><dd>{Math.ceil(selectedItem.payload_bytes / 1024)} KiB</dd></div>
@@ -969,6 +987,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         {!panel && <section className="workspace-settings" aria-labelledby="settings-heading">
           <h2 id="settings-heading" tabIndex={-1} ref={settingsRef}>设置</h2>
           {!readOnlyView && automaticCleaningControl.available && <AutomaticCleaningSettingsPanel control={automaticCleaningControl} closing={closing || status?.state === "stopping"} />}
+          {devicesEnabled && <LanSettings closing={closing || status?.state === "stopping"} />}
           {startupCaptureControl.available && <StartupCaptureSettings control={startupCaptureControl} closing={closing || status?.state === "stopping"} />}
           {!readOnlyView && hotkeyControl.available && <HotkeySettings control={hotkeyControl} closing={closing} />}
           <ExclusionSettings control={settingsControl} closing={closing} onApplied={() => void model.refresh(false)} onBlocked={setSettingsBlocked} />
@@ -985,6 +1004,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         </section>}
       </>}
       {libraryEnabled && libraryOpen && <LibraryDialog picks={picks} onAdded={() => setPicks([])}
+        devicesEnabled={devicesEnabled} arrivals={arrivals} showNewest={arrivals > lastVisit} onLoaded={setLastVisit}
         onClose={() => setLibraryOpen(false)} closing={mergeEditingDisabled} copyBusy={!!view.copyBusy} />}
       {showBackToTop && <button type="button" className="back-to-top" disabled={!actionsAllowed || status?.state === "stopping"} onClick={backToTop}>返回顶部</button>}
     </main>

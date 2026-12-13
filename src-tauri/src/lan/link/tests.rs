@@ -18,6 +18,7 @@ struct Probe {
     previous: Mutex<Vec<(u64, Vec<u8>)>>,
     deliveries: AtomicUsize,
     drop_ack_once: AtomicBool,
+    stopped: AtomicBool,
     acknowledgements: Mutex<Vec<u64>>,
 }
 
@@ -44,6 +45,11 @@ impl Endpoint for Probe {
         Ok(())
     }
 
+    fn activate(&self) -> io::Result<()> { Ok(()) }
+    fn persist(&self) -> io::Result<()> { Ok(()) }
+    fn publish(&self) -> io::Result<()> { Ok(()) }
+    fn progress(&self, _: bool, _: bool) -> io::Result<()> { Ok(()) }
+
     fn next(&self) -> io::Result<Option<Envelope>> {
         let count = self.polls.fetch_add(1, SeqCst);
         if count > 4 || !self.acknowledgements.lock().unwrap().is_empty() {
@@ -63,7 +69,9 @@ impl Endpoint for Probe {
             previous.push((msg.seq, msg.body));
         }
         if self.drop_ack_once.swap(false, SeqCst) {
-            return Err(ErrorKind::ConnectionAborted.into());
+            // Simulate losing the socket after a successful commit. A storage
+            // error now has its own authenticated reply and is not ACK loss.
+            self.stopped.store(true, SeqCst);
         }
         Ok(())
     }
@@ -97,9 +105,11 @@ fn exchange(
     pin_b: Option<[u8; 32]>,
 ) -> (ErrorKind, ErrorKind) {
     let (client, server) = sockets();
+    a.stopped.store(false, SeqCst);
+    b.stopped.store(false, SeqCst);
     thread::scope(|s| {
-        let first = s.spawn(|| run(client, true, &[1; 32], pin_a.as_ref(), &RUN, a));
-        let second = run(server, false, &[2; 32], pin_b.as_ref(), &RUN, b);
+        let first = s.spawn(|| run(client, true, &[1; 32], pin_a.as_ref(), &a.stopped, a));
+        let second = run(server, false, &[2; 32], pin_b.as_ref(), &b.stopped, b);
         (first.join().unwrap().unwrap_err().kind(), second.unwrap_err().kind())
     })
 }
@@ -196,10 +206,48 @@ fn with_peer(
 }
 
 fn approve(channel: &mut Channel) {
-    for state in [CONFIRMED, BOUND] {
+    for state in [CONFIRMED, BOUND, READY, COMMITTED, OPEN] {
         assert_eq!(channel.recv(&RUN).unwrap(), [state]);
         channel.send(&[state], &RUN).unwrap();
     }
+}
+
+#[test]
+fn missing_commit_or_open_never_releases_data_and_pinned_retry_completes() {
+    for lost in [COMMITTED, OPEN] {
+        let a = Probe { queued: Some((9, vec![1])), ..Probe::default() };
+        let b = Probe::default();
+        let mut pin_b = None;
+        with_peer(&a, true, &RUN, |mut peer| {
+            pin_b = Some(peer.peer_key());
+            for phase in [CONFIRMED, BOUND, READY, COMMITTED, OPEN] {
+                assert_eq!(peer.recv(&RUN).unwrap(), [phase]);
+                if phase == lost {
+                    break;
+                }
+                peer.send(&[phase], &RUN).unwrap();
+            }
+        });
+        a.assert_no_business();
+        let pin_a = a.bound.lock().unwrap()[0];
+        exchange(&a, &b, Some(pin_a), pin_b);
+        assert_eq!(*a.acknowledgements.lock().unwrap(), [9]);
+        assert_eq!(*b.previous.lock().unwrap(), [(9, vec![1])]);
+        assert_eq!(a.bound.lock().unwrap().len(), 1);
+        assert!(b.bound.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn rejection_must_match_head_and_cannot_serve_as_success() {
+    let a = Probe { queued: Some((9, vec![1])), ..Probe::default() };
+    let error = with_peer(&a, true, &RUN, |mut peer| {
+        approve(&mut peer);
+        assert_eq!(peer.recv(&RUN).unwrap()[0], DATA);
+        peer.send(&header(REJECTED, 10).unwrap(), &RUN).unwrap();
+    });
+    assert_eq!(error, ErrorKind::InvalidData);
+    assert!(a.acknowledgements.lock().unwrap().is_empty());
 }
 
 #[test]

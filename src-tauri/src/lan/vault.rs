@@ -1,7 +1,7 @@
 //! The entire device record (including address and pair ID) is user-protected.
 //! Keep this sidecar independent of history exports and backups.
 use super::{network, Role};
-use crate::config::{read_settings, replace_settings, stage_settings};
+use crate::config::{read_settings, replace_settings, stage_settings, ReplaceError};
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddrV4;
@@ -18,7 +18,11 @@ pub(super) const NAME: &str = "lan-device.dpapi";
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Mode {
+    // Both users approved, with the peer identity pinned locally.
     Pending,
+    // Storage and the pin are durable. Reconnect only, no offline admission.
+    Ready,
+    // Both devices have independently persisted and exchanged readiness.
     Active,
     Paused,
     Revoking,
@@ -130,7 +134,8 @@ fn check_path(path: &Path) -> io::Result<()> {
 pub(super) struct Vault {
     path: PathBuf,
     expected: Option<Vec<u8>>,
-    corrupt: bool,
+    uncertain: Option<Vec<u8>>,
+    pub(super) corrupt: bool,
     pub(super) device: Option<Profile>,
 }
 
@@ -143,12 +148,25 @@ impl Vault {
         let result = expected.as_deref().map_or(Ok(None), |bytes| decode(bytes, test));
         let valid = readable && result.is_ok();
         let corrupt = readable && result.is_err();
-        (Self { path, expected, corrupt, device: result.unwrap_or(None) }, valid)
+        (Self { path, expected, uncertain: None, corrupt, device: result.unwrap_or(None) }, valid)
     }
 
-    pub(super) fn can_reset_corrupt(&self) -> bool {
-        self.corrupt && check_path(&self.path).is_ok()
-            && matches!(read_settings(&self.path), Ok(current) if current == self.expected)
+    // Only adopt our own staged bytes after an ambiguous replacement. A
+    // concurrent external change must never be overwritten by a stale reset.
+    pub(super) fn reconcile(&mut self, test: bool) -> io::Result<()> {
+        check_path(&self.path)?;
+        let current = read_settings(&self.path)?;
+        if current != self.expected {
+            let bytes = current.as_deref().ok_or_else(invalid)?;
+            if self.uncertain.as_deref() != Some(bytes) {
+                return Err(invalid());
+            }
+            self.device = decode(bytes, test)?;
+            self.expected = current;
+            self.corrupt = false;
+        }
+        self.uncertain = None;
+        Ok(())
     }
 
     pub(super) fn save(&mut self, device: Option<Profile>) -> io::Result<()> {
@@ -157,8 +175,15 @@ impl Vault {
         let mut clear = serde_json::to_vec(&document).map_err(|_| invalid())?;
         let sealed = crypt(&clear, true);
         erase(&mut clear);
-        let staged = stage_settings(&self.path, "lan-device", sealed?)?;
-        replace_settings(&self.path, &mut self.expected, &staged).map_err(|_| invalid())?;
+        let sealed = sealed?;
+        let staged = stage_settings(&self.path, "lan-device", sealed.clone())?;
+        if let Err(error) = replace_settings(&self.path, &mut self.expected, &staged) {
+            if matches!(error, ReplaceError::Indeterminate) {
+                self.uncertain = Some(sealed);
+            }
+            return Err(invalid());
+        }
+        self.uncertain = None;
         self.device = document.device;
         self.corrupt = false;
         Ok(())

@@ -18,9 +18,14 @@ use std::time::{Duration, Instant};
 use vault::{Mode, Profile, Vault};
 
 pub(crate) trait Mailbox: Send + Sync {
-    // Only fresh, mutually confirmed pairing may replace a previous queue.
+    fn paired(&self) -> io::Result<Option<String>>;
+    // Reserve only this pair, without admitting new outbound submissions.
     fn bind(&self, pair: &str) -> io::Result<()>;
+    // Atomically close admission without waiting for storage or the worker.
+    fn suspend(&self);
     fn activate(&self, pair: &str, active: bool) -> io::Result<()>;
+    // Publish admission only after both sides acknowledged durable readiness.
+    fn publish(&self, pair: &str) -> io::Result<()>;
     fn revoke(&self, pair: &str) -> io::Result<()>;
     fn next(&self, pair: &str) -> io::Result<Option<Envelope>>;
     fn accept(&self, pair: &str, msg: Envelope) -> io::Result<()>;
@@ -50,6 +55,7 @@ pub(crate) enum Role {
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
+    pub(crate) ticket: String,
     pub(crate) phase: &'static str,
     pub(crate) role: Option<Role>,
     pub(crate) address: Option<String>,
@@ -63,8 +69,13 @@ pub(crate) struct Status {
 }
 
 impl Status {
+    fn unpaired() -> Self {
+        Self { phase: "unpaired", ticket: ticket(), ..Self::default() }
+    }
+
     fn for_target(role: Role, address: SocketAddrV4, paired: bool) -> Self {
         Self {
+            ticket: ticket(),
             phase: "connecting", role: Some(role), address: Some(address.to_string()),
             paired, ..Self::default()
         }
@@ -75,21 +86,28 @@ impl Status {
             "unpaired" => vec!["listen", "connect"],
             "verifying" if !self.local_confirmed => vec!["confirm", "cancel"],
             "verifying" => vec!["cancel"],
+            "binding" if self.paired => vec!["revoke"],
             "listening" | "connecting" if !self.paired => vec!["cancel"],
             "listening" | "connecting" | "reconnecting" | "connected" =>
                 vec!["pause", "relocate", "revoke"],
             "paused" => vec!["resume", "relocate", "revoke"],
-            "error" if self.paired || self.error == Some("config") => vec!["revoke"],
+            "error" if self.paired || matches!(self.error, Some("config" | "storage")) =>
+                vec!["revoke"],
             "error" => vec!["listen", "connect", "cancel"],
             _ => vec![],
         }
     }
 }
 
+fn ticket() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 struct State {
     view: Status,
     expires: Option<Instant>,
     active: Option<String>,
+    orphan: Option<String>,
 }
 
 impl State {
@@ -128,8 +146,10 @@ impl Core {
     }
 
     fn fail(&self, error: &'static str) {
+        self.mailbox.suspend();
         let mut state = self.state();
         state.active = None;
+        state.view.ticket = ticket();
         state.set("error", Some(error));
     }
 
@@ -139,11 +159,49 @@ impl Core {
         }
         result
     }
+
+    fn revoke(&self) -> io::Result<()> {
+        let snapshot = {
+            let mut vault = self.vault.lock().unwrap();
+            vault.reconcile(self.test).map(|()| (vault.device.clone(), vault.corrupt))
+        };
+        let (profile, corrupt) = snapshot.inspect_err(|_| self.fail("config"))?;
+        let orphan = self.state().orphan.clone();
+        let owner = self.storage(self.mailbox.paired())?;
+        let expected = orphan.or_else(|| profile.as_ref().map(|p| p.pair.clone()));
+        if owner.is_some() && owner != expected {
+            self.fail("config");
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if let Some(mut saved) = profile {
+            saved.mode = Mode::Revoking;
+            self.save(Some(saved))?;
+        }
+        // An absent sidecar with an orphaned DB still has a known owner.
+        // Only explicit recovery of corrupt bytes may clear an unknown owner.
+        if let Some(pair) = expected.as_deref() {
+            self.storage(self.mailbox.revoke(pair))?;
+        } else if corrupt {
+            self.storage(self.mailbox.revoke(""))?;
+        }
+        self.state().orphan = None;
+        self.save(None)?;
+        self.state().view = Status::unpaired();
+        Ok(())
+    }
 }
 
 struct Worker {
     stop: Arc<AtomicBool>,
     handle: JoinHandle<()>,
+}
+
+struct Release<'a>(&'a AtomicBool);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 pub(crate) struct Service {
@@ -172,8 +230,8 @@ impl Service {
             core: Arc::new(Core {
                 mailbox,
                 state: Mutex::new(State {
-                    view: Status { phase: "unpaired", ..Status::default() },
-                    active: None, expires: None,
+                    view: Status::unpaired(),
+                    active: None, expires: None, orphan: None,
                 }),
                 vault: Mutex::new(vault),
                 test,
@@ -182,11 +240,21 @@ impl Service {
             busy: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         };
-        if !valid {
-            service.core.fail("config");
-        } else if let Some(profile) = service.core.device() {
-            // Errors are also published through status. Never fall back to pairing.
-            let _ = service.restore(profile);
+        let core = &service.core;
+        core.mailbox.suspend();
+        if let Ok(owner) = core.storage(core.mailbox.paired()) {
+            let profile = core.device();
+            if !valid || owner.as_deref() != profile.as_ref().map(|p| p.pair.as_str()) {
+                let pending = owner.is_none() && profile.as_ref().is_some_and(|p| {
+                    matches!(p.mode, Mode::Pending | Mode::Ready | Mode::Revoking)
+                });
+                core.state().orphan = owner;
+                core.state().view.paired = profile.is_some();
+                core.fail(if pending { "binding" } else { "config" });
+            } else if let Some(profile) = profile {
+                // Errors are also published through status. Never fall back to pairing.
+                let _ = service.restore(profile);
+            }
         }
         service
     }
@@ -195,13 +263,23 @@ impl Service {
         let core = &self.core;
         core.state().view = Status::for_target(profile.role, profile.address, true);
         match profile.mode {
-            Mode::Pending | Mode::Revoking => core.fail("binding"),
+            Mode::Revoking => core.fail("binding"),
+            Mode::Pending | Mode::Ready => self.start(profile.role, profile.address, Some(profile))?,
             Mode::Paused => {
                 core.storage(core.mailbox.activate(&profile.pair, false))?;
                 core.state().set("paused", None);
             }
             Mode::Active => {
                 core.storage(core.mailbox.activate(&profile.pair, true))?;
+                if self.closed.load(Ordering::Acquire) {
+                    core.mailbox.suspend();
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                core.storage(core.mailbox.publish(&profile.pair))?;
+                if self.closed.load(Ordering::Acquire) {
+                    core.mailbox.suspend();
+                    return Err(ErrorKind::Interrupted.into());
+                }
                 core.state().active = Some(profile.pair.clone());
                 self.start(profile.role, profile.address, Some(profile))?;
             }
@@ -222,6 +300,7 @@ impl Service {
         view
     }
 
+    #[cfg(test)]
     pub(crate) fn active_pair(&self) -> Option<String> {
         if self.closed.load(Ordering::Acquire) {
             return None;
@@ -229,25 +308,43 @@ impl Service {
         self.core.state().active.clone()
     }
 
-    pub(crate) fn apply(&self, action: Action) -> io::Result<Status> {
+    fn reserve(&self) -> io::Result<Release<'_>> {
         if self.busy.swap(true, Ordering::AcqRel) {
             return Err(ErrorKind::WouldBlock.into());
         }
-        struct Release<'a>(&'a AtomicBool);
-        impl Drop for Release<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _release = Release(&self.busy);
+        let release = Release(&self.busy);
         if self.closed.load(Ordering::Acquire) {
             return Err(ErrorKind::NotConnected.into());
         }
-        self.transition(action)?;
+        Ok(release)
+    }
+
+    pub(crate) fn with_active<T>(
+        &self, expected: &str, submit: impl FnOnce(&str) -> T,
+    ) -> io::Result<T> {
+        let _release = self.reserve()?;
+        let pair = {
+            let state = self.core.state();
+            if state.view.ticket != expected {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            state.active.clone().ok_or(ErrorKind::NotConnected)?
+        };
+        Ok(submit(&pair))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply(&self, action: Action) -> io::Result<Status> {
+        self.apply_checked(&self.status().ticket, action)
+    }
+
+    pub(crate) fn apply_checked(&self, expected: &str, action: Action) -> io::Result<Status> {
+        let _release = self.reserve()?;
+        self.transition(expected, action)?;
         Ok(self.status())
     }
 
-    fn transition(&self, action: Action) -> io::Result<()> {
+    fn transition(&self, expected: &str, action: Action) -> io::Result<()> {
         let core = &self.core;
         let (name, input) = match &action {
             Action::Listen { address } => ("listen", Some(address)),
@@ -260,12 +357,15 @@ impl Service {
             Action::Revoke {} => ("revoke", None),
         };
         let address = input.map(|s| network::parse(s, core.test)).transpose()?;
-        let damaged;
         {
             let mut state = core.state();
+            if state.view.ticket != expected {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
             if !state.view.actions().contains(&name) {
                 return Err(ErrorKind::InvalidInput.into());
             }
+            state.view.ticket = ticket();
             if let Action::Confirm { code } = action {
                 if state.view.code.as_ref() != Some(&code)
                     || !state.expires.is_some_and(|until| Instant::now() < until)
@@ -275,12 +375,12 @@ impl Service {
                 state.view.local_confirmed = true;
                 return Ok(());
             }
-            damaged = state.view.error == Some("config") && !state.view.paired;
             state.active = None;
             state.set("stopping", None);
         }
 
         // No old worker may mutate storage after a successful transition.
+        core.mailbox.suspend();
         if let Err(error) = self.stop_worker(Instant::now() + Duration::from_secs(3)) {
             // Keep a timed-out pause or revocation inert across restart. The
             // worker remains owned until a later successful join.
@@ -298,29 +398,9 @@ impl Service {
                 self.start(role, address.unwrap(), None)?;
             }
             Action::Cancel {} => {
-                core.state().view = Status { phase: "unpaired", ..Status::default() };
+                core.state().view = Status::unpaired();
             }
-            Action::Revoke {} => {
-                if let Some(mut profile) = core.device() {
-                    profile.mode = Mode::Revoking;
-                    let saved = core.save(Some(profile.clone()));
-                    let disabled = core.mailbox.activate(&profile.pair, false);
-                    saved?;
-                    core.storage(disabled)?;
-                    core.storage(core.mailbox.revoke(&profile.pair))?;
-                } else if damaged && core.vault.lock().unwrap().can_reset_corrupt() {
-                    // Only explicit recovery of an unreadable record can clear all queues.
-                    if let Err(error) = core.mailbox.revoke("") {
-                        core.fail("config");
-                        return Err(error);
-                    }
-                } else {
-                    core.fail("config");
-                    return Err(ErrorKind::InvalidData.into());
-                }
-                core.save(None)?;
-                core.state().view = Status { phase: "unpaired", ..Status::default() };
-            }
+            Action::Revoke {} => core.revoke()?,
             Action::Pause {} | Action::Resume {} | Action::Relocate { .. } => {
                 let mut profile = core.device().ok_or(ErrorKind::NotConnected)?;
                 match action {
@@ -345,7 +425,12 @@ impl Service {
             return Err(ErrorKind::Interrupted.into());
         }
         let core = Arc::clone(&self.core);
-        core.state().view = Status::for_target(role, address, saved.is_some());
+        let mut view = Status::for_target(role, address, saved.is_some());
+        if saved.as_ref().is_some_and(|p| matches!(p.mode, Mode::Pending | Mode::Ready)) {
+            view.phase = "binding";
+            view.error = Some("binding");
+        }
+        core.state().view = view;
         let stop = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&stop);
         let handle = thread::Builder::new().name("pinfeather-lan".into()).spawn(move || {
@@ -362,6 +447,7 @@ impl Service {
                 Ok(())
             }
             Err(error) => {
+                drop(slot);
                 self.core.fail("thread");
                 Err(error)
             }
@@ -383,6 +469,7 @@ impl Service {
                 let Some(worker) = slot.as_ref() else { return Ok(()) };
                 if worker.handle.is_finished() {
                     let worker = slot.take().unwrap();
+                    drop(slot);
                     return worker.handle.join().map_err(|_| {
                         self.core.fail("thread");
                         io::Error::other("LAN worker failed")
@@ -403,9 +490,14 @@ impl Service {
         Ok(())
     }
 
-    pub(crate) fn shutdown(&self, deadline: Instant) -> io::Result<()> {
+    pub(crate) fn begin_close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.core.mailbox.suspend();
         self.request_stop();
+    }
+
+    pub(crate) fn shutdown(&self, deadline: Instant) -> io::Result<()> {
+        self.begin_close();
         while self.busy.load(Ordering::Acquire) {
             self.wait_tick(deadline)?;
         }
@@ -415,6 +507,7 @@ impl Service {
             state.set("stopping", None);
         }
         self.stop_worker(deadline)?;
+        self.core.mailbox.suspend();
         self.core.state().set("stopped", None);
         Ok(())
     }
@@ -422,7 +515,7 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
-        self.request_stop();
+        self.begin_close();
     }
 }
 

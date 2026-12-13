@@ -935,7 +935,7 @@ pub fn parse_source_confidence(value: &serde_json::Value) -> ContractResult<Stri
         .as_str()
         .ok_or_else(|| reject("source_confidence must be a string"))?;
     match s {
-        "owner" | "unknown" => Ok(s.to_string()),
+        "owner" | "unknown" | "remote" => Ok(s.to_string()),
         _ => Err(reject("unknown source_confidence")),
     }
 }
@@ -1054,6 +1054,9 @@ pub fn parse_clip_summary(value: &serde_json::Value) -> ContractResult<ClipSumma
         )
     };
     let source_confidence = parse_source_confidence(require_field(obj, "source_confidence")?)?;
+    if source_confidence == "remote" && source_process.is_some() {
+        return Err(reject("remote history has no process metadata"));
+    }
     let favorited = require_field(obj, "favorited")?.as_bool()
         .ok_or_else(|| reject("favorited must be a boolean"))?;
     Ok(ClipSummary {

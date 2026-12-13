@@ -13,7 +13,11 @@ pub(super) trait Endpoint {
     fn check_code(&self, peer: [u8; 32], code: &str) -> io::Result<bool>;
     fn peer_confirmed(&self, _confirmed: bool) -> io::Result<()> { Ok(()) }
     fn bind(&self, peer: [u8; 32]) -> io::Result<()>;
+    fn activate(&self) -> io::Result<()>;
+    fn persist(&self) -> io::Result<()>;
+    fn publish(&self) -> io::Result<()>;
     fn connected(&self) -> io::Result<()>;
+    fn progress(&self, blocked: bool, advanced: bool) -> io::Result<()>;
     fn next(&self) -> io::Result<Option<Envelope>>;
     fn accept(&self, msg: Envelope) -> io::Result<()>;
     fn ack(&self, seq: u64) -> io::Result<()>;
@@ -25,6 +29,11 @@ const BOUND: u8 = 3;
 const IDLE: u8 = 4;
 const DATA: u8 = 5;
 const ACK: u8 = 6;
+const READY: u8 = 7;
+const COMMITTED: u8 = 8;
+const REJECTED: u8 = 9;
+const OPEN: u8 = 10;
+const DEFERRED: u8 = 11;
 const HEADER: usize = 9; // Record type and big-endian u64 sequence.
 pub(crate) const MAX_BODY_BYTES: usize = MAX_MESSAGE_BYTES - HEADER;
 pub(super) const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
@@ -61,8 +70,8 @@ fn status(
     }
 }
 
-// Both devices exchange a decision for this handshake, then a separate
-// persistence result. A failed bind has no success record or fallback path.
+// The pinned identity and queue reservation are created only after both
+// users confirm this handshake. Completion is replayable on a pinned link.
 fn pair(
     channel: &mut Channel,
     stopped: &AtomicBool,
@@ -88,11 +97,33 @@ fn pair(
         }
     }
     active(stopped)?;
-    endpoint.bind(peer)?;
-    if status(channel, BOUND, stopped, until)? != BOUND {
-        return Err(ErrorKind::InvalidData.into());
+    endpoint.bind(peer)
+}
+
+fn complete(channel: &mut Channel, stopped: &AtomicBool, endpoint: &impl Endpoint) -> io::Result<()> {
+    let until = Instant::now() + Duration::from_secs(30);
+    for phase in [BOUND, READY, COMMITTED, OPEN] {
+        active(stopped)?;
+        match phase {
+            BOUND => {} // Both have reserved their queue and persisted the pin.
+            READY => endpoint.activate()?,
+            COMMITTED => endpoint.persist()?,
+            OPEN => endpoint.publish()?,
+            _ => unreachable!(),
+        }
+        if status(channel, phase, stopped, until)? != phase {
+            return Err(ErrorKind::InvalidData.into());
+        }
     }
-    Ok(())
+    active(stopped)?;
+    endpoint.connected()
+}
+
+#[derive(PartialEq, Eq)]
+enum Turn {
+    Idle,
+    Advanced,
+    Rejected,
 }
 
 fn header(kind: u8, seq: u64) -> io::Result<[u8; HEADER]> {
@@ -108,11 +139,11 @@ fn send_one(
     channel: &mut Channel,
     stopped: &AtomicBool,
     endpoint: &impl Endpoint,
-) -> io::Result<bool> {
+) -> io::Result<Turn> {
     active(stopped)?;
     let Some(Envelope { seq, mut body }) = endpoint.next()? else {
         channel.send(&[IDLE], stopped)?;
-        return Ok(false);
+        return Ok(Turn::Idle);
     };
     active(stopped)?;
     if body.len() > MAX_BODY_BYTES {
@@ -126,22 +157,28 @@ fn send_one(
 
     // Leave the queue head intact on disconnect, failed ingestion or bogus ACK.
     let response = channel.recv_before(stopped, Instant::now() + Duration::from_secs(30), HEADER)?;
+    if response == header(REJECTED, seq)? {
+        return Ok(Turn::Rejected);
+    }
     if response != header(ACK, seq)? {
         return Err(ErrorKind::InvalidData.into());
     }
     active(stopped)?;
     endpoint.ack(seq)?;
-    Ok(true)
+    Ok(Turn::Advanced)
 }
 
 fn receive_one(
     channel: &mut Channel,
     stopped: &AtomicBool,
     endpoint: &impl Endpoint,
-) -> io::Result<bool> {
+) -> io::Result<Turn> {
     let mut body = channel.recv(stopped)?;
     if body == [IDLE] {
-        return Ok(false);
+        return Ok(Turn::Idle);
+    }
+    if body == [DEFERRED] {
+        return Ok(Turn::Rejected);
     }
     let [DATA, bytes @ ..] = body.as_slice() else {
         return Err(ErrorKind::InvalidData.into());
@@ -150,9 +187,13 @@ fn receive_one(
     let reply = header(ACK, seq)?;
     body.drain(..HEADER);
     active(stopped)?;
-    endpoint.accept(Envelope { seq, body })?;
+    if endpoint.accept(Envelope { seq, body }).is_err() {
+        active(stopped)?;
+        channel.send(&header(REJECTED, seq)?, stopped)?;
+        return Ok(Turn::Rejected);
+    }
     channel.send(&reply, stopped)?;
-    Ok(true)
+    Ok(Turn::Advanced)
 }
 
 /// One TCP connection. Reconnection and the lifetime of endpoint storage
@@ -169,19 +210,39 @@ pub(super) fn run(
     if expected_peer.is_none() {
         pair(&mut channel, stopped, endpoint, Instant::now() + PAIR_TIMEOUT)?;
     }
-    active(stopped)?;
-    endpoint.connected()?;
+    complete(&mut channel, stopped, endpoint)?;
 
-    // Alternate directions even under load. A turn without data needs no ACK.
+    // A refused head stays in place. Back off just this direction while the
+    // opposite direction continues at its own rate, including under load.
+    let mut retry = None;
+    let mut delay = Duration::from_secs(1);
+    let mut inbound_blocked = false;
     loop {
         let mut busy = false;
         for sending in [initiator, !initiator] {
             active(stopped)?;
-            busy |= if sending {
+            let turn = if sending && retry.is_some_and(|due| Instant::now() < due) {
+                channel.send(&[DEFERRED], stopped)?;
+                continue;
+            } else if sending {
                 send_one(&mut channel, stopped, endpoint)?
             } else {
                 receive_one(&mut channel, stopped, endpoint)?
             };
+            if sending {
+                if turn == Turn::Rejected {
+                    retry = Some(Instant::now() + delay);
+                    delay = (delay * 2).min(Duration::from_secs(16));
+                } else {
+                    retry = None;
+                    delay = Duration::from_secs(1);
+                }
+            } else {
+                inbound_blocked = turn == Turn::Rejected;
+            }
+            active(stopped)?;
+            endpoint.progress(inbound_blocked || retry.is_some(), turn == Turn::Advanced)?;
+            busy |= turn == Turn::Advanced;
         }
         if !busy {
             wait_until(Instant::now() + IDLE_INTERVAL, stopped)?;

@@ -67,6 +67,11 @@ pub struct CaptureState {
     pub(crate) hotkey_stopping: bool,
     pub(crate) automatic_cleaning_saving: bool,
     pub(crate) startup_capture_writes: crate::startup_capture::StartupCaptureWrites,
+    // Notifications are numbered before capture. A new grant can never include
+    // an in-flight observation from a previous device, pause, or startup.
+    pub(crate) device_epoch: u64,
+    pub(crate) prepared_device: Option<String>,
+    pub(crate) active_device: Option<(String, u64)>,
     latest_manual_capture: u64,
     last_application_skip:Option<ApplicationSkip>,
     instance:String,next:u64,pending:VecDeque<CaptureTicket>,last:Option<(u32,String)>,
@@ -75,7 +80,7 @@ pub struct CaptureState {
 impl CaptureState {
     pub fn new(instance:&str)->Self{
         assert!(!instance.is_empty()&&instance.len()<=40&&instance.bytes().all(|b|b.is_ascii_graphic()));
-        Self{admission:Admission::UserPaused,counters:Counters::default(),epoch:0,notice:None,user_enabled:false,history:crate::contracts::HistoryUsage{items:0,payload_bytes:0,favorites:0},storage_inflight:(0,0),retention_enabled:false,double_copy_enabled:false,previous_copy:None,storage_ready:false,storage_failed:false,storage_retry:false,listener_ready:false,worker_service:"not_started".into(),stopping:false,revision:0,history_revision:0,origins:crate::clipboard::origin::OriginRegistry::new(uuid::Uuid::parse_str(instance).unwrap_or_else(|_|uuid::Uuid::new_v4()).into_bytes(),0),internal_ignored:0,restart_worker:false,settings_saving:false,settings_blocked:false,settings_error:None,settings_known:false,settings_hotkey:None,active_hotkey:None,hotkey_error:None,hotkey_stopping:false,automatic_cleaning_saving:false,startup_capture_writes:Default::default(),latest_manual_capture:0,last_application_skip:None,instance:instance.into(),next:0,pending:VecDeque::new(),last:None,in_flight:None,queue:VecDeque::new(),bytes:0,exclusions:vec![],acquired:None}
+        Self{admission:Admission::UserPaused,counters:Counters::default(),epoch:0,notice:None,user_enabled:false,history:crate::contracts::HistoryUsage{items:0,payload_bytes:0,favorites:0},storage_inflight:(0,0),retention_enabled:false,double_copy_enabled:false,previous_copy:None,storage_ready:false,storage_failed:false,storage_retry:false,listener_ready:false,worker_service:"not_started".into(),stopping:false,revision:0,history_revision:0,origins:crate::clipboard::origin::OriginRegistry::new(uuid::Uuid::parse_str(instance).unwrap_or_else(|_|uuid::Uuid::new_v4()).into_bytes(),0),internal_ignored:0,restart_worker:false,settings_saving:false,settings_blocked:false,settings_error:None,settings_known:false,settings_hotkey:None,active_hotkey:None,hotkey_error:None,hotkey_stopping:false,automatic_cleaning_saving:false,startup_capture_writes:Default::default(),device_epoch:0,prepared_device:None,active_device:None,latest_manual_capture:0,last_application_skip:None,instance:instance.into(),next:0,pending:VecDeque::new(),last:None,in_flight:None,queue:VecDeque::new(),bytes:0,exclusions:vec![],acquired:None}
     }
     pub(crate) fn accept_manual_capture(&mut self, sequence: u64) -> bool {
         if sequence <= self.latest_manual_capture { return false; }
@@ -139,6 +144,17 @@ impl CaptureState {
         let id=format!("{}-{}",self.instance,self.next);
         self.pending.push_back(CaptureTicket{message:WorkerMessage{version:1,capture_id:id.clone(),policy_epoch:self.epoch},sequence,observed_at_ms:at,observed_sequence:sequence,notification:self.next});
         self.last=Some((sequence,id.clone()));Some(id)
+    }
+    pub(crate) fn resume_device(&mut self, pair: String) {
+        self.active_device = Some((pair, self.next));
+    }
+    pub(crate) fn transfer_destination(&self, ticket: &CaptureTicket) -> Option<&str> {
+        self.active_device.as_ref().filter(|(_, start)| ticket.notification > *start)
+            .map(|(pair, _)| pair.as_str())
+    }
+    pub(crate) fn transfer_source_allowed(&self, source: Option<&str>) -> bool {
+        self.exclusions.is_empty() || source.and_then(|p| crate::contracts::normalize_windows_exe_path(p).ok())
+            .is_some_and(|path| !self.exclusions.iter().any(|excluded| windows_path_equal(&path, excluded)))
     }
     pub fn notification_count(&self)->usize{self.pending.len()}
     pub fn queue_usage(&self)->(usize,u64){(self.queue.len()+self.storage_inflight.0,self.bytes+self.storage_inflight.1)}

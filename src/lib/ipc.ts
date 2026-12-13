@@ -706,7 +706,7 @@ export function parseDismissPanelRequest(value: unknown): ContractResult<string>
 }
 
 export type ClipKind = "text" | "link" | "png";
-export type SourceConfidence = "owner" | "unknown";
+export type SourceConfidence = "owner" | "unknown" | "remote";
 export type StatusState = "startup" | "listening" | "paused" | "overloaded" | "failed" | "stopping";
 export type ClipboardState = "not_written" | "written" | "failed" | "replaced";
 export type InputState = "not_sent" | "sent" | "cancelled" | "failed";
@@ -722,7 +722,7 @@ export function parseClipKind(value: unknown): ContractResult<ClipKind> {
 }
 
 export function parseSourceConfidence(value: unknown): ContractResult<SourceConfidence> {
-  return parseEnum(value, ["owner", "unknown"], "unknown source_confidence") as ContractResult<SourceConfidence>;
+  return parseEnum(value, ["owner", "unknown", "remote"], "unknown source_confidence") as ContractResult<SourceConfidence>;
 }
 
 export function parseStatusState(value: unknown): ContractResult<StatusState> {
@@ -806,6 +806,7 @@ export function parseClipSummary(value: unknown): ContractResult<ClipSummary> {
   }
   const confidence = parseSourceConfidence(value.source_confidence);
   if (!confidence.ok) return confidence;
+  if (confidence.value === "remote" && sp !== null) return err(invalid("remote item has a process"));
   if (typeof value.favorited !== "boolean") return err(invalid("favorited must be a boolean"));
   return ok({
     favorited: value.favorited,

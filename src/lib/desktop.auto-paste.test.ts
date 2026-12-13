@@ -10,13 +10,13 @@ it("sends only a history ID in the active session and verifies the collection re
   const session = "c".repeat(32);
   const panel = nativePanelControl.history(session);
   mocks.invoke.mockImplementation(async (_name, { request }) => ({
-    session_id: session, request_id: request.request.request_id, name: "项目",
+    session_id: session, request_id: request.request.request_id, name: "项目", material: "text",
   }));
-  await expect(panel.appendToCurrent!("7")).resolves.toBe("项目");
+  await expect(panel.appendToCurrent!("7")).resolves.toEqual({ name: "项目", material: "text" });
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("append_panel_collection_v1", {
     request: { session_id: session, request: { request_id: expect.any(String), clip_id: "7" } },
   });
-  mocks.invoke.mockResolvedValue({ session_id: session, request_id: "stale", name: "项目" });
+  mocks.invoke.mockResolvedValue({ session_id: session, request_id: "stale", name: "项目", material: "text" });
   await expect(panel.appendToCurrent!("7")).rejects.toThrow();
   await expect(panel.appendToCurrent!("bad")).rejects.toThrow();
   expect(mocks.invoke).toHaveBeenCalledTimes(2);
@@ -56,4 +56,16 @@ it("preserves the latest desktop facts and unresolved editor marker in the main 
   mocks.invoke.mockResolvedValue(reply);
   await expect(nativePanelControl.autoPasteState!()).resolves.toEqual(reply);
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("get_auto_paste_state_v1");
+});
+
+it("accepts a missing destination only with a null material receipt", async () => {
+  const session = "f".repeat(32);
+  const panel = nativePanelControl.history(session);
+  for (const [name, material] of [[null, "png"], ["目标", null], ["目标", "image"], [null, null]]) {
+    mocks.invoke.mockImplementationOnce(async (_name, { request }) => ({
+      session_id: session, request_id: request.request.request_id, name, material,
+    }));
+    if (name === null && material === null) await expect(panel.appendToCurrent!("13")).resolves.toBeNull();
+    else await expect(panel.appendToCurrent!("13")).rejects.toThrow();
+  }
 });
