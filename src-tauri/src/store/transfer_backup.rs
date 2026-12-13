@@ -52,7 +52,7 @@ pub(super) fn backup(
         FileDispositionInfo, FileIdInfo, FileRenameInfo, GetFileInformationByHandle,
         GetFileInformationByHandleEx, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
         DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
     };
 
     fn pending() -> super::ContractError {
@@ -101,17 +101,31 @@ pub(super) fn backup(
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&stage).map_err(|_| pending())?;
     let result = copy_rows(source, &stage, &file, checkpoint);
     drop(file);
+    let mut read_guard = None;
     let result = result.and_then(|()| {
+        // Refuse an already-open writer. Keep the same file pinned against
+        // replacement and writes throughout SQLite's readback.
+        let freeze = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&stage).map_err(|_| unavailable())?;
+        if identity(&owner)? != identity(&freeze)? { return Err(pending()); }
         if super::preflight_for(&stage, true, checkpoint, Some(source))? != SchemaState::Current {
             return Err(unavailable());
         }
+        // A DELETE handle needs delete sharing. Acquire the next write
+        // exclusion before dropping the previous one. Renames can now
+        // compete, so publication must still verify the original file ID.
+        read_guard = Some(OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&stage).map_err(|_| unavailable())?);
+        drop(freeze);
         checkpoint()?;
         ensure_no_leftover_sidecars(path)
     });
     let exclusive = OpenOptions::new().access_mode(DELETE | FILE_READ_ATTRIBUTES)
-        .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&stage).map_err(|_| pending())?;
     if identity(&owner)? != identity(&exclusive)? { return Err(pending()); }
+    drop(read_guard);
     let result = result.and_then(|()| publish(&exclusive, path));
     if result.is_err() {
         // Delete only the verified, still-exclusive file, never by pathname.

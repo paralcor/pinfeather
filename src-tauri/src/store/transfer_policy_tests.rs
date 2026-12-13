@@ -40,6 +40,75 @@ fn secure_media_cancel_staged_backup_preserves_newcomers_and_never_publishes() {
 
 #[cfg(windows)]
 #[test]
+fn followup_backup_has_no_writable_interval_after_readback() {
+    use std::cell::Cell;
+    use std::io::Write;
+    let db = Store::open_in_memory().unwrap();
+    let root = root();
+    let target = root.join("backup.sqlite3");
+    let frozen = Cell::new(false);
+    let attempts = Cell::new(0);
+    let changed = Cell::new(false);
+    let tamper = || {
+        for entry in std::fs::read_dir(&root).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "pending") || entry.metadata().unwrap().len() == 0 {
+                continue;
+            }
+            let writer = std::fs::OpenOptions::new().write(true).open(&path);
+            if frozen.get() {
+                attempts.set(attempts.get() + 1);
+                if let Ok(mut writer) = writer {
+                    let before = entry.metadata().unwrap().len();
+                    writer.write_all(b"!").unwrap();
+                    writer.sync_all().unwrap();
+                    assert_eq!(writer.metadata().unwrap().len(), before);
+                    changed.set(true);
+                }
+            } else if writer.is_err() {
+                frozen.set(true);
+            }
+        }
+        Ok(())
+    };
+    let result = db.backup_while(&target, &tamper);
+    assert!(frozen.get() && attempts.get() > 0);
+    if changed.get() {
+        assert!(result.is_err(), "published an in-place edit after validation");
+        assert!(!target.exists());
+    } else {
+        result.unwrap();
+        assert!(Store::open(&target).is_ok());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn followup_backup_rejects_a_writer_opened_before_readback() {
+    let db = Store::open_in_memory().unwrap();
+    let root = root();
+    let target = root.join("backup.sqlite3");
+    let held = std::cell::RefCell::new(None);
+    let writer = || {
+        if held.borrow().is_none() {
+            for entry in std::fs::read_dir(&root).unwrap().flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "pending") {
+                    held.replace(Some(std::fs::OpenOptions::new().write(true).open(&path).unwrap()));
+                    break;
+                }
+            }
+        }
+        Ok(())
+    };
+    let result = db.backup_while(&target, &writer);
+    assert!(held.borrow().is_some());
+    assert!(result.is_err());
+    assert!(!target.exists());
+}
+
+#[cfg(windows)]
+#[test]
 fn secure_media_backup_refuses_a_replaced_stage_without_deleting_either_file() {
     let db = Store::open_in_memory().unwrap();
     let root = root();
