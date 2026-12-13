@@ -1,5 +1,6 @@
 import {expect,it} from "vitest";
 import fixture from "../../tests/fixtures/contracts/auto_paste_v1.json";
+import listEnterFixture from "../../tests/fixtures/contracts/list_enter_v1.json";
 import {parseAutoPasteRequest,parseAutoPasteSnapshot,autoPasteMessage} from "./auto-paste";
 
 it("accepts only correlated terminal editor results without native write or input facts", () => {
@@ -45,5 +46,27 @@ it("reports existing stop reasons without claiming a specific native failure",()
     const value=parseAutoPasteSnapshot({...fixture.default,enabled:true,session_id:"a".repeat(32),request_id:"paste-1",clip_id:"1",operation_id:"b".repeat(32),phase:"terminal",clipboard:"written",reason})!;
     expect(autoPasteMessage(value)).toContain(message);
     expect(autoPasteMessage(value)).not.toContain("粘贴成功");
+  }
+});
+it("parses and explains list_enter_v1 contract requests, confirmed copies, and non-executed writes", () => {
+  expect(parseAutoPasteRequest(listEnterFixture.payload.request)).toEqual(listEnterFixture.payload.request);
+  for (const rejected of listEnterFixture.rejected) {
+    expect(parseAutoPasteRequest(rejected)).toBeNull();
+  }
+  for (const [name, raw] of Object.entries(listEnterFixture.terminal)) {
+    const parsed = parseAutoPasteSnapshot(raw);
+    expect(parsed, name).not.toBeNull();
+    expect(autoPasteMessage(parsed!)).not.toContain("粘贴成功");
+  }
+  expect(autoPasteMessage(parseAutoPasteSnapshot(listEnterFixture.terminal.copied)!)).toBe("已复制，可手动粘贴。");
+  expect(autoPasteMessage(parseAutoPasteSnapshot(listEnterFixture.terminal.not_written)!)).toBe("未写入剪贴板，未发送粘贴指令。");
+  const copied = listEnterFixture.terminal.copied;
+  for (const bad of [
+    { ...copied, phase: "running" },
+    { ...copied, clipboard: "not_written" },
+    { ...copied, input: "complete" },
+    { ...copied, editor_result: "committed" },
+  ]) {
+    expect(parseAutoPasteSnapshot(bad)).toBeNull();
   }
 });

@@ -2282,3 +2282,14 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn list_enter_uses_the_same_strict_three_id_request_as_the_button() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/contracts/list_enter_v1.json")).unwrap();
+    assert_eq!(fixture["command"], "request_list_enter_v1");
+    assert!(crate::auto_paste::parse_request(&fixture["payload"]["request"]).is_ok());
+    for rejected in fixture["rejected"].as_array().unwrap() {
+        assert!(crate::auto_paste::parse_request(rejected).is_err());
+    }
+}

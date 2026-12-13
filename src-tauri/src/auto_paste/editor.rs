@@ -63,7 +63,7 @@ impl Coordinator {
         if state.uncertain_editor_receipt.is_some() || !matches!(state.target, Some(BoundTarget::Editor)) {
             return None;
         }
-        let (cancel, id) = self.begin_attempt(&mut state, session, request, clip)?;
+        let (cancel, id) = self.begin_attempt(&mut state, session, request, clip, false)?;
         Some(EditorOperation { id, session: session.into(), clip: clip.into(), cancel, admitted: state.snapshot.clone() })
     }
 
@@ -112,6 +112,7 @@ impl Coordinator {
             state.bump();
         }
         admitted.revision = state.snapshot.revision.clone();
+        if current || lock_editor { state.last_terminal = Some(admitted.clone()); }
         if lock_editor {
             state.uncertain_editor_receipt = Some(admitted.clone());
         }

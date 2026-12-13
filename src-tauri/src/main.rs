@@ -14,6 +14,9 @@ fn main() {
                 std::process::exit(2);
             }
         }
+        Ok(pinfeather_lib::config::LaunchMode::DesktopPasteObserver) => {
+            if pinfeather_lib::platform::auto_paste::desktop_observer_entry().is_err(){std::process::exit(2);}
+        }
         Ok(pinfeather_lib::config::LaunchMode::AutoPasteObserver) => {
             if pinfeather_lib::platform::auto_paste::observer_entry().is_err(){std::process::exit(2);}
         }

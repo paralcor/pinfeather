@@ -47,9 +47,9 @@ impl Pairing {
         self.0.as_ref().ok()
     }
 
-    pub(crate) fn panel_settings(&self, explicit_p1: bool) -> (bool, Option<Pair>) {
+    pub(crate) fn panel_settings(&self) -> (bool, Option<Pair>) {
         let editor = self.pair().cloned();
-        (explicit_p1 || editor.is_some(), editor)
+        (self.status() != PairingStatus::DisabledByMode, editor)
     }
 }
 
@@ -99,7 +99,7 @@ pub(crate) fn discover(args: &crate::config::HostArgs) -> Pairing {
 }
 
 fn resolve(args: &crate::config::HostArgs, current_exe: impl FnOnce() -> io::Result<PathBuf>) -> Pairing {
-    if args.enable_auto_paste_p1 || args.editor_observation.is_some() || args.measurement.is_some() {
+    if args.editor_observation.is_some() || args.measurement.is_some() {
         return Pairing(Err(PairingStatus::DisabledByMode));
     }
     match current_exe().ok().and_then(|path| path.into_os_string().into_string().ok()) {
@@ -465,8 +465,7 @@ mod tests {
     fn diagnostic_host_modes_skip_pairing() {
         let data = ["--data-dir", r"D:\Synthetic\Pinfeather"];
         let diagnostic = [
-            &["--enable-auto-paste-p1"][..],
-            &["--observe-jupyterlab-editor-v1", "abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:8888"],
+            &["--observe-jupyterlab-editor-v1", "abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:8888"][..],
             &["--start-paused", "--measure-run-id", "test", "--measure-output",
                 r"D:\Synthetic\counter.json", "--measure-cold-start-qpc", "1", "--measure-qpc-frequency", "1"],
         ];
@@ -481,19 +480,19 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_pairs_preserve_copy_only_panel_defaults() {
+    fn desktop_normal_launch_enables_unpaired_and_paired_targets() {
         for status in [PairingStatus::Missing, PairingStatus::Invalid, PairingStatus::ReparseInPath,
-            PairingStatus::Busy, PairingStatus::HostPathUnsupported, PairingStatus::DisabledByMode]
+            PairingStatus::Busy, PairingStatus::HostPathUnsupported]
         {
-            let (enabled, pair) = Pairing(Err(status)).panel_settings(false);
-            assert!(!enabled && pair.is_none());
+            let (enabled, pair) = Pairing(Err(status)).panel_settings();
+            assert!(enabled && pair.is_none());
         }
         let (_, host, editor) = fixture();
-        let (enabled, pair) = discover_paths(&host, None).panel_settings(false);
+        let (enabled, pair) = discover_paths(&host, None).panel_settings();
         assert!(enabled);
         assert_eq!(pair.unwrap().editor, editor);
-        let (enabled, pair) = Pairing(Err(PairingStatus::DisabledByMode)).panel_settings(true);
-        assert!(enabled && pair.is_none());
+        let (enabled, pair) = Pairing(Err(PairingStatus::DisabledByMode)).panel_settings();
+        assert!(!enabled && pair.is_none());
     }
 
     #[test]

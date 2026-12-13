@@ -368,7 +368,7 @@ mod tests {
 
     fn launcher() -> Arc<NativeEditorLauncher> {
         let crate::config::LaunchMode::Host(args) = crate::config::parse_args(
-            ["--data-dir", r"D:\Synthetic\Pinfeather", "--enable-auto-paste-p1"].map(str::to_owned),
+            ["--data-dir", r"D:\Synthetic\Pinfeather", "--observe-jupyterlab-editor-v1", "abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:8888"].map(str::to_owned),
         ).unwrap() else { panic!("expected host launch mode") };
         Arc::new(NativeEditorLauncher::new(super::super::pairing::discover(&args)))
     }

@@ -15,12 +15,14 @@ struct Binding {generation:u64,target:BoundSession}
 enum BoundSession {
     Native { session: Arc<NativeSession>, presentation: Arc<Presentation> },
     Editor(Arc<dyn EditorTarget>),
+    Desktop(Arc<NativeSession>),
 }
 impl Binding {
     fn cancel(self) {
         match self.target {
             BoundSession::Native { presentation, .. } => presentation.cancel(),
             BoundSession::Editor(editor) => editor.revoke(),
+            BoundSession::Desktop(_) => {},
         }
     }
 }
@@ -30,6 +32,17 @@ struct ActiveState {
     in_flight_editor: Option<(Arc<dyn EditorTarget>, Snapshot)>,
     stopping_editors: Vec<Arc<dyn EditorTarget>>,
 }
+struct Active<'a>{host:&'a Host,generation:u64,retire:bool}
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        if self.retire { self.host.finish(self.generation); }
+        let mut active = self.host.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.running = false;
+        active.in_flight_editor = None;
+        self.host.idle.notify_all();
+    }
+}
+
 impl Host {
     pub fn new(enabled:bool)->Self{Self{coordinator:Coordinator::new(enabled),binding:Mutex::new(None),factory:SourceFactory::Unavailable,generation:std::sync::atomic::AtomicU64::new(1),active:Mutex::new(ActiveState{running:false,stopping:false,in_flight_editor:None,stopping_editors:Vec::new()}),idle:Condvar::new(),
         #[cfg(all(test, feature = "test-fixtures"))]
@@ -87,6 +100,22 @@ impl Host {
             true
         }
     }
+    pub(crate) fn prepare_desktop_binding<'a>(&'a self, id: &'a str, generation: u64, target: Option<Arc<NativeSession>>)
+        -> impl FnOnce() -> bool + 'a {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.binding.lock().unwrap_or_else(|e| e.into_inner());
+        move || {
+            if (active.running && target.is_some()) || active.stopping || slot.is_some() || !self.generation_is(generation) { return false; }
+            if let Some(target) = target {
+                if self.coordinator.bind_desktop(id, &target.bound) {
+                    *slot = Some(Binding { generation, target: BoundSession::Desktop(target) });
+                }
+            } else {
+                self.coordinator.bind(id, None);
+            }
+            true
+        }
+    }
     pub(crate) fn presentation(&self)->Option<Arc<Presentation>>{
         let slot=self.binding.lock().unwrap_or_else(|e|e.into_inner());
         match slot.as_ref().map(|binding| &binding.target) {
@@ -141,24 +170,65 @@ impl Host {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).stopping_editors.clear();
         cleanup
     }
-    pub fn request(&self,panel:&Arc<PanelHost>,runtime:Arc<HostRuntime>,request:&Request)->ContractResult<Snapshot> {
+    pub fn request(&self,panel:&Arc<PanelHost>,runtime:Arc<HostRuntime>,request:&Request,list:bool)->ContractResult<Snapshot> {
         let hiding = panel.next_auto_hide();
-        let result = self.request_panel_action(
-            &panel.sessions, &runtime, request, panel.uses_native_editor(),
+        let editor = self.coordinator.editor_request(request);
+        let result = if editor { self.request_panel_action(
+            &panel.sessions, &runtime, request, true,
             |cancel, editor| {
                 let cancel = cancel.clone();
                 hide_panel(panel, &request.session_id, cancel.deadline(), hiding,
                     move || cancel.valid() && editor.begin_hide(&cancel))
             },
             |session, source| NativePorts { panel: panel.clone(), runtime: runtime.clone(), session, source, hiding },
-        );
+        ) } else {
+            self.desktop_action(panel, runtime, request, list, hiding)
+        };
         panel.sessions.clear_auto_hide(hiding);
         let result = result?;
         use tauri::Emitter;
-        self.publish_request_state(panel.uses_native_editor(), &result, |snapshot| {
+        self.publish_request_state(editor, &result, |snapshot| {
             let _ = panel.window.0.emit("auto_paste_changed", snapshot);
         });
         Ok(result)
+    }
+
+    fn desktop_action(&self, panel: &Arc<PanelHost>, runtime: Arc<HostRuntime>, request: &Request, list: bool, hiding: u64) -> ContractResult<Snapshot> {
+        self.desktop_action_with(&panel.sessions, request, list, |session| {
+            let guard = session.as_ref().map(|s| s.clone() as Arc<dyn TargetValidity>);
+            (DesktopPorts { panel: panel.clone(), runtime, session, hiding }, guard)
+        })
+    }
+
+    pub(crate) fn desktop_action_with<P: Ports>(&self, sessions: &crate::manual_panel::PanelSessions, request: &Request,
+        list: bool, ports: impl FnOnce(Option<Arc<NativeSession>>) -> (P, Option<Arc<dyn TargetValidity>>)) -> ContractResult<Snapshot> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = self.coordinator.snapshot();
+        if list && !snapshot.enabled {
+            return Err(ContractError::new(ErrorCode::Busy, "desktop paste disabled"));
+        }
+        if snapshot.session_id.as_ref() != Some(&request.session_id) { return Err(ContractError::invalid_input("stale panel session")); }
+        if snapshot.request_id.as_ref() == Some(&request.request_id) && snapshot.clip_id.as_ref() == Some(&request.clip_id) {
+            return Ok(snapshot);
+        }
+        if snapshot.operation_id.is_some() || active.running || active.stopping {
+            return Err(ContractError::new(ErrorCode::Busy, "panel operation unavailable"));
+        }
+        let binding = self.binding.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let session = match binding.as_ref().map(|b| &b.target) {
+            Some(BoundSession::Desktop(session)) => Some(session.clone()),
+            None => None,
+            _ => return Err(ContractError::new(ErrorCode::TargetChanged, "panel target changed")),
+        };
+        let (ports, guard) = ports(session);
+        let operation = sessions.admit(&request.session_id, || {
+            self.coordinator.admit_desktop(&request.session_id, &request.request_id, &request.clip_id, ports.sequence(), list, guard)
+        })?;
+        let Some(operation) = operation else { return Ok(self.coordinator.snapshot()); };
+        active.running = true;
+        let _running = Active { host:self, generation:binding.as_ref().map_or(0,|b| b.generation), retire:binding.is_some() };
+        drop(active);
+        Ok(self.coordinator.run_desktop(operation, &ports))
     }
 
     pub(crate) fn publish_request_state(
@@ -204,16 +274,6 @@ impl Host {
             active.running = true;
             (bound, editor_operation)
         };
-        struct Active<'a>{host:&'a Host,generation:u64,retire:bool}
-        impl Drop for Active<'_> {
-            fn drop(&mut self) {
-                if self.retire { self.host.finish(self.generation); }
-                let mut active = self.host.active.lock().unwrap_or_else(|e| e.into_inner());
-                active.running = false;
-                active.in_flight_editor = None;
-                self.host.idle.notify_all();
-            }
-        }
         let mut active=Active{host:self,generation:bound.generation,retire:false};
         #[cfg(all(test, feature = "test-fixtures"))]
         {
@@ -221,6 +281,7 @@ impl Host {
             if let Some(hook) = hook { hook(); }
         }
         match bound.target {
+            BoundSession::Desktop(_) => Ok(self.unadmitted(request, native_editor, None)),
             BoundSession::Native { session, presentation } => {
                 let ports=native_ports(session,presentation.source());
                 let admitted=panel.admit(&request.session_id,||self.coordinator.admit(&request.session_id,&request.request_id,&request.clip_id,ports.sequence()))?;
@@ -250,8 +311,7 @@ impl Host {
             return snapshot;
         }
         if native_editor {
-            let receipt = self.coordinator.latest_receipt_or_snapshot();
-            if receipt.editor_result == Some(EditorResult::Unknown) && matches_request(&receipt) {
+            if let Some(receipt) = self.coordinator.unknown_editor_receipt().filter(matches_request) {
                 return receipt;
             }
         }
@@ -336,4 +396,37 @@ impl Ports for NativePorts {
     fn released(&self,cancel:&Cancellation)->bool{crate::platform::auto_paste::released(cancel)}
     fn ready_to_send(&self,target:&Target,cancel:&Cancellation)->bool{self.session.ready_to_send(target,cancel)}
     fn send(&self)->u32{crate::platform::auto_paste::send()}
+}
+
+struct DesktopPorts {
+    panel: Arc<PanelHost>,
+    runtime: Arc<HostRuntime>,
+    session: Option<Arc<NativeSession>>,
+    hiding: u64,
+}
+impl Ports for DesktopPorts {
+    fn sequence(&self) -> Option<u32> {
+        let seq = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        (seq != 0).then_some(seq)
+    }
+    fn writer(&self) -> Option<Box<dyn PasteWrite>> { self.runtime.acquire_paste_writer(None) }
+    fn observe(&self, target: &Target, cancel: &Cancellation) -> Option<Observation> {
+        self.session.as_ref()?.observe_target(target, cancel)
+    }
+    fn hide(&self, session: &str, cancel: &Cancellation) -> bool {
+        self.session.as_ref().is_some_and(|s| s.begin_return()) && self.hide_copied(session, cancel)
+    }
+    fn hide_copied(&self, session: &str, cancel: &Cancellation) -> bool {
+        hide_panel(&self.panel, session, cancel.deadline(), self.hiding, || true)
+    }
+    fn restore(&self, target: &Target, cancel: &Cancellation) -> bool {
+        self.session.as_ref().is_some_and(|s| s.restore(target, cancel))
+    }
+    fn released(&self, cancel: &Cancellation) -> bool {
+        self.session.as_ref().is_some_and(|s| s.released(cancel))
+    }
+    fn ready_to_send(&self, target: &Target, cancel: &Cancellation) -> bool {
+        self.session.as_ref().is_some_and(|s| s.ready_to_send(target, cancel))
+    }
+    fn send(&self) -> u32 { crate::platform::auto_paste::send() }
 }

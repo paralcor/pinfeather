@@ -171,7 +171,7 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
         commands::materials::dynamic_template_v1,commands::materials::clean_text_v1,
         commands::materials::library_v1,commands::materials::deliver_v1,commands::materials::export_png_v1,
         commands::materials::revoke_share_v1,commands::materials::share_status_v1,
-        commands::get_native_editor_state,commands::open_native_editor,commands::request_auto_paste_v1,commands::get_auto_paste_state_v1,commands::manage_history,commands::get_status,commands::list_clips,commands::get_clip_text,commands::get_clip_png_preview,commands::set_clip_favorite,commands::copy_clip_text,commands::copy_clip_png,commands::get_manual_panel_state,commands::open_manual_panel,commands::ready_manual_panel,commands::hide_manual_panel,commands::copy_manual_panel_text,commands::copy_manual_panel_png,commands::copy_manual_panel_merged_text,commands::get_residency_state,commands::request_exit,commands::retry_exit_saving,commands::get_settings_state,commands::apply_excluded_apps,commands::get_quick_panel_hotkey_state,commands::apply_quick_panel_hotkey,commands::get_startup_capture,commands::set_startup_capture,commands::measure_start_model,commands::measure_invalidate,commands::measure_stop_model,commands::measure_list_clips,commands::measure_ready];
+        commands::get_native_editor_state,commands::open_native_editor,commands::request_auto_paste_v1,commands::request_list_enter_v1,commands::get_auto_paste_state_v1,commands::manage_history,commands::get_status,commands::list_clips,commands::get_clip_text,commands::get_clip_png_preview,commands::set_clip_favorite,commands::copy_clip_text,commands::copy_clip_png,commands::get_manual_panel_state,commands::open_manual_panel,commands::ready_manual_panel,commands::hide_manual_panel,commands::copy_manual_panel_text,commands::copy_manual_panel_png,commands::copy_manual_panel_merged_text,commands::get_residency_state,commands::request_exit,commands::retry_exit_saving,commands::get_settings_state,commands::apply_excluded_apps,commands::get_quick_panel_hotkey_state,commands::apply_quick_panel_hotkey,commands::get_startup_capture,commands::set_startup_capture,commands::measure_start_model,commands::measure_invalidate,commands::measure_stop_model,commands::measure_list_clips,commands::measure_ready];
     tauri::Builder::default()
         .invoke_handler(move |request| {
             if request.message.command() == "set_capture_enabled" { commands::set_capture_enabled(request) }
@@ -231,7 +231,7 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
                 return Err(error.into());
             }
             let panel_hwnd = quick.as_ref().ok().and_then(|window| window.hwnd().ok()).map(|handle| handle.0 as usize);
-            let (auto_paste, editor) = native_pairing.panel_settings(args.enable_auto_paste_p1);
+            let (auto_paste, editor) = native_pairing.panel_settings();
             let panel = manual_panel::PanelHost::new(app.handle().clone(), panel_hwnd.is_some(), auto_paste)
                 .with_panel_hwnd(panel_hwnd)
                 .with_editor_observation(args.editor_observation)

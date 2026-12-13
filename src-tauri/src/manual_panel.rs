@@ -132,6 +132,7 @@ impl PanelSessions {
         let id = uuid::Uuid::new_v4().simple().to_string();
         self.open_session(window, id, auto, expected_revision, editor, None, None, None, || true)
     }
+    #[cfg(test)]
     fn open_guarded_copy(&self, window: &impl PanelWindow, revision: u64, deadline: Instant, origin: CopyForeground,
         dispatch: Option<(&DispatchGate, DispatchTicket)>) -> ContractResult<PanelSnapshot> {
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -141,6 +142,16 @@ impl PanelSessions {
     fn open_with_session_id(&self, window: &impl PanelWindow, id: String, revision: u64,
         native: Arc<NativeEditorTarget>, deadline: Instant) -> ContractResult<PanelSnapshot> {
         self.open_session(window, id, None, Some(revision), None, Some((native, deadline)), None, None, || true)
+    }
+    fn open_bound_desktop(&self, window: &impl PanelWindow, host: &crate::auto_paste_host::Host,
+        generation: u64, revision: Option<u64>, target: Option<Arc<crate::platform::auto_paste::NativeSession>>,
+        origin: Option<(CopyForeground, Instant)>, dispatch: Option<(&DispatchGate, DispatchTicket)>,
+    ) -> ContractResult<PanelSnapshot> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let bind = host.prepare_desktop_binding(&id, generation, target);
+        let result = self.open_session(window, id.clone(), None, revision, None, None, origin, dispatch, bind);
+        if result.is_err() { host.cancel_session(&id); }
+        result
     }
     fn open_bound_native(&self, window: &impl PanelWindow, host: &crate::auto_paste_host::Host,
         session: String, capture: CaptureVersion, target: Arc<NativeEditorTarget>,
@@ -168,6 +179,7 @@ impl PanelSessions {
             let deadline = native.as_ref().map(|(_, deadline)| *deadline)
                 .or_else(|| copy_origin.as_ref().map(|(_, deadline)| *deadline));
             let register = || {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) { return Err(denied()); }
                 if !bind() || auto.as_ref().is_some_and(|p|!p.bind_panel(&id)){return Err(denied());}
                 if s.editor.is_some() { self.trace_editor(EditorPanelEvent::Replaced); }
                 s.revoke();let retired=s.auto.take();s.auto=auto;s.editor=editor;s.native=native.map(|(target, _)| target);s.copy_origin=copy_origin.map(|(origin, _)| origin);s.live=Arc::new(AtomicBool::new(true));s.session=Some(id);s.phase=Phase::Waiting;s.error=None;s.revision+=1;
@@ -177,7 +189,6 @@ impl PanelSessions {
             if let Some((gate, ticket)) = dispatch {
                 gate.commit(ticket, register)?
             } else {
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) { return Err(denied()); }
                 register()?
             }
         };
@@ -235,6 +246,9 @@ impl PanelSessions {
         Ok(snapshot)
     }
     pub fn ready(&self,session:&str,window:&impl PanelWindow)->ContractResult<PanelSnapshot>{self.present(session,window,None)}
+    pub(crate) fn ready_desktop(&self, session: &str, window: &impl PanelWindow, host: &crate::auto_paste_host::Host) -> ContractResult<PanelSnapshot> {
+        self.ready(session, window).inspect_err(|_| host.cancel_session(session))
+    }
     pub(crate) fn present_auto(&self,session:&str,window:&impl PanelWindow,permit:&PresentPermit)->ContractResult<PanelSnapshot>{self.present(session,window,Some(permit))}
     fn present(&self,session:&str,window:&impl PanelWindow,permit:Option<&PresentPermit>)->ContractResult<PanelSnapshot>{
         let (live,editor_valid,auto,copy_origin)={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
@@ -548,7 +562,7 @@ struct NativeCapture {
 }
 enum NativeCaptureTarget {
     Editor(String, Arc<NativeEditorTarget>),
-    Copy(native::CopyOrigin),
+    Desktop(Arc<crate::platform::auto_paste::NativeSession>, bool),
 }
 struct CaptureVersion {
     deadline: Instant,
@@ -557,7 +571,7 @@ struct CaptureVersion {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct DispatchTicket { generation: u64, deadline: Option<Instant> }
+struct DispatchTicket { generation: u64, trigger: u32, started: Instant, deadline: Option<Instant> }
 
 #[derive(Default)]
 struct DispatchGate {
@@ -575,6 +589,7 @@ struct DispatchState {
 
 struct PendingDispatch {
     ticket: DispatchTicket,
+    expires: Option<Instant>,
     capture: Option<HotkeyCapture>,
     native_target: Option<Arc<NativeEditorTarget>>,
     committed: bool,
@@ -592,7 +607,7 @@ impl PendingDispatch {
 impl DispatchState {
     fn take_expired(&mut self, now: Instant) -> Option<PendingDispatch> {
         if !self.pending.as_ref().is_some_and(|pending| {
-            !pending.committed && pending.ticket.deadline.is_some_and(|deadline| now >= deadline)
+            !pending.committed && pending.expires.is_some_and(|deadline| now >= deadline)
         }) {
             return None;
         }
@@ -609,7 +624,10 @@ impl DispatchGate {
     }
 
     fn begin_hotkey_with(&self, now: Instant, native_editor: bool, on_revoking: impl Fn()) -> Option<DispatchTicket> {
-        let deadline = now + CAPTURE_BUDGET;
+        self.begin_with_trigger(now, native_editor.then_some(CAPTURE_BUDGET), 0, on_revoking)
+    }
+    fn begin_with_trigger(&self, now: Instant, budget: Option<Duration>, trigger: u32, on_revoking: impl Fn()) -> Option<DispatchTicket> {
+        let deadline = now + budget.unwrap_or(CAPTURE_BUDGET);
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
             let current = now.max(Instant::now());
@@ -630,11 +648,18 @@ impl DispatchGate {
         }
         if state.pending.is_some() { return None; }
         state.generation = state.generation.wrapping_add(1);
-        let ticket = DispatchTicket { generation: state.generation, deadline: native_editor.then_some(deadline) };
+        let ticket = DispatchTicket { generation: state.generation, trigger, started: now, deadline: budget.map(|_| deadline) };
         state.pending = Some(PendingDispatch {
-            ticket, capture: None, native_target: None, committed: false, measurement: None,
+            ticket, expires: ticket.deadline, capture: None, native_target: None, committed: false, measurement: None,
         });
         Some(ticket)
+    }
+
+    fn shorten_deadline(&self, ticket: DispatchTicket, deadline: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(pending) = state.pending.as_mut().filter(|p| p.ticket == ticket && !p.committed) {
+            pending.expires = Some(pending.expires.map_or(deadline, |current| current.min(deadline)));
+        }
     }
 
     fn expire(&self, now: Instant) {
@@ -734,6 +759,11 @@ fn measured_hotkey_admission(host:&crate::measurement::MeasureHost,ticks:Vec<u64
     for(index,tick)in ticks.into_iter().enumerate(){let reason=if busy{Some("dispatch_busy")}else if index>0{Some("coalesced")}else{None};if let Ok(attempt)=host.hotkey(tick,reason){if reason.is_none(){accepted=Some((attempt,tick));}}}
     accepted
 }
+fn replace_capture_origin<T>(host: &crate::auto_paste_host::Host, origin: Option<T>) -> Option<(T, u64)> {
+    let origin = origin?;
+    Some((origin, host.cancel()))
+}
+
 impl PanelHost {
     pub fn new(handle:tauri::AppHandle,available:bool,auto_paste:bool)->Self{Self{auto_paste:crate::auto_paste_host::Host::new(auto_paste),hide_sequence:AtomicU64::new(0),sessions:PanelSessions::new(available),window:TauriPanelWindow(handle,Arc::default()),hotkey:Mutex::new(None),dispatch_pending:DispatchGate::default(),editor_observation:None,native_editor:None}}
     pub(crate) fn with_panel_hwnd(mut self, hwnd: Option<usize>) -> Self {
@@ -757,7 +787,14 @@ impl PanelHost {
         self.editor_observation = pairing;
         self
     }
-    pub fn open_manual(&self)->ContractResult<PanelSnapshot>{self.auto_paste.cancel();self.open_copy_panel(None,None)}
+    pub fn open_manual(&self) -> ContractResult<PanelSnapshot> {
+        let generation = self.auto_paste.cancel();
+        if self.auto_paste.coordinator.snapshot().enabled {
+            self.sessions.open_bound_desktop(&self.window, &self.auto_paste, generation, None, None, None, None)
+        } else {
+            self.open_copy_panel(None, None)
+        }
+    }
 
     fn open_copy_panel(&self, expected_revision: Option<u64>, editor: Option<ObservedEditor>) -> ContractResult<PanelSnapshot> {
         let snapshot = self.sessions.open_with(&self.window, None, expected_revision, editor)?;
@@ -799,9 +836,9 @@ impl PanelHost {
     fn begin_dispatch(&self) -> Option<DispatchTicket> {
         self.dispatch_pending.begin_hotkey(Instant::now(), self.uses_native_editor())
     }
-    fn capture_hotkey(&self, deadline: Option<Instant>) -> HotkeyCapture {
-        if let (Some(expected), Some(deadline)) = (&self.native_editor, deadline) {
-            return HotkeyCapture::Native(self.capture_native(expected, deadline));
+    fn capture_hotkey(&self, ticket: DispatchTicket) -> HotkeyCapture {
+        if self.auto_paste.coordinator.snapshot().enabled {
+            return HotkeyCapture::Native(ticket.deadline.and_then(|deadline| self.capture_native(ticket, deadline)));
         }
         let Some(pairing) = &self.editor_observation else {
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -814,22 +851,35 @@ impl PanelHost {
         HotkeyCapture::Editor(captured)
     }
 
-    fn capture_native(&self, expected: &Pair, deadline: Instant) -> Option<NativeCapture> {
+    fn capture_native(&self, ticket: DispatchTicket, mut deadline: Instant) -> Option<NativeCapture> {
         let panel = self.window.hwnd()?;
         let revision = self.sessions.observation_revision()?;
-        let sample = native::sample_foreground(expected, deadline);
-        let generation = self.auto_paste.cancel();
-        let sample = sample.map_err(|error| {
-            eprintln!("pinfeather native editor v1: identity {:?}", error.kind());
-        }).ok()?;
+        let (mut origin, generation) = replace_capture_origin(&self.auto_paste,
+            crate::platform::auto_paste::NativeSession::desktop_origin(panel, ticket.trigger))?;
+        let sample = self.native_editor.as_ref().filter(|_| origin.bound.desktop_origin_candidate())
+            .map(|pair| native::sample_foreground(pair, deadline)
+                .inspect_err(|error| eprintln!("pinfeather native editor v1: identity {:?}", error.kind())));
         let target = match sample {
-            ForegroundSample::Editor(sample) => {
+            Some(Ok(ForegroundSample::Editor(sample))) => {
+                deadline = ticket.started + CAPTURE_BUDGET;
+                self.dispatch_pending.shorten_deadline(ticket, deadline);
+                if !origin.origin_valid() || !sample.matches_target(&origin.bound.target) { return None; }
                 let session = uuid::Uuid::new_v4().simple().to_string();
-                let target = NativeEditorTarget::capture(sample, expected, panel, session.clone(), deadline)
+                let target = NativeEditorTarget::capture(sample, self.native_editor.as_ref()?, panel, session.clone(), deadline)
                     .inspect_err(|error| eprintln!("pinfeather native editor v1: {}", error.code())).ok()?;
+                if !origin.origin_valid() { target.revoke(); return None; }
                 NativeCaptureTarget::Editor(session, target)
             }
-            ForegroundSample::Copy(origin) => NativeCaptureTarget::Copy(origin),
+            other => {
+                let candidate = match other {
+                    Some(Ok(ForegroundSample::Copy(copy))) => copy.still_foreground() && copy.matches_target(&origin.bound.target),
+                    None => true,
+                    _ => false,
+                };
+                let eligible = candidate && origin.qualify_desktop(deadline);
+                if !origin.origin_valid() { return None; }
+                NativeCaptureTarget::Desktop(Arc::new(origin), eligible)
+            }
         };
         Some(NativeCapture {
             version: CaptureVersion { deadline, panel_revision: revision, host_generation: generation },
@@ -847,11 +897,14 @@ impl PanelHost {
         let dispatch = Some((&self.dispatch_pending, ticket));
         let (session, target) = match target {
             NativeCaptureTarget::Editor(session, target) => (session, target),
-            NativeCaptureTarget::Copy(origin) => {
-                if !origin.still_foreground() { return Err(denied()); }
-                let snapshot = self.sessions.open_guarded_copy(&self.window, version.panel_revision, version.deadline,
-                    Arc::new(move || origin.still_foreground()), dispatch)?;
-                return self.bind_copy_panel(snapshot);
+            NativeCaptureTarget::Desktop(origin, eligible) => {
+                if !origin.origin_valid() { return Err(denied()); }
+                let result = self.sessions.open_bound_desktop(&self.window, &self.auto_paste,
+                    version.host_generation, Some(version.panel_revision), eligible.then(|| origin.clone()),
+                    Some((Arc::new(move || Instant::now() < version.deadline && origin.origin_valid()), version.deadline)), dispatch);
+                use tauri::Emitter;
+                let _ = self.window.0.emit("auto_paste_changed", self.auto_paste.coordinator.snapshot());
+                return result;
             }
         };
         if !target.before_panel() || Instant::now() >= version.deadline {
@@ -946,7 +999,7 @@ impl PanelHost {
     }
     fn dispatch_hotkey(self: &Arc<Self>, ticket: DispatchTicket,
         complete: impl FnOnce(&Self, ContractResult<PanelSnapshot>) + Send + 'static) -> Result<(), ()> {
-        let capture = self.capture_hotkey(ticket.deadline);
+        let capture = self.capture_hotkey(ticket);
         if !self.dispatch_pending.store_capture(ticket, Instant::now(), capture) { return Ok(()); }
         let target = self.clone();
         if self.window.0.run_on_main_thread(move || {
@@ -999,9 +1052,10 @@ impl PanelHost {
         };
         if let Some(measurement)=self.window.0.try_state::<crate::measurement::Measurement>(){if measurement.0.is_some(){self.start_measured_hotkey(binding, measurement.inner().clone());return;}}
         let weak=Arc::downgrade(self);let report=weak.clone();
-        let(owner,result)=crate::platform::hotkey::HotkeyOwner::start_product(binding,Arc::new(move||{
+        let(owner,result)=crate::platform::hotkey::HotkeyOwner::start_product(binding,Arc::new(move|trigger|{
             let Some(panel) = weak.upgrade() else { return; };
-            let Some(ticket) = panel.begin_dispatch() else { return; };
+            let budget = panel.auto_paste.coordinator.snapshot().enabled.then_some(Duration::from_secs(2));
+            let Some(ticket) = panel.dispatch_pending.begin_with_trigger(Instant::now(), budget, trigger, || {}) else { return; };
             if panel.dispatch_hotkey(ticket, |target, result| {
                 if result.is_err() {
                     target.sessions.hotkey("ready", Some("原目标未取得回贴资格，请从主窗口打开面板浏览或复制。".into()), &target.window);
@@ -1016,7 +1070,7 @@ impl PanelHost {
     fn start_measured_hotkey(self:&std::sync::Arc<Self>,binding: HotkeyBinding, measurement:crate::measurement::Measurement){
         let weak=Arc::downgrade(self);let report=weak.clone();let failures=measurement.clone();
         let native_editor = self.uses_native_editor();
-        let(owner,result)=crate::platform::hotkey::HotkeyOwner::start_product(binding, Arc::new(|| {}), Some(Arc::new(move|ticks|{
+        let(owner,result)=crate::platform::hotkey::HotkeyOwner::start_product(binding, Arc::new(|_| {}), Some(Arc::new(move|ticks|{
             if ticks.is_empty() && !native_editor { return; }
             if let Some(panel)=weak.upgrade(){
                 if ticks.is_empty() {
@@ -1097,6 +1151,67 @@ impl State {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize,Ordering};
+
+    #[test]
+    fn review_refused_capture_origin_preserves_open_binding() {
+        let host = crate::auto_paste_host::Host::new(true);
+        let generation = host.cancel();
+        let target = NativeEditorTarget::fixture();
+        assert!(host.prepare_editor_binding("open", generation, target.clone())());
+        assert!(replace_capture_origin(&host, None::<()>).is_none());
+        assert!(host.generation_is(generation));
+        assert!(host.coordinator.snapshot().eligible);
+        assert_eq!(Arc::strong_count(&target), 2);
+        let (_, next) = replace_capture_origin(&host, Some(())).unwrap();
+        assert_ne!(generation, next);
+        assert_eq!(Arc::strong_count(&target), 1);
+    }
+
+    #[test]
+    fn review_failed_desktop_presentation_retires_only_its_binding() {
+        let panel = PanelSessions::new(true);
+        let host = crate::auto_paste_host::Host::new(true);
+        let window = Window::default();
+        let session = panel.open(&window).unwrap().session_id.unwrap();
+        let generation = host.cancel();
+        let observation = crate::auto_paste::Observation {
+            target: crate::auto_paste::Target { window: 1, focus: 2, pid: 3, tid: 4, created: 5, control: vec![1] },
+            normal: true, same_desktop: true, editable_edge: false, ime: crate::auto_paste::Ime::Idle, watch_valid: true,
+        };
+        assert!(host.coordinator.bind_desktop(&session, &observation));
+        window.fail.store(2, Ordering::SeqCst);
+        assert!(panel.ready_desktop(&session, &window, &host).is_err());
+        assert_eq!(panel.snapshot().phase, "hidden");
+        assert!(!host.coordinator.snapshot().eligible);
+        assert!(!host.generation_is(generation));
+
+        let replacement = panel.open(&window).unwrap().session_id.unwrap();
+        let generation = host.cancel();
+        assert!(host.coordinator.bind_desktop(&replacement, &observation));
+        assert!(panel.ready_desktop(&session, &window, &host).is_err());
+        assert!(host.coordinator.snapshot().eligible);
+        assert!(host.generation_is(generation));
+    }
+
+    #[test]
+    fn review_paired_editor_shortens_only_its_pending_ticket() {
+        let gate = DispatchGate::default();
+        let start = Instant::now();
+        let budget = Some(Duration::from_secs(2));
+        let first = gate.begin_with_trigger(start, budget, 0, || {}).unwrap();
+        let cutoff = start + CAPTURE_BUDGET;
+        gate.shorten_deadline(first, cutoff);
+        gate.shorten_deadline(first, first.deadline.unwrap());
+        assert!(gate.store_capture(first, cutoff - Duration::from_millis(1), HotkeyCapture::Native(None)));
+        assert!(gate.take_capture(first, cutoff - Duration::from_millis(1)).is_some());
+        let next = gate.begin_with_trigger(cutoff, budget, 0, || {}).expect("expired editor slot");
+        gate.shorten_deadline(first, cutoff);
+        assert!(!gate.release(first));
+        assert!(gate.store_capture(next, cutoff, HotkeyCapture::Native(None)));
+        gate.shorten_deadline(next, cutoff + CAPTURE_BUDGET);
+        gate.commit(next, || Ok(())).unwrap();
+        assert!(gate.release(next));
+    }
 
     #[test]
     fn native_hide_corrects_stale_tao_visibility_and_checks_the_hwnd() {
@@ -1346,6 +1461,27 @@ mod tests {
         let lost = panel.focus_loss_session().unwrap();
         panel.hide_with_return(&lost, &window, HideCause::FocusLoss).unwrap();
         assert_eq!(panel.snapshot().phase, "hidden");
+    }
+
+    #[test]
+    fn manual_copy_action_binds_before_publishing_waiting() {
+        struct Inspect<'a>(&'a crate::auto_paste_host::Host);
+        impl PanelWindow for Inspect<'_> {
+            fn hide(&self) -> Result<(),String> { Ok(()) }
+            fn show(&self) -> Result<(),String> { Ok(()) }
+            fn focus(&self) -> Result<(),String> { Ok(()) }
+            fn publish(&self, panel:&PanelSnapshot) -> Result<(),String> {
+                let snapshot = self.0.coordinator.snapshot();
+                assert_eq!(snapshot.session_id, panel.session_id);
+                assert!(!snapshot.eligible);
+                Ok(())
+            }
+        }
+        let host = crate::auto_paste_host::Host::new(true);
+        let sessions = PanelSessions::new(true);
+        let window = Inspect(&host);
+        let generation = host.cancel();
+        sessions.open_bound_desktop(&window, &host, generation, None, None, None, None).unwrap();
     }
 
     #[test]
