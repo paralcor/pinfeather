@@ -989,7 +989,7 @@ impl Store {
     /// Offline restore only: refuse unknown input before creating the destination.
     /// Keep a Windows read lease throughout validation/copy so the backup cannot change.
     pub fn restore_to_new_directory(source: &Path, directory: &Path) -> ContractResult<()> {
-        if !source.is_absolute() || !directory.is_absolute() || std::fs::symlink_metadata(directory).is_ok() {
+        if !source.is_absolute() || !directory.is_absolute() {
             return Err(ContractError::invalid_input("restore requires a new absolute directory"));
         }
         #[cfg(windows)]
@@ -1005,6 +1005,10 @@ impl Store {
             .map_err(sql_error)?;
         let source_state = check_database_for(&conn, true, &|| Ok(()), None)?;
         if source_state == SchemaState::Empty { return Err(unavailable()); }
+        #[cfg(windows)]
+        let _destination = crate::host_activation::profile::create_restore_directory(directory)
+            .map_err(|_| unavailable())?;
+        #[cfg(not(windows))]
         std::fs::create_dir(directory).map_err(|_|unavailable())?;
         // Never expose a runnable history file with the source's automation
         // still armed, even if migration or validation is interrupted.

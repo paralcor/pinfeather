@@ -99,10 +99,14 @@ impl Profile {
 }
 
 fn open_directory(path: &Path) -> io::Result<File> {
+    directory_handle(path, 0)
+}
+
+fn directory_handle(path: &Path, flags: u32) -> io::Result<File> {
     let directory = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags)
         .open(path)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(directory.as_raw_handle(), &mut info) } == 0 {
@@ -112,6 +116,44 @@ fn open_directory(path: &Path) -> io::Result<File> {
         return Err(io::Error::other("--data-dir is not a directory"));
     }
     Ok(directory)
+}
+
+/// Restore must never follow an alias into another profile. Walk from the
+/// volume root, keeping each component open without delete sharing until
+/// publication. Unlike open_preview, never create missing parent directories.
+pub(crate) fn create_restore_directory(path: &Path) -> io::Result<Vec<File>> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let denied = || io::Error::other("restore requires an unlinked local directory");
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        || path.components().any(|c| c == Component::ParentDir)
+    {
+        return Err(denied());
+    }
+    let pin = |part: &Path| {
+        let file = directory_handle(part, FILE_FLAG_OPEN_REPARSE_POINT)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !dos_path(file.as_raw_handle())?.as_os_str().eq_ignore_ascii_case(part.as_os_str())
+        {
+            return Err(denied());
+        }
+        Ok(file)
+    };
+    let parent = path.parent().ok_or_else(denied)?;
+    let mut leases = Vec::new();
+    for part in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let file = pin(part)?;
+        if leases.is_empty() {
+            local_volume(file.as_raw_handle())?;
+        }
+        leases.push(file);
+    }
+    fs::create_dir(path)?;
+    leases.push(pin(path)?);
+    Ok(leases)
 }
 
 fn create_root(path: &Path) -> io::Result<File> {

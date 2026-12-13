@@ -252,6 +252,25 @@ fn client_propagates_visible_unfocused_as_failure() {
 }
 
 #[test]
+fn restore_refuses_a_junction_above_the_destination_before_writing() {
+    use crate::store::Store;
+    let root = test_root();
+    let source = root.join("backup.sqlite3");
+    drop(Store::open(&source).unwrap());
+    let original = fs::read(&source).unwrap();
+    let other = root.join("other");
+    fs::create_dir(&other).unwrap();
+    let alias = root.join("alias");
+    assert!(Command::new("cmd.exe").args(["/d", "/c", "mklink", "/J"])
+        .args([&alias, &other]).output().unwrap().status.success());
+    let result = Store::restore_to_new_directory(&source, &alias.join("restore"));
+    fs::remove_dir(&alias).unwrap();
+    assert!(result.is_err());
+    assert_eq!(fs::read(source).unwrap(), original);
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+}
+
+#[test]
 fn preview_start_refuses_a_junction_before_opening_history() {
     use crate::config::{parse_args, LaunchMode};
     let root = test_root();
