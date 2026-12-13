@@ -1,6 +1,9 @@
 use super::*;
 use crate::store::library::LibraryRequest;
 
+#[path = "capacity_tests.rs"]
+mod capacity_tests;
+
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 

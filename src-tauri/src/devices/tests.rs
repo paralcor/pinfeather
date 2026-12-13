@@ -397,3 +397,38 @@ fn integration_each_write_requires_the_current_policy_and_active_pair() {
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
     close(rt);
 }
+
+#[test]
+fn blocked_queue_copy_requires_the_current_pair_ticket_and_exact_confirmation_even_when_paused() {
+    let path = directory();
+    let a = open(&path);
+    let b = open(&directory());
+    pair(&a, &b);
+    let stale = status(&a).connection.ticket;
+    let ticket = act(&a, Action::Pause {}).connection.ticket;
+    close(b);
+    let conn = rusqlite::Connection::open(path.join("history.sqlite3")).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE;
+        UPDATE lan_peer SET next_seq=3 WHERE id=1;
+        INSERT INTO lan_outbox(seq,body) VALUES(1,x'5046314D'),(2,x'5046314D');
+        COMMIT;").unwrap();
+    drop(conn);
+    assert!(a.inspect_device_queue(&stale).is_err());
+    let head = a.inspect_device_queue(&ticket).unwrap().unwrap();
+    assert_eq!(head.reason, "invalid");
+    assert_eq!(head.seq, "1");
+    assert!(a.discard_device_copy(&stale, 1, head.fingerprint.clone()).is_err());
+    assert!(a.discard_device_copy(&ticket, 1, "0".repeat(64)).is_err());
+    assert_eq!(status(&a).queue.unwrap().collections, 2);
+    a.discard_device_copy(&ticket, 1, head.fingerprint.clone()).unwrap();
+    assert!(a.discard_device_copy(&ticket, 1, head.fingerprint).is_err());
+    let info = status(&a);
+    assert_eq!(info.connection.phase, "paused");
+    let stats = info.queue.unwrap();
+    assert_eq!((stats.sent, stats.skipped, stats.collections), (0, 1, 1));
+    let second = a.inspect_device_queue(&ticket).unwrap().unwrap();
+    assert_eq!(second.seq, "2");
+    act(&a, Action::Revoke {});
+    assert!(a.discard_device_copy(&ticket, 2, second.fingerprint).is_err());
+    close(a);
+}

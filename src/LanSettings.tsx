@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import {
-  applyLanAction, getLanStatus, LAN_POLL_INTERVAL_MS, lanActionError, lanCollectionError,
+  applyLanAction, discardBlockedCopy, getLanStatus, inspectLanQueue, LAN_POLL_INTERVAL_MS,
+  lanActionError, lanCollectionError, type BlockedCollection,
   normalizeLanAddress, sendLanCollection, type LanAction, type LanAddressAction, type LanPhase, type LanSnapshot,
 } from "./lib/lan";
 import "./styles/lan.css";
@@ -66,6 +67,9 @@ export function LanSettings({ closing }: { closing: boolean }) {
   const [connectAddress, setConnectAddress] = useState("");
   const [newAddress, setNewAddress] = useState("");
   const [revokeTicket, setRevokeTicket] = useState<string | null>(null);
+  const [queueCheck, setQueueCheck] = useState<{ ticket: string; issue: BlockedCollection | null; note: string } | null>(null);
+  const inspectButton = useRef<HTMLButtonElement>(null);
+  const keepCopy = useRef<HTMLButtonElement>(null);
   const revokePrompt = !!revokeTicket && revokeTicket === status?.connection.ticket;
   const expandedRef = useRef(false);
   const visibleRef = useRef(visible);
@@ -140,8 +144,21 @@ export function LanSettings({ closing }: { closing: boolean }) {
   const view = panel?.connection;
   const allowed = (type: LanAction["type"]) => !!view?.actions.includes(type);
 
-  async function perform(request: LanAction) {
-    if (!view || mutating.current || !expandedRef.current || closing || !allowed(request.type)) return;
+  const canInspect = !!view?.paired && !!panel?.queue?.collections && (allowed("pause") || allowed("resume"));
+  const checked = queueCheck?.ticket === view?.ticket ? queueCheck : null;
+  const issue = canInspect && !revokePrompt ? checked?.issue : null;
+  useEffect(() => {
+    if (issue) keepCopy.current?.focus();
+  }, [issue]);
+  useEffect(() => {
+    if (!view || queueCheck?.ticket !== view.ticket || (queueCheck.issue && !canInspect)) setQueueCheck(null);
+  }, [view, queueCheck, canInspect]);
+
+  async function perform(request: LanAction | { type: "inspect" } | { type: "discard" }) {
+    if (!view || mutating.current || !expandedRef.current || closing) return;
+    if (request.type === "inspect" || request.type === "discard") {
+      if (!canInspect || revokePrompt || (request.type === "discard" && !issue)) return;
+    } else if (!allowed(request.type)) return;
     if (request.type === "revoke" && !revokePrompt) return;
     const active = lifecycle.current;
     operation.current++;
@@ -149,7 +166,24 @@ export function LanSettings({ closing }: { closing: boolean }) {
     setPending(true);
     setFailure("");
     setRevokeTicket(null);
+    setQueueCheck(null);
     try {
+      if (request.type === "inspect") {
+        const found = await inspectLanQueue(view.ticket);
+        if (active === lifecycle.current) setQueueCheck({
+          ticket: view.ticket, issue: found,
+          note: found ? "" : "未发现永久无法发送的集合。请核对双方剩余容量，队列会保留并重试。",
+        });
+        return;
+      }
+      if (request.type === "discard") {
+        if (!issue) return;
+        await discardBlockedCopy(view.ticket, issue);
+        if (active === lifecycle.current) setQueueCheck({
+          ticket: view.ticket, issue: null, note: "已移除这份待发副本。原集合和其余待发内容不受影响。",
+        });
+        return;
+      }
       const result = await applyLanAction(request, view.ticket);
       if (active === lifecycle.current) {
         setStatus(result);
@@ -184,6 +218,7 @@ export function LanSettings({ closing }: { closing: boolean }) {
     expandedRef.current = open;
     lifecycle.current++;
     setExpanded(open);
+    setQueueCheck(null);
     setStatus(null);
     setReadError(false);
     setFailure("");
@@ -195,7 +230,8 @@ export function LanSettings({ closing }: { closing: boolean }) {
         view ? phaseLabels[view.phase] : readError ? "同步状态暂不可用" : "正在读取同步状态…"}</p>
       {readError && <p className="error" role="alert">无法读取同步状态。保持此处展开时会重新查询。</p>}
       {failure && <p className="error" role="alert">{failure}</p>}
-      {view?.error && <p className="error" role="alert">{Object.hasOwn(connectionErrors, view.error)
+      {view?.phase === "binding" && view.paired && <p className="notice">等待已配对的设备重新核验身份。原队列已保留，核验完成前不会加入新的同步内容。请在两台设备上打开片羽，必要时更改连接地址。</p>}
+      {view?.error && !(view.error === "binding" && view.phase === "binding" && view.paired) && <p className="error" role="alert">{Object.hasOwn(connectionErrors, view.error)
         ? connectionErrors[view.error] : "同步连接暂不可用，请核对状态。"}</p>}
       {view?.role && view.address && <p className="lan-current-address">
         {view.role === "listen" ? "本机监听地址 " : "对端监听地址 "}<bdi>{view.address}</bdi>
@@ -245,6 +281,22 @@ export function LanSettings({ closing }: { closing: boolean }) {
         <div><dt>已发送</dt><dd>{panel.queue.sent}</dd></div>
         <div><dt>已接收</dt><dd>{panel.queue.received}</dd></div>
       </dl> : <p className="notice">本机同步统计暂不可用。</p>)}
+      {checked?.note && <p role="status" className="notice">{checked.note}</p>}
+      {canInspect && <div className="lan-revoke">
+        <button type="button" ref={inspectButton} disabled={pending || revokePrompt} aria-disabled={!!issue || pending || revokePrompt}
+          onClick={() => { if (!issue) void perform({ type: "inspect" }); }}>检查待发队首</button>
+        {issue && <div className="lan-confirmation" role="group" aria-label="处理无法发送的集合">
+          <p>{issue.reason === "too_large" ? "即使对方材料库为空，这份集合也超过容量上限。" : "队首的集合副本已损坏，无法发送。"}</p>
+          <p>只移除本机序号为 {issue.seq} 的待发副本。此操作无法撤回，原集合和其他待发内容会保留。</p>
+          <div className="lan-actions">
+            <button type="button" ref={keepCopy} disabled={pending} onClick={() => {
+              setQueueCheck(null);
+              inspectButton.current?.focus();
+            }}>保留副本</button>
+            <button type="button" disabled={pending} onClick={() => void perform({ type: "discard" })}>移除此待发副本</button>
+          </div>
+        </div>}
+      </div>}
       {allowed("relocate") && <details className="lan-relocate">
         <summary>更改连接地址</summary>
         <form onSubmit={event => submitAddress(event, "relocate", newAddress)}>
@@ -257,7 +309,7 @@ export function LanSettings({ closing }: { closing: boolean }) {
         </form>
       </details>}
       {allowed("revoke") && <div className="lan-revoke">
-        <button type="button" ref={openRevoke} disabled={pending} aria-expanded={revokePrompt}
+        <button type="button" ref={openRevoke} disabled={pending || !!issue} aria-expanded={revokePrompt}
           onClick={() => setRevokeTicket(view?.ticket ?? null)}>{view?.paired ? "撤销配对" : "重置本机配对记录"}</button>
         {revokePrompt && <div className="lan-confirmation" role="group" aria-label="确认撤销配对">
           <p>撤销会清除本机配对记录和待发数据。已送达的副本仍留在对方设备。本机和对方设备需要分别撤销。</p>

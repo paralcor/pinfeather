@@ -3,7 +3,7 @@
 use super::{finish_thread, materials, unavailable, HostRuntime, Query, SharedRuntime};
 use crate::contracts::{ContractError, ContractResult, ErrorCode, JS_SAFE_INTEGER_MAX};
 use crate::lan::{self, Action, Envelope, Mailbox, PendingSend, Service};
-use crate::store::{transfer::{is_collection, Queue, Received}, Store};
+use crate::store::{transfer::{is_collection, BlockedCollection, Queue, Received}, Store};
 use std::{
     io,
     path::PathBuf,
@@ -32,6 +32,8 @@ pub(super) enum Work {
     Activate(String, u64),
     Revoke(String),
     Stats(String),
+    Inspect(String),
+    Discard { pair: String, seq: u64, fingerprint: String },
     Next(String),
     Import(String, Envelope),
     Ack(String, u64),
@@ -42,6 +44,7 @@ pub(super) enum Reply {
     Ok,
     Pair(Option<String>),
     Stats(Queue),
+    Inspected(Option<BlockedCollection>),
     Outgoing(Option<PendingSend>),
 }
 
@@ -199,6 +202,13 @@ pub(super) fn on_storage(shared: &SharedRuntime, store: &mut Option<Store>, work
             state.prepared_device = Some(pair);
         }
         Work::Stats(pair) => return db.device_queue(&pair).map(Reply::Stats),
+        Work::Inspect(pair) => return db.blocked_collection(&pair).map(Reply::Inspected),
+        Work::Discard { pair, seq, fingerprint } => {
+            db.discard_blocked_collection(&pair, seq, &fingerprint, || {
+                if shared.closing.closing() || Instant::now() >= deadline { return Err(busy()); }
+                Ok(())
+            })?;
+        }
         Work::Next(pair) => {
             active(&pair)?;
             // The settings writer publishes under this gate. Never turn an
@@ -364,6 +374,22 @@ impl HostRuntime {
     pub(crate) fn control_device(&self, ticket: &str, action: Action) -> ContractResult<Snapshot> {
         self.service()?.apply_checked(ticket, action).map_err(status_error)?;
         self.device_status()
+    }
+
+    pub(crate) fn inspect_device_queue(&self, ticket: &str) -> ContractResult<Option<BlockedCollection>> {
+        self.service()?.with_queue(ticket, |pair| {
+            match submit(&self.shared, &self.queries, Work::Inspect(pair.to_owned()))? {
+                Reply::Inspected(result) => Ok(result),
+                _ => Err(unavailable()),
+            }
+        }).map_err(status_error)?
+    }
+
+    pub(crate) fn discard_device_copy(&self, ticket: &str, seq: u64, fingerprint: String) -> ContractResult<()> {
+        self.service()?.with_queue(ticket, |pair| {
+            submit(&self.shared, &self.queries, Work::Discard { pair: pair.to_owned(), seq, fingerprint })
+                .map(|_| ())
+        }).map_err(status_error)?
     }
 
     pub(crate) fn send_to_device(&self, ticket: &str, revision: String, collection: String) -> ContractResult<()> {

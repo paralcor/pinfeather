@@ -9,6 +9,8 @@ use serde::Serialize;
 #[cfg(test)]
 mod tests;
 
+mod queue;
+pub(crate) use queue::BlockedCollection;
 mod wire;
 pub(crate) use wire::is_collection;
 
@@ -162,6 +164,9 @@ impl Store {
         }
         let body = message.finish()?;
         if bytes > MAX_SAVED_BYTES - body.len() as i64 { return Err(capacity()); }
+        // The receiver's next revision may take all twenty decimal digits.
+        // Validate the immutable wire snapshot before reserving its sequence.
+        queue::check(&body, u64::MAX)?;
         let seq = reserve(&tx)?;
         tx.execute("INSERT INTO lan_outbox(seq,body) VALUES(?1,?2)", params![seq,body])
             .map_err(sql_error)?;
@@ -191,8 +196,9 @@ impl Store {
             }).optional().map_err(sql_error)?;
         let Some((seq, clip_id, saved)) = entry else { return Ok(None) };
         let body = match (clip_id, saved) {
-            (None, Some(body)) if is_collection(&body) => {
-                wire::decode(&body)?;
+            (None, Some(body)) => {
+                // Keep every potentially deliverable legacy entry retryable.
+                queue::check(&body, 1)?;
                 body
             }
             (Some(id), None) => match self.outgoing_clip(id, &owner_allowed) {
@@ -256,23 +262,9 @@ impl Store {
 
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
         let mut current = library::load(&tx)?;
-        let mut items = Vec::with_capacity(packet.parts.len());
-        let mut budget = crate::png_clip::DecodeBudget::default();
-        let id = || uuid::Uuid::new_v4().to_string();
-        for part in packet.parts {
-            let (text, png) = match part {
-                wire::Part::Text(value) => (value.to_owned(), None),
-                wire::Part::Png(data) => {
-                    budget.charge(data)?;
-                    (String::new(), Some(library::insert_png(&tx, data)?))
-                }
-            };
-            items.push(library::Item { id: id(), text, png });
-        }
-        let collection_id = id();
-        current.collections.push(library::Collection {
-            id: collection_id.clone(), name: format!("收到 · {name}").chars().take(80).collect(), items,
-        });
+        let incoming = queue::collection(name, packet.parts, |png| library::insert_png(&tx, png))?;
+        let collection_id = incoming.id.clone();
+        current.collections.push(incoming);
         let revision = library::replace(&tx, current)?.revision;
         record_incoming(&tx, pair, seq)?;
         tx.commit().map_err(sql_error)?;

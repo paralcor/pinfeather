@@ -123,6 +123,29 @@ export async function sendLanCollection(revision: string, collectionId: string, 
   if (reply !== null) throw new Error("invalid LAN queue acknowledgement");
 }
 
+export type BlockedCollection = { seq: string; fingerprint: string; reason: "invalid" | "too_large" };
+
+function validIssue(value: unknown): value is BlockedCollection {
+  return fields(value, "fingerprint,reason,seq") && typeof value.seq === "string"
+    && parseU64String(value.seq).ok && value.seq !== "0" && BigInt(value.seq) <= 9223372036854775807n
+    && typeof value.fingerprint === "string" && /^[0-9a-f]{64}$/.test(value.fingerprint)
+    && (value.reason === "invalid" || value.reason === "too_large");
+}
+
+export async function inspectLanQueue(ticket: string): Promise<BlockedCollection | null> {
+  if (!/^[a-f0-9]{32}$/.test(ticket)) throw { code: "invalid_input" };
+  const result = await invoke("lan_inspect_queue_v1", { ticket });
+  if (result === null || validIssue(result)) return result;
+  throw new Error("invalid LAN queue report");
+}
+
+export async function discardBlockedCopy(ticket: string, issue: BlockedCollection): Promise<void> {
+  if (!/^[a-f0-9]{32}$/.test(ticket) || !validIssue(issue)) throw { code: "invalid_input" };
+  const request = { seq: issue.seq, fingerprint: issue.fingerprint };
+  const result = await invoke("lan_discard_blocked_v1", { ticket, request });
+  if (result !== null) throw new Error("invalid LAN discard acknowledgement");
+}
+
 function codeFrom(error: unknown): unknown {
   return typeof error === "object" && error !== null && "code" in error ? error.code : null;
 }

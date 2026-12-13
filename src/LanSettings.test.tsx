@@ -249,3 +249,60 @@ it("never asks to enqueue while the device is paused", async () => {
   expect(screen.queryByRole("button", { name: "确认加入发送队列" })).toBeNull();
   expect(invoke.mock.calls).toEqual([["lan_status_v1"]]);
 });
+
+it("checks only on request and confirms a single blocked copy without revoking the pair", async () => {
+  const issue = { seq: "29", fingerprint: "b".repeat(64), reason: "too_large" };
+  const paused = { ...paired, phase: "paused", actions: ["resume", "relocate", "revoke"] };
+  invoke.mockResolvedValueOnce(snapshot(paused, stats)).mockResolvedValueOnce(issue)
+    .mockResolvedValueOnce(issue).mockResolvedValueOnce(null)
+    .mockResolvedValue(snapshot(paused, { ...stats, collections: 0, skipped: 4 }));
+  render(<LanSettings closing={false} />);
+  setOpen(true);
+  const inspect = await screen.findByRole("button", { name: "检查待发队首" });
+  expect(invoke).toHaveBeenCalledTimes(1);
+  fireEvent.click(inspect);
+  await screen.findByText(/即使对方材料库为空/);
+  const keep = screen.getByRole("button", { name: "保留副本" });
+  expect(document.activeElement).toBe(keep);
+  fireEvent.click(keep);
+  expect(document.activeElement).toBe(inspect);
+  expect(invoke.mock.calls).toEqual([["lan_status_v1"], ["lan_inspect_queue_v1", { ticket }]]);
+  fireEvent.click(inspect);
+  const remove = await screen.findByRole("button", { name: "移除此待发副本" });
+  fireEvent.click(remove);
+  fireEvent.click(remove);
+  await screen.findByText(/已移除这份待发副本/);
+  expect(invoke.mock.calls.filter(([name]) => name === "lan_discard_blocked_v1")).toEqual([
+    ["lan_discard_blocked_v1", { ticket, request: { seq: issue.seq, fingerprint: issue.fingerprint } }],
+  ]);
+  expect(invoke.mock.calls.some(([name]) => name === "lan_control_v1")).toBe(false);
+});
+
+it("keeps temporarily blocked or invalidly reported copies out of the discard path", async () => {
+  const initial = snapshot({ ...paired, error: "storage" }, stats);
+  invoke.mockResolvedValueOnce(initial).mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ seq: "1", reason: "invalid", fingerprint: "bogus" });
+  render(<LanSettings closing={false} />);
+  setOpen(true);
+  const inspect = await screen.findByRole("button", { name: "检查待发队首" });
+  fireEvent.click(inspect);
+  await screen.findByText(/未发现永久无法发送的集合/);
+  fireEvent.click(inspect);
+  await screen.findByText(/无法确认操作结果/);
+  expect(screen.queryByRole("button", { name: "移除此待发副本" })).toBeNull();
+  expect(invoke.mock.calls.map(call => call[0])).toEqual([
+    "lan_status_v1", "lan_inspect_queue_v1", "lan_inspect_queue_v1",
+  ]);
+});
+
+it("offers a retained identity a way to reconnect without suggesting removal", async () => {
+  invoke.mockResolvedValue(snapshot({
+    ...paired, phase: "binding", error: "binding", actions: ["relocate", "revoke"],
+  }, stats));
+  render(<LanSettings closing={false} />);
+  setOpen(true);
+  await screen.findByText(/等待已配对的设备重新核验身份/);
+  expect(screen.queryByText(/请撤销配对/)).toBeNull();
+  expect(screen.getByText("更改连接地址")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "恢复同步" })).toBeNull();
+});

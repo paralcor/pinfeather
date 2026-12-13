@@ -339,6 +339,29 @@ impl Service {
         Ok(submit(&pair))
     }
 
+    // A user may inspect or remove a permanently blocked copy while paused.
+    // Never activate, change pairing, or trust a renderer-supplied pair ID.
+    pub(crate) fn with_queue<T>(
+        &self, expected: &str, submit: impl FnOnce(&str) -> T,
+    ) -> io::Result<T> {
+        let _release = self.reserve()?;
+        let active = {
+            let state = self.core.state();
+            if state.view.ticket != expected {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if !state.view.paired || (state.active.is_none() && state.view.phase != "paused") {
+                return Err(ErrorKind::NotConnected.into());
+            }
+            state.active.clone()
+        };
+        let pair = match active {
+            Some(pair) => pair,
+            None => self.core.device().ok_or(ErrorKind::NotConnected)?.pair.clone(),
+        };
+        Ok(submit(&pair))
+    }
+
     #[cfg(test)]
     pub(crate) fn apply(&self, action: Action) -> io::Result<Status> {
         self.apply_checked(&self.status().ticket, action)

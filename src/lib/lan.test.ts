@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { normalizeLanAddress, parseCollectionReceipt, parseLanSnapshot, sendLanCollection } from "./lan";
+import { discardBlockedCopy, inspectLanQueue, normalizeLanAddress, parseCollectionReceipt, parseLanSnapshot, sendLanCollection } from "./lan";
 
 const { invoke } = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: unknown) => Promise<unknown>>(),
@@ -63,4 +63,25 @@ it("makes one collection request with identifiers only and requires the null que
   expect(invoke).toHaveBeenCalledExactlyOnceWith("lan_send_collection_v1", {
     ticket: "b".repeat(32), request: { revision: "19", collection_id: collectionId },
   });
+});
+
+it("requires a canonical positive database sequence and an exact queue report", async () => {
+  const ticket = "d".repeat(32);
+  const valid = { seq: "9223372036854775807", fingerprint: "a".repeat(64), reason: "invalid" } as const;
+  for (const bad of [
+    { ...valid, seq: "0" }, { ...valid, seq: "01" }, { ...valid, seq: "9223372036854775808" },
+    { ...valid, seq: 1 }, { ...valid, reason: "busy" }, { ...valid, fingerprint: "A".repeat(64) },
+    { ...valid, text: "must not be reported" },
+  ]) {
+    invoke.mockResolvedValueOnce(bad);
+    await expect(inspectLanQueue(ticket)).rejects.toThrow();
+  }
+  invoke.mockResolvedValueOnce(valid);
+  await expect(inspectLanQueue(ticket)).resolves.toEqual(valid);
+  invoke.mockClear();
+  await expect(discardBlockedCopy("", valid)).rejects.toMatchObject({ code: "invalid_input" });
+  await expect(discardBlockedCopy(ticket, { ...valid, seq: "01" })).rejects.toMatchObject({ code: "invalid_input" });
+  expect(invoke).not.toHaveBeenCalled();
+  invoke.mockResolvedValueOnce({});
+  await expect(discardBlockedCopy(ticket, valid)).rejects.toThrow();
 });

@@ -98,7 +98,7 @@ fn check_images(
     Ok(())
 }
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ITEMS: usize = 100;
 const MAX_ITEM_BYTES: usize = 256 * 1024;
 
@@ -261,7 +261,7 @@ fn parse_revision(revision: &str) -> ContractResult<u64> {
         .ok_or_else(|| ContractError::invalid_input("invalid library revision"))
 }
 
-fn validate_contents(library: &Library) -> ContractResult<()> {
+pub(super) fn validate_contents(library: &Library) -> ContractResult<()> {
     if library.collections.len() > 64 || library.templates.len() > 64 {
         return Err(capacity());
     }

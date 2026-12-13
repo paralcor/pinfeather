@@ -170,6 +170,7 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
     let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         commands::history::history_tools_v1,commands::history::search_history_v1,
         commands::lan::lan_status_v1,commands::lan::lan_control_v1,commands::lan::lan_send_collection_v1,
+        commands::lan::lan_inspect_queue_v1,commands::lan::lan_discard_blocked_v1,
         commands::materials::choose_collection_v1,commands::materials::current_collection_v1,
         commands::materials::append_panel_collection_v1,
         commands::materials::dynamic_template_v1,commands::materials::clean_text_v1,
