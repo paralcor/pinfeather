@@ -456,6 +456,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "test-fixtures")]
     fn wait_for_pending_rule_save(after_replace: bool) {
         use std::sync::{atomic::Ordering, mpsc};
 
@@ -502,11 +503,13 @@ mod tests {
         reopened.shutdown(Duration::from_secs(2)).unwrap();
     }
 
+    #[cfg(feature = "test-fixtures")]
     #[test]
     fn safe_automatic_cleaning_exit_waits_before_atomic_replacement() {
         wait_for_pending_rule_save(false);
     }
 
+    #[cfg(feature = "test-fixtures")]
     #[test]
     fn safe_automatic_cleaning_exit_waits_for_the_confirmed_save_to_release() {
         wait_for_pending_rule_save(true);
