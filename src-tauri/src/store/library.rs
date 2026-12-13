@@ -400,7 +400,9 @@ fn append_items(
         return Err(capacity());
     }
     if let Some(ids) = &png_ids {
-        if ids.is_empty() || ids.len() > clip_ids.len() || ids.iter().any(|id| !clip_ids.contains(id)) {
+        // Some([]) is an explicit text-only selection. Only the panel's
+        // automatic choice may fall back to a picture.
+        if ids.len() > clip_ids.len() || ids.iter().any(|id| !clip_ids.contains(id)) {
             return Err(ContractError::invalid_input("invalid PNG selection"));
         }
     }

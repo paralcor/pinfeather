@@ -196,6 +196,21 @@ mod editor_paste {
             let panel = PanelSessions::new(true);
             let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
             panel.ready(&session, &TestWindow).unwrap();
+            if with_png {
+                let explicit = rt.materials(LibraryRequest::AppendMixed {
+                    revision: before.revision.clone(), collection_id: id.clone(),
+                    clip_ids: vec!["1".into()], png_ids: vec![],
+                });
+                if body.trim().is_empty() {
+                    assert_eq!(explicit.unwrap_err().code, ErrorCode::InvalidInput);
+                    assert_eq!(rt.materials(LibraryRequest::Load).unwrap(), before);
+                } else {
+                    let explicit = explicit.expect("explicit text choice must work without any PNG selections");
+                    assert!(explicit.collections[0].items[0].png.is_none());
+                    assert_eq!(explicit.collections[0].items[0].text, body);
+                }
+            }
+            let before = rt.materials(LibraryRequest::Load).unwrap();
             rt.choose_collection(&before.revision, Some(id)).unwrap();
             let result = rt.append_to_current(&panel, &session, "1".into());
             let after = rt.materials(LibraryRequest::Load).unwrap();
@@ -208,8 +223,8 @@ mod editor_paste {
             }
             let kind = if body.trim().is_empty() { "png" } else { "text" };
             assert_eq!(serde_json::json!(result.unwrap()), serde_json::json!(["示例", kind]));
-            assert_eq!(after.collections[0].items.len(), 1);
-            let saved = &after.collections[0].items[0];
+            assert_eq!(after.collections[0].items.len(), before.collections[0].items.len() + 1);
+            let saved = after.collections[0].items.last().unwrap();
             assert_eq!(saved.png.is_some(), body.trim().is_empty());
             assert_eq!(saved.text, if body.trim().is_empty() { "" } else { body });
             assert_eq!(data.control.written.lock().unwrap().emptied, 0);

@@ -69,7 +69,7 @@ export function PanelActions({ choices, update, unsaved, eligible, appendAvailab
     </div>
     <p>单击条目正文可回贴纯文本。目标不可用或点击「查看正文」时只预览。悬停不会写入。</p>
     <p>Ctrl+1–9 快用前九条。浏览列表时，Enter 或 Shift+Enter 复用纯文本，目标不可用时只复制。Ctrl+D 切换收藏，单列按 Tab 查看预览。</p>
-    {appendAvailable && <p>选中条目后可点击「加入快捷集合」。{!appendShortcutConflict && "在列表中也可按 Ctrl+Shift+S。"}有文字时加入文字，其余 PNG 条目加入图片。</p>}
+    {appendAvailable && <p>选中条目后可点击「加入快捷集合」。{!appendShortcutConflict && "在列表中也可按 Ctrl+Shift+S。"}优先加入非空原文，没有可用正文时尝试加入 PNG 图片。</p>}
     {unsaved && <p role="status">设置仅在当前窗口生效。</p>}
   </details>;
 }

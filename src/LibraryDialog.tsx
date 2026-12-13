@@ -180,7 +180,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
       if (next?.template !== undefined) setTemplateId(next.template);
       setParams({});
       if (request.op !== "save") onAdded();
-      setMessage(request.op === "append_mixed" ? "已按选择顺序加入材料副本。" : request.op === "append" ? "已加入完整正文。" : "已保存。");
+      setMessage(request.op === "append_mixed" ? "已按选择顺序加入材料副本。" : "已保存。");
     });
   }
   function move(index: number, delta: number) {
@@ -333,7 +333,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
             {!collection ? <p>请先新建集合。</p>
               : picks.length + collection.items.length > 100 ? <p className="error">每个集合最多 100 条，请减少选择。</p>
               : <button className="library-primary" onClick={() => write({
-                ...(pngIds.length ? { op: "append_mixed" as const, png_ids: pngIds } : { op: "append" as const }),
+                op: "append_mixed", png_ids: pngIds,
                 revision: library.revision, collection_id: collection.id, clip_ids: picks.map(p => p.id),
               })}>加入当前集合</button>}
           </div>}

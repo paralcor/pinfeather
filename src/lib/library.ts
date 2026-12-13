@@ -11,8 +11,7 @@ export type Template = { id: string; name: string; body: string };
 export type Library = { revision: string; collections: Collection[]; templates: Template[] };
 export type LibraryWrite =
   | { op: "save"; library: Library }
-  | { op: "append_mixed"; revision: string; collection_id: string; clip_ids: string[]; png_ids: string[] }
-  | { op: "append"; revision: string; collection_id: string; clip_ids: string[] };
+  | { op: "append_mixed"; revision: string; collection_id: string; clip_ids: string[]; png_ids: string[] };
 export type Output = {
   revision: string; collection_id: string; template_id: string | null; params: Record<string, string>;
 };

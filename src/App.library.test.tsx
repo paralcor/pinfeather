@@ -218,6 +218,12 @@ it("offers an explicit PNG choice for a history row with both formats", async ()
   click("加入集合（1 条）");
   const format = await screen.findByLabelText("历史 1 的材料格式") as HTMLSelectElement;
   expect(format.value).toBe("text");
+  invoke.mockRejectedValueOnce({ code: "invalid_input" });
+  click("加入当前集合");
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("library_v1", { request: {
+    op: "append_mixed", collection_id: collection.id, revision: "4", clip_ids: ["1"], png_ids: [],
+  } }));
+  await waitFor(() => expect(button("加入当前集合").disabled).toBe(false));
   fill("历史 1 的材料格式", "png");
   invoke.mockRejectedValueOnce({ code: "capacity_exceeded" });
   click("加入当前集合");
@@ -241,7 +247,7 @@ it("appends full text by ordered IDs only, without sending snippets or PNG", asy
   click("加入当前集合");
   await screen.findByText("完整2");
   expect(invoke).toHaveBeenLastCalledWith("library_v1", { request: {
-    op: "append", collection_id: collection.id, revision: "4", clip_ids: ["2", "1"],
+    op: "append_mixed", collection_id: collection.id, revision: "4", clip_ids: ["2", "1"], png_ids: [],
   } });
   click("关闭集合与模板");
   expect((boxes[0] as HTMLInputElement).checked).toBe(false);
@@ -407,7 +413,7 @@ it("resynchronizes an active grant after a rejected append without replaying the
   click("加入当前集合");
   expect((await screen.findByRole("alert")).textContent).toContain("超出容量");
   expect(invoke).toHaveBeenLastCalledWith("share_status_v1");
-  expect(invoke.mock.calls.filter(([, args]) => args?.request?.op === "append")).toHaveLength(1);
+  expect(invoke.mock.calls.filter(([, args]) => args?.request?.op === "append_mixed")).toHaveLength(1);
   expect(screen.queryByText(/只读授权中/)).toBeNull();
   expect(screen.queryByRole("button", { name: "撤销授权" })).toBeNull();
 });
