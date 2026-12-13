@@ -104,9 +104,11 @@ impl Endpoint for Session {
             return Err(error);
         }
         drop(self.live()?);
-        let result = self.core.mailbox.bind(&self.profile.pair);
-        self.live()?.view.paired = true;
-        self.core.storage(result)
+        self.core.storage(self.core.mailbox.bind(&self.profile.pair))?;
+        let mut state = self.live()?;
+        state.view.paired = true;
+        state.view.ticket = ticket();
+        Ok(())
     }
 
     fn activate(&self) -> io::Result<()> {

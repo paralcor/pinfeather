@@ -162,9 +162,21 @@ fn send_one(
     endpoint: &impl Endpoint,
 ) -> io::Result<Turn> {
     active(stopped)?;
-    let Some(pending) = endpoint.next()? else {
-        channel.send(&[IDLE], stopped)?;
-        return Ok(Turn::Idle);
+    let pending = match endpoint.next() {
+        Ok(Some(message)) => message,
+        Ok(None) => {
+            channel.send(&[IDLE], stopped)?;
+            return Ok(Turn::Idle);
+        }
+        // The local queue failed before any DATA bytes were sent. Keep its
+        // head and yield this turn, without masking cancellation or wire errors.
+        Err(error) if matches!(error.kind(), ErrorKind::Other | ErrorKind::InvalidData
+            | ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::StorageFull) => {
+            active(stopped)?;
+            channel.send(&[DEFERRED], stopped)?;
+            return Ok(Turn::Rejected);
+        }
+        Err(error) => return Err(error),
     };
     active(stopped)?;
     let Envelope { seq, mut body } = pending.envelope;

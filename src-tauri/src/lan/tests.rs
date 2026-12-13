@@ -21,6 +21,8 @@ struct Mail {
     fail_activate: AtomicBool,
     fail_revoke: AtomicBool,
     fail_paired: AtomicBool,
+    fail_next: Mutex<Option<ErrorKind>>,
+    next_calls: AtomicUsize,
 }
 
 impl Mailbox for Mail {
@@ -81,6 +83,10 @@ impl Mailbox for Mail {
 
     fn next(&self, pair: &str) -> io::Result<Option<PendingSend>> {
         assert_eq!(self.active.lock().unwrap().as_deref(), Some(pair));
+        self.next_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(kind) = *self.fail_next.lock().unwrap() {
+            return Err(kind.into());
+        }
         if let Some((entered, wait)) = self.block.lock().unwrap().take() {
             entered.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -237,7 +243,7 @@ fn interrupted_first_pair(phase: u8, invalid_reply: bool) {
         assert_eq!(restarted.status().phase, "unpaired");
     } else {
         assert_eq!(restarted.status().phase, "binding");
-        assert_eq!(restarted.status().actions, ["revoke"]);
+        assert_eq!(restarted.status().actions, ["relocate", "revoke"]);
     }
     assert!(mail.queued.lock().unwrap().is_none());
     assert_eq!(mail.publishes.load(Ordering::Acquire), 0);
@@ -708,6 +714,160 @@ fn review_channel_failed_first_stage_can_cancel_with_no_persistent_state() {
 }
 
 #[test]
+fn legacy_activation_relocate_requires_a_persisted_binding_and_never_publishes_it() {
+    for phase in [2, 10] {
+        let dir = directory();
+        let mail = Arc::new(Mail::default());
+        let service = Service::open_loopback(dir.clone(), mail.clone());
+        let peer = before_confirmation(&service, phase);
+        let target = address();
+        let before = service.status();
+        let relocated = service.apply(Action::Relocate { address: target.clone() });
+        if phase == 2 {
+            assert!(!before.actions.contains(&"relocate"));
+            assert!(relocated.is_err());
+            assert!(!dir.join(vault::NAME).exists());
+        } else {
+            assert!(before.paired && before.actions.contains(&"relocate"));
+            let after = relocated.unwrap();
+            assert_eq!(after.phase, "binding");
+            assert_eq!(after.address, Some(target));
+            assert_ne!(after.ticket, before.ticket);
+            assert!(service.apply(Action::Resume {}).is_err());
+            let staged = Vault::load(dir, true).0.device.unwrap();
+            assert!(staged.mode == Mode::Ready);
+            assert_eq!(mail.paired().unwrap().as_ref(), Some(&staged.pair));
+        }
+        assert!(service.active_pair().is_none());
+        assert_eq!(mail.publishes.load(Ordering::Acquire), 0);
+        drop(peer);
+        close(&service);
+    }
+}
+
+#[test]
+fn legacy_activation_active_retains_queue_but_needs_new_pinned_open() {
+    let (da, db) = (directory(), directory());
+    let (ma, mb) = (Arc::new(Mail::default()), Arc::new(Mail::default()));
+    let a = Service::open_loopback(da.clone(), ma.clone());
+    let b = Service::open_loopback(db.clone(), mb.clone());
+    let code = prepare(&a, &b);
+    b.apply(Action::Confirm { code }).unwrap();
+    wait(&a, "connected");
+    wait(&b, "connected");
+    close(&a);
+    close(&b);
+
+    let profile = Vault::load(da.clone(), true).0.device.unwrap();
+    let previous = vault::legacy_record(&profile);
+    let path = da.join(vault::NAME);
+    std::fs::write(&path, &previous).unwrap();
+    *ma.queued.lock().unwrap() = Some(31);
+    let count = ma.publishes.load(Ordering::Acquire);
+    let a = Service::open_loopback(da.clone(), ma.clone());
+    assert!(a.active_pair().is_none() && ma.active.lock().unwrap().is_none());
+    assert_eq!(a.status().phase, "binding");
+    assert!(a.apply(Action::Resume {}).is_err());
+    assert!(a.with_active(&a.status().ticket, |_| panic!()).is_err());
+    assert_eq!(ma.publishes.load(Ordering::Acquire), count);
+    assert_eq!(*ma.queued.lock().unwrap(), Some(31));
+    assert!(std::fs::read(&path).unwrap() == previous);
+    let b = Service::open_loopback(db, mb.clone());
+    wait(&a, "connected");
+    wait(&b, "connected");
+    until(|| ma.queued.lock().unwrap().is_none());
+    assert_eq!(*mb.received.lock().unwrap(), [31]);
+    assert_eq!(a.active_pair().as_ref(), Some(&profile.pair));
+    close(&a);
+    close(&b);
+
+    let verified = Vault::load(da.clone(), true).0.device.unwrap();
+    assert!(verified.mode == Mode::Active);
+    assert!(verified.private == profile.private && verified.peer == profile.peer);
+    let offline = Service::open_loopback(da, ma.clone());
+    assert_eq!(offline.active_pair().as_ref(), Some(&profile.pair));
+    assert!(ma.revoked.lock().unwrap().is_empty());
+    close(&offline);
+}
+
+#[test]
+fn legacy_activation_pause_and_relocate_never_grant_offline_permission() {
+    for relocate in [false, true] {
+        let dir = directory();
+        let pair = saved_device(dir.clone(), Mode::Paused);
+        let profile = Vault::load(dir.clone(), true).0.device.unwrap();
+        std::fs::write(dir.join(vault::NAME), vault::legacy_record(&profile)).unwrap();
+        let mail = Arc::new(Mail::default());
+        mail.bind(&pair).unwrap();
+        *mail.queued.lock().unwrap() = Some(7);
+        let paused = Service::open_loopback(dir.clone(), mail.clone());
+        assert_eq!(paused.status().phase, "paused");
+        assert!(paused.worker.lock().unwrap().is_none());
+        if relocate {
+            paused.apply(Action::Relocate { address: address() }).unwrap();
+        }
+        close(&paused);
+        let resumed = Service::open_loopback(dir.clone(), mail.clone());
+        assert_eq!(resumed.status().phase, "paused");
+        resumed.apply(Action::Resume {}).unwrap();
+        assert!(resumed.active_pair().is_none() && mail.active.lock().unwrap().is_none());
+        assert_eq!(resumed.status().phase, "binding");
+        assert!(resumed.apply(Action::Resume {}).is_err());
+        close(&resumed);
+        let pending = Service::open_loopback(dir, mail.clone());
+        assert_eq!(pending.status().phase, "binding");
+        assert!(pending.active_pair().is_none());
+        assert_eq!(mail.publishes.load(Ordering::Acquire), 0);
+        assert_eq!(mail.paired().unwrap(), Some(pair));
+        assert_eq!(*mail.queued.lock().unwrap(), Some(7));
+        close(&pending);
+    }
+}
+
+#[test]
+fn legacy_activation_invalid_local_head_sends_only_deferred() {
+    let mail = Arc::new(Mail::default());
+    let service = Service::open_loopback(directory(), mail.clone());
+    let mut peer = before_confirmation(&service, 10);
+    *mail.queued.lock().unwrap() = Some(29);
+    *mail.fail_next.lock().unwrap() = Some(ErrorKind::InvalidData);
+    let run = AtomicBool::new(false);
+    peer.send(&[10], &run).unwrap(); // OPEN
+    wait(&service, "connected");
+    peer.send(&[4], &run).unwrap(); // IDLE
+    assert_eq!(peer.recv(&run).unwrap(), [11]); // DEFERRED carries no body or sequence.
+    until(|| service.status().error == Some("storage"));
+    assert_eq!(service.status().phase, "connected");
+    assert_eq!(*mail.queued.lock().unwrap(), Some(29));
+    close(&service);
+}
+
+#[test]
+fn legacy_activation_connector_read_failure_leaves_reverse_direction_live() {
+    let (ma, mb) = (Arc::new(Mail::default()), Arc::new(Mail::default()));
+    let a = Service::open_loopback(directory(), ma.clone());
+    let b = Service::open_loopback(directory(), mb.clone());
+    *ma.queued.lock().unwrap() = Some(11);
+    *mb.queued.lock().unwrap() = Some(7);
+    *mb.fail_next.lock().unwrap() = Some(ErrorKind::Other);
+    let code = prepare(&a, &b);
+    b.apply(Action::Confirm { code }).unwrap();
+    until(|| b.status().error == Some("storage"));
+    assert_eq!(b.status().phase, "connected");
+    until(|| ma.queued.lock().unwrap().is_none());
+    assert_eq!(*mb.received.lock().unwrap(), [11]);
+    assert_eq!(*mb.queued.lock().unwrap(), Some(7));
+    assert!(ma.received.lock().unwrap().is_empty());
+    assert_eq!(b.status().error, Some("storage"));
+    *mb.fail_next.lock().unwrap() = None;
+    until(|| mb.queued.lock().unwrap().is_none() && b.status().error.is_none());
+    assert_eq!(*ma.received.lock().unwrap(), [7]);
+    assert!(mb.next_calls.load(Ordering::Acquire) >= 2);
+    close(&a);
+    close(&b);
+}
+
+#[test]
 fn review_channel_rejected_connector_does_not_starve_listener() {
     let (ma, mb) = (Arc::new(Mail::default()), Arc::new(Mail::default()));
     let a = Service::open_loopback(directory(), ma.clone());
@@ -739,7 +899,7 @@ fn review_channel_failed_activation_does_not_open_either_direction() {
     until(|| a.status().error.is_some() && b.status().error.is_some());
     for service in [&a, &b] {
         assert!(service.active_pair().is_none());
-        assert_eq!(service.status().actions, ["revoke"]);
+        assert_eq!(service.status().actions, ["relocate", "revoke"]);
     }
     assert!(ma.active.lock().unwrap().is_none() && mb.active.lock().unwrap().is_none());
     assert_eq!(ma.publishes.load(Ordering::Acquire), 0);
@@ -767,7 +927,7 @@ fn review_channel_matching_pending_restart_needs_pinned_completion() {
     assert!(Vault::load(db.clone(), true).0.device.unwrap().mode == Mode::Pending);
     mb.fail_activate.store(false, Ordering::Release);
     let a = Service::open_loopback(da, ma.clone());
-    assert_eq!(a.status().actions, ["revoke"]);
+    assert_eq!(a.status().actions, ["relocate", "revoke"]);
     assert!(a.with_active(&a.status().ticket, |_| panic!()).is_err());
     let b = Service::open_loopback(db, mb.clone());
     wait(&a, "connected");
@@ -805,6 +965,6 @@ fn review_channel_peer_cannot_restart_active_if_final_storage_never_became_ready
     let reopened = Service::open_loopback(da, ma.clone());
     assert!(reopened.active_pair().is_none());
     assert!(ma.active.lock().unwrap().is_none());
-    assert_eq!(reopened.status().actions, ["revoke"]);
+    assert_eq!(reopened.status().actions, ["relocate", "revoke"]);
     close(&reopened);
 }

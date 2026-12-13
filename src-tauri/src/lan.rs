@@ -86,7 +86,7 @@ impl Status {
             "unpaired" => vec!["listen", "connect"],
             "verifying" if !self.local_confirmed => vec!["confirm", "cancel"],
             "verifying" => vec!["cancel"],
-            "binding" if self.paired => vec!["revoke"],
+            "binding" if self.paired => vec!["relocate", "revoke"],
             "listening" | "connecting" if !self.paired => vec!["cancel"],
             "listening" | "connecting" | "reconnecting" | "connected" =>
                 vec!["pause", "relocate", "revoke"],
@@ -271,7 +271,7 @@ impl Service {
         match profile.mode {
             Mode::Revoking => core.fail("binding"),
             Mode::Pending | Mode::Ready => self.start(profile.role, profile.address, Some(profile))?,
-            Mode::Paused => {
+            Mode::Paused | Mode::PausedPending => {
                 core.storage(core.mailbox.activate(&profile.pair, false))?;
                 core.state().set("paused", None);
             }
@@ -363,6 +363,7 @@ impl Service {
             Action::Revoke {} => ("revoke", None),
         };
         let address = input.map(|s| network::parse(s, core.test)).transpose()?;
+        let relocating_binding;
         {
             let mut state = core.state();
             if state.view.ticket != expected {
@@ -381,6 +382,7 @@ impl Service {
                 state.view.local_confirmed = true;
                 return Ok(());
             }
+            relocating_binding = name == "relocate" && state.view.phase == "binding";
             state.active = None;
             state.set("stopping", None);
         }
@@ -411,8 +413,22 @@ impl Service {
                 let mut profile = core.device().ok_or(ErrorKind::NotConnected)?;
                 match action {
                     Action::Pause {} => profile.mode = Mode::Paused,
-                    Action::Resume {} => profile.mode = Mode::Active,
-                    _ => profile.address = address.unwrap(),
+                    Action::Resume {} => profile.mode = match profile.mode {
+                        Mode::Paused => Mode::Active,
+                        Mode::PausedPending => Mode::Ready,
+                        _ => {
+                            core.fail("config");
+                            return Err(ErrorKind::InvalidData.into());
+                        }
+                    },
+                    _ => {
+                        profile.address = address.unwrap();
+                        // A concurrent OPEN may have just persisted Active
+                        // before the old worker joined. Recheck at the new address.
+                        if relocating_binding && profile.mode == Mode::Active {
+                            profile.mode = Mode::Ready;
+                        }
+                    }
                 }
                 if let Err(error) = core.save(Some(profile.clone())) {
                     let _ = core.mailbox.activate(&profile.pair, false);

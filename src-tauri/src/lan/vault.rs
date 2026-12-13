@@ -25,6 +25,8 @@ pub(super) enum Mode {
     // The authenticated peer returned OPEN. Only this mode allows offline admission.
     Active,
     Paused,
+    // Preserves a v1 pause across address changes. Resume needs another OPEN.
+    PausedPending,
     Revoking,
 }
 
@@ -72,6 +74,7 @@ fn crypt(bytes: &[u8], protect: bool) -> io::Result<Vec<u8>> {
         pbData: data.as_ptr().cast_mut(),
     };
     let input = blob(bytes);
+    // This is the DPAPI domain for all document versions, including old pins.
     let context = blob(b"Pinfeather/LAN/device/v1");
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: DPAPI borrows the two bounded input buffers for this call.
@@ -102,11 +105,21 @@ fn decode(bytes: &[u8], test: bool) -> io::Result<Option<Profile>> {
     let mut clear = crypt(bytes, false)?;
     let document = serde_json::from_slice::<Document>(&clear);
     erase(&mut clear);
-    let document = document.map_err(|_| invalid())?;
-    if document.version != 1 {
+    let mut document = document.map_err(|_| invalid())?;
+    if !matches!(document.version, 1 | 2) {
         return Err(invalid());
     }
-    if let Some(profile) = &document.device {
+    if let Some(profile) = &mut document.device {
+        // v1 Active could be written before OPEN. Preserve the exact identity
+        // and queue, but never infer a completed exchange from a legacy mode.
+        if document.version == 1 {
+            profile.mode = match profile.mode {
+                Mode::Active => Mode::Ready,
+                Mode::Paused => Mode::PausedPending,
+                Mode::PausedPending => return Err(invalid()),
+                other => other,
+            };
+        }
         let uuid = uuid::Uuid::parse_str(&profile.pair).map_err(|_| invalid())?;
         if uuid.simple().to_string() != profile.pair
             || uuid.get_version_num() != 4
@@ -118,6 +131,17 @@ fn decode(bytes: &[u8], test: bool) -> io::Result<Option<Profile>> {
         network::parse(&profile.address.to_string(), test)?;
     }
     Ok(document.device)
+}
+
+#[cfg(test)]
+pub(super) fn legacy_record(profile: &Profile) -> Vec<u8> {
+    let mut clear = serde_json::to_vec(&Document {
+        version: 1,
+        device: Some(profile.clone()),
+    }).unwrap();
+    let bytes = crypt(&clear, true).unwrap();
+    erase(&mut clear);
+    bytes
 }
 
 fn check_path(path: &Path) -> io::Result<()> {
@@ -171,7 +195,7 @@ impl Vault {
 
     pub(super) fn save(&mut self, device: Option<Profile>) -> io::Result<()> {
         check_path(&self.path)?;
-        let document = Document { version: 1, device };
+        let document = Document { version: 2, device };
         let mut clear = serde_json::to_vec(&document).map_err(|_| invalid())?;
         let sealed = crypt(&clear, true);
         erase(&mut clear);
