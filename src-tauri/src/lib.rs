@@ -187,10 +187,6 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
             app.manage(measurement.clone());
             let handle=app.handle().clone();
             let runtime=std::sync::Arc::new(host::HostRuntime::start(data_dir.clone(),std::sync::Arc::new(move|name,revision|{
-                if name == "library_received" {
-                    let _ = handle.emit_to("main", name, ());
-                    return;
-                }
                 if name=="double_copy_favorite" {
                     let _=handle.emit_to("main",name,serde_json::json!({"clip_id":revision.to_string()}));
                     return;
@@ -206,6 +202,10 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
                     }
                 });
             }),args.start_paused).map_err(|e|std::io::Error::other(e.message))?);
+            let transfer_handle = app.handle().clone();
+            runtime.set_transfer_listener(std::sync::Arc::new(move |receipt| {
+                let _ = transfer_handle.emit_to("main", "library_transfer_v1", receipt);
+            }));
             let pruned_handle = app.handle().clone();
             runtime.set_pruned_listener(std::sync::Arc::new(move |change| {
                 for label in ["main", "quick-panel"] {

@@ -76,13 +76,14 @@ export const nativeStartupCaptureControl: StartupCaptureControl = {
 };
 
 import { searchHistory } from "./search";
+import { parseCollectionReceipt, type CollectionReceipt } from "./lan";
 import { MAX_HISTORY_ITEMS, parsePositiveId } from "./ipc";
 
 export interface DesktopBridge {
   search?: typeof searchHistory;
   onPruned?(callback: (ids: Set<string>) => void): Promise<() => void>;
   onAutoFavorite?(callback: (clipId: string) => void): Promise<() => void>;
-  onLibraryReceived?(callback: () => void): Promise<() => void>;
+  onLibraryReceived?(callback: (receipt: CollectionReceipt | null) => void): Promise<() => void>;
   autoPaste?:AutoPasteControl;
   appendToCurrent?(clipId: string): Promise<{ name: string; material: "text" | "png" } | null>;
   available: boolean;
@@ -260,7 +261,10 @@ export const nativeBridge: DesktopBridge = {
     });
   },
   async onLibraryReceived(callback) {
-    return listen("library_received", () => callback());
+    return listen("library_transfer_v1", ({ payload }) => {
+      const receipt = parseCollectionReceipt(payload);
+      if (receipt !== undefined) callback(receipt);
+    });
   },
   async onAutoFavorite(callback) {
     return listen("double_copy_favorite", ({ payload }) => {

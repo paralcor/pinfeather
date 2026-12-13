@@ -289,11 +289,11 @@ fn integration_exit_drains_existing_local_captures_to_the_original_active_pair_o
 
 #[test]
 fn integration_expired_import_is_not_an_arrival_then_one_commit_emits_exactly_once() {
-    let arrivals = Arc::new(AtomicUsize::new(0));
-    let events = arrivals.clone();
-    let rt = HostRuntime::for_test_file(directory().join("history.sqlite3"), Arc::new(move |event, _| {
-        if event == "library_received" { events.fetch_add(1, Ordering::SeqCst); }
-    })).unwrap();
+    let (events, notices) = mpsc::channel();
+    let rt = HostRuntime::for_test_file(directory().join("history.sqlite3"), Arc::new(|_, _| {})).unwrap();
+    rt.set_transfer_listener(Arc::new(move |receipt| {
+        events.send(serde_json::json!(receipt)).unwrap();
+    }));
     rt.set_enabled(true).unwrap();
     let local = active_mailbox(&rt);
     let (entered, release) = hold_next_commit(&rt);
@@ -304,10 +304,14 @@ fn integration_expired_import_is_not_an_arrival_then_one_commit_emits_exactly_on
     release.send(()).unwrap();
     assert!(deferred.is_err());
     assert!(rt.materials(LibraryRequest::Load).unwrap().collections.is_empty());
-    assert_eq!(arrivals.load(Ordering::SeqCst), 0, "a timed-out request is not a receipt");
+    assert!(notices.try_recv().unwrap().is_null(), "a timed-out request only invalidates access");
     local.accept(PEER, message()).unwrap();
     local.accept(PEER, message()).unwrap();
-    assert_eq!(rt.materials(LibraryRequest::Load).unwrap().collections.len(), 1);
-    assert_eq!(arrivals.load(Ordering::SeqCst), 1);
+    let saved = rt.materials(LibraryRequest::Load).unwrap();
+    assert_eq!(saved.collections.len(), 1);
+    assert_eq!(notices.try_recv().unwrap(), serde_json::json!({
+        "collection_id": saved.collections[0].id, "revision": saved.revision,
+    }));
+    assert!(notices.try_recv().is_err(), "duplicate arrival");
     rt.shutdown(Duration::from_secs(5)).unwrap();
 }

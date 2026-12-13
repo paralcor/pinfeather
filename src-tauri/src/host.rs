@@ -92,6 +92,7 @@ impl Drop for CopyOwnerLease<'_> {
 pub type Events=Arc<dyn Fn(&str,u64)+Send+Sync>;
 type FavoriteEvents = Arc<dyn Fn(&FavoriteChange) + Send + Sync>;
 type PrunedEvents = Arc<dyn Fn(&HistoryPruned) + Send + Sync>;
+type TransferEvents = Arc<dyn Fn(Option<&crate::store::transfer::CollectionReceipt>) + Send + Sync>;
 
 #[derive(serde::Serialize)]
 pub(crate) struct HistoryPruned {
@@ -106,6 +107,7 @@ pub struct SharedRuntime {
     events:Events,
     favorite_events: OnceLock<FavoriteEvents>,
     pruned_events: OnceLock<PrunedEvents>,
+    transfer_events: OnceLock<TransferEvents>,
     _instance:Option<crate::host_activation::InstanceLease>,
     listener_failed:std::sync::atomic::AtomicBool,
     // A completed failed cleanup cannot be cleared by consuming its thread handle.
@@ -488,7 +490,7 @@ impl HostRuntime {
     ) -> ContractResult<Self> {
         if !RETAINED.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){return Err(cleanup());}
         let state=Arc::new(Mutex::new(CaptureState::new(&uuid::Uuid::new_v4().simple().to_string())));
-        let shared=Arc::new(SharedRuntime{state,gate:Mutex::new(()),dynamic:dynamic::State::default(),wake:Condvar::new(),events,favorite_events:OnceLock::new(),pruned_events:OnceLock::new(),_instance:instance,listener_failed:std::sync::atomic::AtomicBool::new(false),cleanup_failed:std::sync::atomic::AtomicBool::new(false),native_writes:production,
+        let shared=Arc::new(SharedRuntime{state,gate:Mutex::new(()),dynamic:dynamic::State::default(),wake:Condvar::new(),events,favorite_events:OnceLock::new(),pruned_events:OnceLock::new(),transfer_events:OnceLock::new(),_instance:instance,listener_failed:std::sync::atomic::AtomicBool::new(false),cleanup_failed:std::sync::atomic::AtomicBool::new(false),native_writes:production,
             copy_busy:Arc::new(AtomicBool::new(false)),copy_stopping:AtomicBool::new(false),
             copy_owner:Mutex::new(CopyOwner{owner:None,borrowers:0}),owner_idle:Condvar::new(),
             closing:Arc::new(crate::runtime::CloseControl::default()),
@@ -789,6 +791,10 @@ impl HostRuntime {
             Ok(startup.snapshot())
         })
     }
+    pub(crate) fn set_transfer_listener(&self, listener: TransferEvents) {
+        let _ = self.shared.transfer_events.set(listener);
+    }
+
     pub(crate) fn set_pruned_listener(&self, listener: PrunedEvents) {
         let _ = self.shared.pruned_events.set(listener);
     }

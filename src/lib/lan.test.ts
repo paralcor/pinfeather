@@ -1,11 +1,21 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { normalizeLanAddress, parseLanSnapshot, sendLanCollection } from "./lan";
+import { normalizeLanAddress, parseCollectionReceipt, parseLanSnapshot, sendLanCollection } from "./lan";
 
 const { invoke } = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: unknown) => Promise<unknown>>(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 beforeEach(() => { invoke.mockReset(); });
+
+it("distinguishes a committed collection, uncertain access and malformed transfer notices", () => {
+  const receipt = { collection_id: crypto.randomUUID(), revision: "5" };
+  expect(parseCollectionReceipt(receipt)).toEqual(receipt);
+  expect(parseCollectionReceipt(null)).toBeNull();
+  for (const invalid of [{}, { ...receipt, collection_id: "x" }, { ...receipt, revision: "0" },
+    { ...receipt, revision: 5 }, { ...receipt, revision: "18446744073709551616" }, { ...receipt, text: "x" }]) {
+    expect(parseCollectionReceipt(invalid)).toBeUndefined();
+  }
+});
 
 it("accepts and normalizes the RFC1918 IPv4 forms the host accepts", () => {
   expect(normalizeLanAddress(" 10.0.0.1 ")).toBe("10.0.0.1:45873");

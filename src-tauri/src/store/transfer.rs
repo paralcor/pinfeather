@@ -25,10 +25,16 @@ pub(crate) struct Queue {
     pub received: i64,
 }
 
+#[derive(Serialize)]
+pub(crate) struct CollectionReceipt {
+    pub collection_id: String,
+    pub revision: String,
+}
+
 pub(crate) enum Received {
     Duplicate,
     History(InsertResult),
-    Collection,
+    Collection(CollectionReceipt),
 }
 
 fn capacity() -> ContractError {
@@ -263,12 +269,13 @@ impl Store {
             };
             items.push(library::Item { id: id(), text, png });
         }
+        let collection_id = id();
         current.collections.push(library::Collection {
-            id: id(), name: format!("收到 · {name}").chars().take(80).collect(), items,
+            id: collection_id.clone(), name: format!("收到 · {name}").chars().take(80).collect(), items,
         });
-        library::replace(&tx, current)?;
+        let revision = library::replace(&tx, current)?.revision;
         record_incoming(&tx, pair, seq)?;
         tx.commit().map_err(sql_error)?;
-        Ok(Received::Collection)
+        Ok(Received::Collection(CollectionReceipt { collection_id, revision }))
     }
 }

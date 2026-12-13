@@ -12,6 +12,7 @@ import { PanelActions, usePanelActions, useQuickCollectionShortcutConflict } fro
 import { nativeManagement, type ManagementRequest } from "./lib/history-management";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
+import type { CollectionReceipt } from "./lib/lan";
 import { nativeBridge, nativeEditorControl, nativeHotkeySettingsControl, nativePanelControl, nativeResidencyControl, nativeSettingsControl, nativeStartupCaptureControl, type DesktopBridge, type ManualPanelControl } from "./lib/desktop";
 import { ExclusionSettings } from "./ExclusionSettings";
 import { HotkeySettings } from "./HotkeySettings";
@@ -225,14 +226,21 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   }, [autoFavoriteId]);
   const settingsRef = useRef<HTMLHeadingElement>(null);
   const [libraryOpen, setLibraryOpen] = useState(false);
-  const [arrivals, setArrivals] = useState(0);
-  const [lastVisit, setLastVisit] = useState(0);
+  const [arrival, setArrival] = useState<CollectionReceipt | null>(null);
+  const [transferEpoch, setTransferEpoch] = useState(0);
+  const latestArrival = useRef(0n);
   const devicesEnabled = libraryEnabled && !!bridge.onLibraryReceived;
   useEffect(() => {
     if (!devicesEnabled || !bridge.onLibraryReceived) return;
     let live = true;
-    const off = bridge.onLibraryReceived(() => {
-      if (live) setArrivals(n => n + 1);
+    const off = bridge.onLibraryReceived(receipt => {
+      if (!live) return;
+      if (receipt) {
+        if (BigInt(receipt.revision) <= latestArrival.current) return;
+        latestArrival.current = BigInt(receipt.revision);
+        setArrival(receipt);
+      }
+      setTransferEpoch(n => n + 1);
     }).catch(() => null);
     return () => { live = false; void off.then(dispose => dispose?.()); };
   }, [bridge, devicesEnabled]);
@@ -828,7 +836,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           </div>
           {libraryEnabled && bridge.search && <AdvancedSearch value={view.filters} revision={historyRevision}
             disabled={mergeEditingDisabled} apply={model.setFilters} beforeTagChange={model.beginTagChange} />}
-          {devicesEnabled && !libraryOpen && arrivals > lastVisit && <div className="auto-favorite" role="status">
+          {devicesEnabled && !libraryOpen && arrival && <div className="auto-favorite" role="status">
             <span>配对设备发来了新集合。</span>
             <button type="button" disabled={mergeEditingDisabled} onClick={() => setLibraryOpen(true)}>查看收到的集合</button>
           </div>}
@@ -1004,7 +1012,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         </section>}
       </>}
       {libraryEnabled && libraryOpen && <LibraryDialog picks={picks} onAdded={() => setPicks([])}
-        devicesEnabled={devicesEnabled} arrivals={arrivals} showNewest={arrivals > lastVisit} onLoaded={setLastVisit}
+        devicesEnabled={devicesEnabled} arrival={arrival} transferEpoch={transferEpoch}
+        onLoaded={receipt => setArrival(current => current === receipt ? null : current)}
         onClose={() => setLibraryOpen(false)} closing={mergeEditingDisabled} copyBusy={!!view.copyBusy} />}
       {showBackToTop && <button type="button" className="back-to-top" disabled={!actionsAllowed || status?.state === "stopping"} onClick={backToTop}>返回顶部</button>}
     </main>

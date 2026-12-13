@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { SendCollection } from "./LanSettings";
+import type { CollectionReceipt } from "./lib/lan";
 import { LibraryEditor, replaceCollection, type Edit } from "./LibraryEditor";
 import { CollectionBoard } from "./CollectionBoard";
 import { ImageHint, MaterialPreview } from "./MaterialPreview";
@@ -33,13 +34,14 @@ export function PngExport({ id, disabled }: { id: string; disabled: boolean }) {
 }
 
 type Props = { picks: HistoryPick[]; onAdded(): void; onClose(): void; closing: boolean; copyBusy: boolean;
-  devicesEnabled?: boolean; arrivals?: number; showNewest?: boolean; onLoaded?(version: number): void };
+  devicesEnabled?: boolean; arrival?: CollectionReceipt | null; transferEpoch?: number;
+  onLoaded?(receipt: CollectionReceipt): void };
 
 export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
-  devicesEnabled = false, arrivals = 0, showNewest = false, onLoaded }: Props) {
-  const first = useRef({ arrivals, showNewest });
-  const [loaded, setLoaded] = useState(arrivals);
-  const changed = loaded !== arrivals;
+  devicesEnabled = false, arrival = null, transferEpoch = 0, onLoaded }: Props) {
+  const first = useRef(arrival);
+  const lastTransfer = useRef(transferEpoch);
+  const changed = !!arrival && first.current !== arrival;
   const dialog = useRef<HTMLDialogElement>(null);
   const [library, setLibrary] = useState<Library | null>(null);
   const [collectionId, setCollectionId] = useState("");
@@ -83,8 +85,15 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
       if (data.status === "fulfilled") {
         setLibrary(data.value);
         const list = data.value.collections;
-        setCollectionId(list[first.current.showNewest ? list.length - 1 : 0]?.id ?? "");
-        onLoaded?.(first.current.arrivals);
+        const received = first.current;
+        if (received && BigInt(data.value.revision) >= BigInt(received.revision)) {
+          const found = list.find(c => c.id === received.collection_id);
+          setCollectionId(found?.id ?? "");
+          if (!found) setMessage("收到的集合已被移除。");
+          onLoaded?.(received);
+        } else {
+          setCollectionId(list[0]?.id ?? "");
+        }
       } else setError("无法读取集合与模板，请关闭后重新打开。");
       setShared(status.status === "fulfilled" ? status.value : undefined);
       setBusy("");
@@ -110,16 +119,22 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
     setError("");
   }
   useEffect(() => {
-    if (!changed) return;
+    if (lastTransfer.current === transferEpoch) return;
+    lastTransfer.current = transferEpoch;
     ++visibilityEpoch.current;
     setToken(null);
     setShared(null);
     resetOutput();
-  }, [changed, arrivals]);
+    if (!arrival) setMessage("局域网收件尚未确认，原只读授权和交付预览已失效。");
+  }, [arrival, transferEpoch]);
 
   async function loadReceived() {
-    if (!library) return;
+    if (!library || !arrival) return;
     const saved = await requestLibrary({ op: "load" });
+    if (BigInt(saved.revision) < BigInt(arrival.revision)) {
+      setError("尚未读到收到的集合，请稍后重试。");
+      return;
+    }
     // Loading a received collection may preserve a draft only if its base
     // has not been edited elsewhere. Do not overwrite another local edit.
     if (edit && (JSON.stringify(library.templates) !== JSON.stringify(saved.templates)
@@ -129,9 +144,10 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
     }
     resetOutput();
     setLibrary(saved);
-    if (!edit) selectCollection(saved.collections.at(-1)?.id ?? "");
-    setLoaded(arrivals);
-    onLoaded?.(arrivals);
+    const found = saved.collections.find(c => c.id === arrival.collection_id);
+    if (!edit) selectCollection(found?.id ?? "");
+    if (!found) setMessage("收到的集合已被移除。");
+    onLoaded?.(arrival);
   }
 
   function startEdit(next: Edit | null) {

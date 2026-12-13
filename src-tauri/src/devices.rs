@@ -154,13 +154,15 @@ impl Mailbox for Local {
         let result = submit(&self.shared, &self.sender, Work::Import(pair.to_owned(), msg));
         // Imported collections have fresh identifiers, never replace a granted
         // collection. Treat a lost commit receipt conservatively as a change.
-        let changed = matches!(result, Ok(Reply::Imported))
-            || matches!(&result, Err(e) if e.code == ErrorCode::Timeout);
-        if collection && changed {
+        let uncertain = matches!(&result, Err(e) if e.code == ErrorCode::Timeout);
+        if collection && (matches!(result, Ok(Reply::Imported)) || uncertain) {
             self.shared.dynamic.clear();
             self.sharing.revoke();
         }
         drop(guard);
+        if collection && uncertain {
+            if let Some(emit) = self.shared.transfer_events.get() { emit(None); }
+        }
         result.map(|_| ()).map_err(storage_error)
     }
 
@@ -250,10 +252,10 @@ pub(super) fn on_storage(shared: &SharedRuntime, store: &mut Option<Store>, work
                 Ok(())
             })? {
                 Received::Duplicate => {}
-                Received::Collection => {
+                Received::Collection(receipt) => {
                     // A timeout at the caller may revoke grants conservatively,
                     // but only a committed, non-duplicate import is an arrival.
-                    (shared.events)("library_received", 0);
+                    if let Some(emit) = shared.transfer_events.get() { emit(Some(&receipt)); }
                     return Ok(Reply::Imported);
                 }
                 Received::History(ack) => {

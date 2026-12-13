@@ -32,6 +32,7 @@ type LanConnection = {
 };
 
 type LanQueue = { clips: number; collections: number; skipped: number; sent: number; received: number };
+export type CollectionReceipt = { collection_id: string; revision: string };
 export type LanSnapshot = { connection: LanConnection; localAddresses: string[]; queue: LanQueue | null };
 
 export function normalizeLanAddress(input: string): string | null {
@@ -103,9 +104,21 @@ export async function applyLanAction(request: LanAction, ticket: string): Promis
   return checkedSnapshot(await invoke("lan_control_v1", { ticket, request }));
 }
 
+function validSelection(revision: unknown, id: unknown) {
+  return parseU64String(revision).ok && typeof id === "string" && collectionIdPattern.test(id) &&
+    id !== "00000000-0000-0000-0000-000000000000";
+}
+
+// Null invalidates stale access without advertising an arrival. Ignore malformed events.
+export function parseCollectionReceipt(value: unknown): CollectionReceipt | null | undefined {
+  if (value === null) return null;
+  if (!fields(value, "collection_id,revision") || typeof value.collection_id !== "string" ||
+      typeof value.revision !== "string" || value.revision === "0" || !validSelection(value.revision, value.collection_id)) return;
+  return { collection_id: value.collection_id, revision: value.revision };
+}
+
 export async function sendLanCollection(revision: string, collectionId: string, ticket: string): Promise<void> {
-  if (!/^[a-f0-9]{32}$/.test(ticket) || !parseU64String(revision).ok || !collectionIdPattern.test(collectionId) ||
-      collectionId === "00000000-0000-0000-0000-000000000000") throw { code: "invalid_input" };
+  if (!/^[a-f0-9]{32}$/.test(ticket) || !validSelection(revision, collectionId)) throw { code: "invalid_input" };
   const reply = await invoke("lan_send_collection_v1", { ticket, request: { revision, collection_id: collectionId } });
   if (reply !== null) throw new Error("invalid LAN queue acknowledgement");
 }

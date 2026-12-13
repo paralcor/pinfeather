@@ -801,7 +801,7 @@ it("does not authorize on an invalid preview response", async () => {
 });
 
 it("exposes pairing only on the main host, labels received rows and reloads an open library by choice", async () => {
-  let arrival!: () => void;
+  let arrival!: (receipt: { collection_id: string; revision: string } | null) => void;
   const host: DesktopBridge = {
     ...bridge,
     onLibraryReceived: async cb => { arrival = cb; return () => {}; },
@@ -815,17 +815,35 @@ it("exposes pairing only on the main host, labels received rows and reloads an o
   click("集合与模板");
   await screen.findByText("局域网发送集合");
   const received = { ...second, id: crypto.randomUUID(), name: "收到 · 样例" };
-  act(() => arrival());
+  act(() => arrival({ collection_id: received.id, revision: "5" }));
   expect(screen.queryByText(received.name)).toBeNull();
-  invoke.mockResolvedValueOnce({ ...library, revision: "5", collections: [...library.collections, received] });
+  // A local append after the event must not redirect "view received" to the last entry.
+  const local = { ...second, id: crypto.randomUUID(), name: "稍后新建" };
+  invoke.mockResolvedValueOnce({ ...library, revision: "6", collections: [...library.collections, received, local] });
   click("载入收到的集合");
   await screen.findByText(received.name);
   expect((screen.getByLabelText("当前集合") as HTMLSelectElement).value).toBe(received.id);
   expect(invoke.mock.calls.every(([command]) => !command.startsWith("lan_"))).toBe(true);
 });
 
+it("opens the identified collection after a later edit and ignores stale arrivals", async () => {
+  let arrival!: (receipt: { collection_id: string; revision: string } | null) => void;
+  render(<App bridge={{ ...bridge, onLibraryReceived: async cb => { arrival = cb; return () => {}; } }} />);
+  await screen.findByText("摘要1");
+  const incoming = { ...second, id: crypto.randomUUID(), name: "收到 · 图文" };
+  act(() => arrival(null));
+  expect(screen.queryByText("查看收到的集合")).toBeNull();
+  act(() => arrival({ collection_id: incoming.id, revision: "8" }));
+  act(() => arrival({ collection_id: second.id, revision: "7" }));
+  invoke.mockResolvedValueOnce({ ...library, revision: "9", collections: [collection, incoming, second] });
+  click("查看收到的集合");
+  expect((await screen.findByLabelText("当前集合") as HTMLSelectElement).value).toBe(incoming.id);
+  click("关闭集合与模板");
+  expect(screen.queryByText("查看收到的集合")).toBeNull();
+});
+
 it("keeps an open draft while loading a newly appended device collection", async () => {
-  let arrival!: () => void;
+  let arrival!: (receipt: { collection_id: string; revision: string } | null) => void;
   const host: DesktopBridge = {
     ...bridge, onLibraryReceived: async cb => { arrival = cb; return () => {}; },
   };
@@ -835,8 +853,11 @@ it("keeps an open draft while loading a newly appended device collection", async
   await screen.findByLabelText("当前集合");
   click("添加材料");
   fill("材料正文", "未保存草稿");
-  act(() => arrival());
+  act(() => arrival(null));
+  expect(screen.queryByText("载入收到的集合")).toBeNull();
+  expect(screen.getByDisplayValue("未保存草稿")).toBeTruthy();
   const incoming = { ...second, id: crypto.randomUUID(), name: "收到 · 样例" };
+  act(() => arrival({ collection_id: incoming.id, revision: "5" }));
   const loaded = { ...library, revision: "5", collections: [...library.collections, incoming] };
   invoke.mockResolvedValueOnce(loaded);
   click("载入收到的集合");

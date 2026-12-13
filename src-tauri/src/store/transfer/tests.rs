@@ -239,12 +239,15 @@ fn a_confirmed_mixed_snapshot_is_immutable_and_imported_once_without_grants() {
     sender.library(LibraryRequest::Save { library: mixed }).unwrap();
     let msg = next(&mut sender);
     let original = collection(&mut receiver);
-    assert!(matches!(receiver.receive_transfer(A, copy(&msg), 90).unwrap(), Received::Collection));
+    let Received::Collection(receipt) = receiver.receive_transfer(A, copy(&msg), 90).unwrap()
+        else { panic!("expected committed collection") };
     assert!(matches!(receiver.receive_transfer(A, msg, 91).unwrap(), Received::Duplicate));
     let after = library::load(&receiver.conn).unwrap();
     assert_eq!(after.collections.len(), 2);
     assert_eq!(after.collections[0], original.collections[0]);
     let incoming = &after.collections[1];
+    assert_eq!(receipt.revision, after.revision);
+    assert_eq!(receipt.collection_id, incoming.id);
     assert_ne!(incoming.id, id);
     assert_eq!(incoming.name, "收到 · 待发送");
     assert_eq!(incoming.items[0].text, "原文");
