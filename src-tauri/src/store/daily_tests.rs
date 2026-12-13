@@ -67,6 +67,7 @@ fn closing_before_writable_open_or_migration_commit_keeps_v3_intact() {
     let path = startup_file();
     let mut s = Store::open(&path).unwrap();
     s.insert(&sample("v3")).unwrap();
+    transfer_policy::remove_schema_for_fixture(&s.conn);
     s.conn
         .execute_batch("DROP TABLE library_png; DROP TABLE clip_tags; DROP TABLE retention; PRAGMA user_version=3;")
         .unwrap();
@@ -519,7 +520,7 @@ fn v3_out_of_space_rolls_back_partial_schema_and_can_retry() {
     assert!(check_database(&conn).unwrap() == SchemaState::V3);
     assert!(!conn.table_exists(None, "clip_tags").unwrap());
     assert!(!conn.table_exists(None, "retention").unwrap());
-    conn.pragma_update(None, "max_page_count", pages + 10)
+    conn.pragma_update(None, "max_page_count", pages + 20)
         .unwrap();
     initialize_or_check(&mut conn, InitPermit::Denied).unwrap();
     assert!(check_database(&conn).unwrap() == SchemaState::Current);

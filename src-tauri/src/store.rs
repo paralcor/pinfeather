@@ -4,9 +4,13 @@ pub mod library;
 pub mod retention;
 pub mod search;
 pub mod tags;
+mod transfer_backup;
+pub(crate) mod transfer_policy;
 
 #[cfg(test)]
 mod daily_tests;
+#[cfg(test)]
+mod transfer_policy_tests;
 
 use crate::contracts::{
     ContractError, ContractResult, ErrorCode, HistoryUsage, JS_SAFE_INTEGER_MAX,
@@ -20,7 +24,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 pub const APPLICATION_ID: i64 = 0x504E4631;
 
 // The SQL is also the v1 schema fingerprint. Unknown tables, triggers, views or
@@ -126,14 +130,42 @@ fn sql_error(error: rusqlite::Error) -> ContractError {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SchemaState {
     Empty,
     V1,
     V2,
     V3,
     V4,
+    V5,
     Current,
+}
+
+fn schema_sql(state: SchemaState) -> Vec<(&'static str, &'static str)> {
+    let mut expected = vec![
+        ("clips", CLIPS_SQL),
+        ("clips_recent", RECENT_INDEX_SQL),
+        ("payloads", PAYLOADS_SQL),
+        ("sqlite_sequence", "CREATE TABLE sqlite_sequence(name,seq)"),
+    ];
+    if state != SchemaState::V1 {
+        expected.push(("favorites", FAVORITES_SQL));
+    }
+    if matches!(state, SchemaState::V3 | SchemaState::V4 | SchemaState::V5 | SchemaState::Current) {
+        expected.push(("library", library::LIBRARY_SQL));
+    }
+    if matches!(state, SchemaState::V4 | SchemaState::V5 | SchemaState::Current) {
+        expected.push(("clip_tags", tags::TAGS_SQL));
+        expected.push(("clip_tags_name", tags::INDEX_SQL));
+        expected.push(("retention", retention::RETENTION_SQL));
+    }
+    if matches!(state, SchemaState::V5 | SchemaState::Current) {
+        expected.push(("library_png", library::PNG_SQL));
+    }
+    if state == SchemaState::Current {
+        expected.extend(transfer_policy::TABLES);
+    }
+    expected
 }
 
 fn check_database(conn: &Connection) -> ContractResult<SchemaState> {
@@ -157,38 +189,23 @@ fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<Sche
         2 => SchemaState::V2,
         3 => SchemaState::V3,
         4 => SchemaState::V4,
+        5 => SchemaState::V5,
         SCHEMA_VERSION => SchemaState::Current,
         _ => return Err(unavailable()),
     };
-    let mut expected = vec![
-        ("clips".to_string(), CLIPS_SQL.to_string()),
-        ("clips_recent".to_string(), RECENT_INDEX_SQL.to_string()),
-        ("payloads".to_string(), PAYLOADS_SQL.to_string()),
-        ("sqlite_sequence".to_string(), "CREATE TABLE sqlite_sequence(name,seq)".to_string()),
-    ];
-    if state != SchemaState::V1 {
-        expected.push(("favorites".to_string(), FAVORITES_SQL.to_string()));
-    }
-    if matches!(state, SchemaState::V3 | SchemaState::V4 | SchemaState::Current) {
-        expected.push(("library".to_string(), library::LIBRARY_SQL.to_string()));
-    }
-    if state == SchemaState::Current {
-        expected.push(("library_png".to_string(), library::PNG_SQL.to_string()));
-    }
-    if matches!(state, SchemaState::V4 | SchemaState::Current) {
-        expected.push(("clip_tags".to_string(), tags::TAGS_SQL.to_string()));
-        expected.push(("clip_tags_name".to_string(), tags::INDEX_SQL.to_string()));
-        expected.push((
-            "retention".to_string(),
-            retention::RETENTION_SQL.to_string(),
-        ));
-    }
+    let mut expected = schema_sql(state);
     expected.sort_unstable();
-    if schema != expected { return Err(unavailable()); }
-    if matches!(state, SchemaState::V3 | SchemaState::V4 | SchemaState::Current) {
-        library::check_snapshot(conn, state == SchemaState::Current)?;
+    if !schema.iter().map(|(name, sql)| (name.as_str(), sql.as_str())).eq(expected) {
+        return Err(unavailable());
     }
-    let auto_cleanup = if matches!(state, SchemaState::V4 | SchemaState::Current) {
+    if matches!(state, SchemaState::V3 | SchemaState::V4 | SchemaState::V5 | SchemaState::Current) {
+        let supports_images = matches!(state, SchemaState::V5 | SchemaState::Current);
+        let library = library::check_snapshot(conn, supports_images)?;
+        if state == SchemaState::Current {
+            transfer_policy::check(conn, &library)?;
+        }
+    }
+    let auto_cleanup = if matches!(state, SchemaState::V4 | SchemaState::V5 | SchemaState::Current) {
         tags::check(conn)?;
         retention::load(conn)?.0.enabled
     } else { false };
@@ -520,13 +537,18 @@ fn initialize_controlled(
     ) {
         library::initialize(&tx)?;
     }
-    if !matches!(state, SchemaState::V4 | SchemaState::Current) {
+    if !matches!(state, SchemaState::V4 | SchemaState::V5 | SchemaState::Current) {
         tx.execute_batch(tags::TAGS_SQL).map_err(sql_error)?;
         tx.execute_batch(tags::INDEX_SQL).map_err(sql_error)?;
         retention::initialize(&tx)?;
     }
-    if state != SchemaState::Current {
+    if !matches!(state, SchemaState::V5 | SchemaState::Current) {
         tx.execute_batch(library::PNG_SQL).map_err(sql_error)?;
+    }
+    if state != SchemaState::Current {
+        for (_, sql) in transfer_policy::TABLES {
+            tx.execute_batch(sql).map_err(sql_error)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(sql_error)?;
         // An existing database may still be upgrading as the user exits.
         if state != SchemaState::Empty && !authorize() {
@@ -911,15 +933,17 @@ impl Store {
         tx.commit().map_err(sql_error)?;
         Ok((deleted as u64, usage))
     }
-    /// VACUUM INTO writes one self-contained consistent database, including WAL contents.
-    /// SQLite refuses any existing nonempty output; explicitly refuse empty files too.
+    /// One transaction pins the checked WAL snapshot throughout a logical copy.
+    /// Pair and pending transfer rows never reach the output, even on failure.
     pub fn backup_to(&self, path: &Path) -> ContractResult<()> {
         if std::fs::symlink_metadata(path).is_ok() { return Err(ContractError::invalid_input("backup target already exists")); }
         ensure_no_leftover_sidecars(path)?;
         // A successful backup must satisfy the stricter offline restore contract.
         // Reject an already damaged live library before creating the output.
-        if check_database_for(&self.conn, true)? != SchemaState::Current { return Err(unavailable()); }
-        self.conn.execute("VACUUM INTO ?1", [path.to_str().ok_or_else(unavailable)?]).map_err(sql_error)?;
+        let snapshot = self.conn.unchecked_transaction().map_err(sql_error)?;
+        if check_database_for(&snapshot, true)? != SchemaState::Current { return Err(unavailable()); }
+        transfer_backup::copy_snapshot(&snapshot, path)?;
+        snapshot.commit().map_err(sql_error)?;
         if preflight_for(path, true)? != SchemaState::Current { return Err(unavailable()); }
         Ok(())
     }
@@ -933,7 +957,7 @@ impl Store {
         let _lease = { use std::os::windows::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).share_mode(1).open(source).map_err(|_|unavailable())? };
         ensure_no_leftover_sidecars(source)?;
         // The Windows read lease pins the main file and all sidecars were
-        // refused. Validate the same immutable connection used by VACUUM.
+        // refused. Validate the same immutable connection used by the copy.
         #[cfg(not(windows))]
         preflight(source)?;
         let mut uri = tauri::Url::from_file_path(source).map_err(|_| unavailable())?;
@@ -946,8 +970,14 @@ impl Store {
         // Never expose a runnable history file with the source's automation
         // still armed, even if migration or validation is interrupted.
         let staged = directory.join("restoring.sqlite3");
-        conn.execute("VACUUM INTO ?1", [staged.to_str().ok_or_else(unavailable)?])
-            .map_err(sql_error)?;
+        if source_state == SchemaState::Current {
+            // Also sanitize an offline restore of a live database, not only
+            // backups produced by this version.
+            transfer_backup::copy_snapshot(&conn, &staged)?;
+        } else {
+            conn.execute("VACUUM INTO ?1", [staged.to_str().ok_or_else(unavailable)?])
+                .map_err(sql_error)?;
+        }
         let mut restored = Connection::open_with_flags(&staged, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(sql_error)?;
         initialize_or_check(&mut restored, InitPermit::Denied)?;

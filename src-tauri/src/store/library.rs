@@ -1,4 +1,5 @@
 //! An ordered, versioned snapshot. Content is copied, never linked to history rows.
+use super::transfer_policy::{self, Change};
 use super::{sql_error, unavailable, ContractError, ContractResult, ErrorCode, Store};
 use crate::contracts::{parse_positive_id_str, positive_id_as_i64, MAX_PNG_BYTES};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -321,14 +322,14 @@ pub(super) fn initialize(conn: &Connection) -> ContractResult<()> {
     Ok(())
 }
 
-pub(super) fn check_snapshot(conn: &Connection, supports_images: bool) -> ContractResult<()> {
+pub(super) fn check_snapshot(conn: &Connection, supports_images: bool) -> ContractResult<Library> {
     let library = snapshot(conn)?;
     if supports_images {
         check_images(conn, &library, true, false).map_err(|_| unavailable())?;
     } else if references(&library).next().is_some() {
         return Err(unavailable());
     }
-    Ok(())
+    Ok(library)
 }
 
 pub(crate) fn load(conn: &Connection) -> ContractResult<Library> {
@@ -359,7 +360,7 @@ fn append_items(
     collection_id: &str,
     clip_ids: Vec<String>,
     png_ids: Option<Vec<String>>,
-) -> ContractResult<()> {
+) -> ContractResult<Change> {
     if clip_ids.is_empty() {
         return Err(ContractError::invalid_input("no history ids selected"));
     }
@@ -377,11 +378,16 @@ fn append_items(
         }
     }
     let mut image_bytes: usize = collection.items.iter().filter_map(|item| item.png.as_ref()).map(|png| png.bytes).sum();
+    let mut granted = HashSet::new();
     let mut statement = super::text_statement(conn, true)?;
     let mut bytes = 0;
     for id in clip_ids {
         let selected = png_ids.as_ref().map(|ids| ids.contains(&id));
         let id = positive_id_as_i64(&parse_positive_id_str(&id)?);
+        let item_id = Uuid::new_v4().to_string();
+        if transfer_policy::clip_allowed(conn, id)? {
+            granted.insert(item_id.clone());
+        }
         let mut rows = statement.query([id]).map_err(sql_error)?;
         let row = rows
             .next()
@@ -398,7 +404,7 @@ fn append_items(
             image_bytes += data.len();
             if image_bytes > MAX_COLLECTION_PNG { return Err(capacity()); }
             collection.items.push(Item {
-                id: Uuid::new_v4().to_string(), text: String::new(), png: Some(insert_png(conn, &data)?),
+                id: item_id, text: String::new(), png: Some(insert_png(conn, &data)?),
             });
             continue;
         }
@@ -408,19 +414,24 @@ fn append_items(
             return Err(capacity());
         }
         collection.items.push(Item {
-            id: Uuid::new_v4().to_string(),
+            id: item_id,
             text: part.text.to_owned(),
             png: None,
         });
     }
-    Ok(())
+    Ok(Change::Append(granted))
 }
 
 // The caller owns the transaction. Only generated, validated image rows can
 // be referenced. Board copies share immutable bytes until the last removal.
-pub(crate) fn replace(tx: &Transaction<'_>, mut current: Library) -> ContractResult<Library> {
+pub(crate) fn replace(tx: &Transaction<'_>, current: Library) -> ContractResult<Library> {
+    replace_with(tx, current, Change::Import)
+}
+
+fn replace_with(tx: &Transaction<'_>, mut current: Library, change: Change) -> ContractResult<Library> {
     let revision = parse_revision(&current.revision)?;
-    if snapshot(tx)?.revision != current.revision {
+    let old = snapshot(tx)?;
+    if old.revision != current.revision {
         return Err(ContractError::new(ErrorCode::TargetChanged, "library revision changed"));
     }
     validate_contents(&current)?;
@@ -428,6 +439,7 @@ pub(crate) fn replace(tx: &Transaction<'_>, mut current: Library) -> ContractRes
     let json = serde_json::to_string(&current).map_err(|_| unavailable())?;
     if json.len() > MAX_BYTES { return Err(capacity()); }
     check_images(tx, &current, false, true)?;
+    transfer_policy::update(tx, &old, &current, change)?;
     if tx.execute("UPDATE library SET snapshot=?1 WHERE id=1", [json]).map_err(sql_error)? != 1 {
         return Err(unavailable());
     }
@@ -479,8 +491,11 @@ impl Store {
                 "library revision changed, reload before saving",
             ));
         }
-        match request {
-            LibraryRequest::Save { library } => current = library,
+        let change = match request {
+            LibraryRequest::Save { library } => {
+                current = library;
+                Change::Edit
+            }
             LibraryRequest::Append {
                 collection_id,
                 clip_ids,
@@ -489,8 +504,8 @@ impl Store {
             LibraryRequest::AppendMixed { collection_id, clip_ids, png_ids, .. } =>
                 append_items(&tx, &mut current, &collection_id, clip_ids, Some(png_ids))?,
             LibraryRequest::Load => unreachable!(),
-        }
-        let current = replace(&tx, current)?;
+        };
+        let current = replace_with(&tx, current, change)?;
         tx.commit().map_err(sql_error)?;
         Ok(current)
     }

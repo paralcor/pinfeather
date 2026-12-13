@@ -121,6 +121,7 @@ fn mixed_materials_v4_upgrade_backup_restore_and_corrupt_rejection() {
     let path = root.join("old.sqlite3");
     let mut db = Store::open(&path).unwrap();
     let old = save(&mut db, sample()).unwrap();
+    transfer_policy::remove_schema_for_fixture(&db.conn);
     db.conn.execute_batch("DROP TABLE library_png; PRAGMA user_version=4;").unwrap();
     drop(db);
     let before = std::fs::read(&path).unwrap();
@@ -464,7 +465,7 @@ fn migration_out_of_space_rolls_back_and_can_retry() {
     assert!(check_database(&conn).unwrap() == SchemaState::V1);
     assert!(!conn.table_exists(None, "favorites").unwrap());
     assert!(!conn.table_exists(None, "library").unwrap());
-    conn.pragma_update(None, "max_page_count", pages + 10)
+    conn.pragma_update(None, "max_page_count", pages + 20)
         .unwrap();
     initialize_or_check(&mut conn, InitPermit::Denied).unwrap();
     assert!(check_database(&conn).unwrap() == SchemaState::Current);

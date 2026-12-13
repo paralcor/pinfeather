@@ -6,7 +6,7 @@ import type { DesktopBridge } from "./lib/desktop";
 import { parseStatusResult, type StatusResult } from "./lib/ipc";
 import type { AutoPasteSnapshot } from "./lib/auto-paste";
 afterEach(cleanup);
-const status:StatusResult={revision:"1",state:"paused",services:{listener:"ready",worker:"not_started",storage:"ready",hotkey:"ready",target_observer:"not_started"},capture:{user_enabled:false,admission_open:false,policy_epoch:1},counters:{observed:"1",captured:"1",persisted:"1",ignored:"0",superseded:"0",failed:"0",overloaded:"0",cancelled:"0"},queue:{items:0,bytes:0},history:{items:1,payload_bytes:100,favorites:0,revision:"1"},data_dir:"D:\\Synthetic",versions:{app:"0.1.0",schema:5,worker_protocol:1},last_paste:null};
+const status:StatusResult={revision:"1",state:"paused",services:{listener:"ready",worker:"not_started",storage:"ready",hotkey:"ready",target_observer:"not_started"},capture:{user_enabled:false,admission_open:false,policy_epoch:1},counters:{observed:"1",captured:"1",persisted:"1",ignored:"0",superseded:"0",failed:"0",overloaded:"0",cancelled:"0"},queue:{items:0,bytes:0},history:{items:1,payload_bytes:100,favorites:0,revision:"1"},data_dir:"D:\\Synthetic",versions:{app:"0.1.0",schema:6,worker_protocol:1},last_paste:null};
 const state:AutoPasteSnapshot={revision:"1",enabled:true,eligible:true,session_id:"a".repeat(32),request_id:null,clip_id:null,operation_id:null,phase:"bound",clipboard:"not_written",input:"not_sent",reason:null};
 function fixture(
   capability: boolean | "legacy" = true,
