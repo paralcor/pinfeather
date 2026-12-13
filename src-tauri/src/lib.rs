@@ -6,6 +6,7 @@ pub mod store;
 mod render;
 mod clean_text;
 mod sharing;
+mod lan;
 mod export;
 pub mod runtime;
 pub mod host;

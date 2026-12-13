@@ -50,6 +50,28 @@ fn request()->WorkerMessage{WorkerMessage{version:1,capture_id:"capture-1".into(
 fn run(api:&mut Api)->CaptureResponse{capture_request(&request(),api,&mut FakeClock::default())}
 
 #[test]
+fn device_transfer_requires_an_absent_or_explicitly_allowed_cloud_marker() {
+    for (value, allowed) in [
+        (None, true),
+        (Some(Ok(1u32.to_le_bytes().to_vec())), true),
+        (Some(Ok(0u32.to_le_bytes().to_vec())), false),
+        (Some(Ok(2u32.to_le_bytes().to_vec())), false),
+        (Some(Ok(vec![1, 0])), false),
+        (Some(Err(CaptureReason::ReadFailed)), false),
+    ] {
+        let mut api = Api::new();
+        if let Some(data) = value { api.marker(CLOUD, data); }
+        let response = run(&mut api);
+        assert_eq!(response.result, CaptureResult::Captured);
+        let mut wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["transfer_allowed"], allowed);
+        wire.as_object_mut().unwrap().remove("transfer_allowed");
+        let legacy: CaptureResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap()["transfer_allowed"], false);
+    }
+}
+
+#[test]
 fn privacy_markers_precede_payload_reads_and_cloud_is_local_neutral(){
     for name in [EXCLUDE,IGNORE]{let mut a=Api::new();a.marker(name,Err(CaptureReason::ReadFailed));let r=run(&mut a);assert_eq!(r.result,CaptureResult::Ignored);assert!(a.reads.is_empty());assert_eq!(a.closes,1);}
     for value in [0u32,1,2]{let mut a=Api::new();a.marker(HISTORY,Ok(value.to_le_bytes().to_vec()));assert_eq!(run(&mut a).result,if value==1 {CaptureResult::Captured}else{CaptureResult::Ignored});}

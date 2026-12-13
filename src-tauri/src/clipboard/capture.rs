@@ -69,6 +69,9 @@ pub struct CaptureResponse {
     pub omitted_formats: Vec<String>,
     pub internal_origin: Option<String>,
     pub cloud_marker_anomaly: bool,
+    // Older workers did not distinguish a valid opt-out from an absent marker.
+    #[serde(default)]
+    pub transfer_allowed: bool,
     pub attempts: u8,
 }
 
@@ -79,7 +82,7 @@ impl CaptureResponse {
             policy_epoch: request.policy_epoch, result: CaptureResult::Failed,
             reason: Some(CaptureReason::ReadFailed), sequence_before: 0, sequence_locked: 0,
             sequence_after: 0, owner: Owner::default(), formats: vec![], omitted_formats: vec![],
-            internal_origin: None, cloud_marker_anomaly: false, attempts: 0,
+            internal_origin: None, cloud_marker_anomaly: false, transfer_allowed: false, attempts: 0,
         }
     }
 }
@@ -225,9 +228,13 @@ fn read_locked(api: &mut impl ClipboardApi, response: &mut CaptureResponse, firs
             _ => {ignore(response,CaptureReason::InvalidHistoryMarker); return Ok(PendingCapture::default());}
         }
     }
-    if let Some(id) = find(CLOUD) {
-        response.cloud_marker_anomaly = !matches!(api.read(id,4).ok().and_then(|b| <[u8;4]>::try_from(b).ok()).map(u32::from_le_bytes),Some(0|1));
-    }
+    response.transfer_allowed = if let Some(id) = find(CLOUD) {
+        let flag = api.read(id, 4).ok().and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_le_bytes);
+        response.cloud_marker_anomaly = !matches!(flag, Some(0 | 1));
+        flag == Some(1)
+    } else {
+        true
+    };
     // Windows can offer several renderings of one image. Request exactly one:
     // even reading an alternate format can invoke a delayed renderer.
     let mut pending = PendingCapture::default();
