@@ -6,7 +6,7 @@ import { readableError, type DesktopBridge } from "./desktop";
 import type { Identity, Receipt, SearchInput, SearchSample } from "./measurement";
 type PngPreviewState = { phase: "loading" } | { phase: "ready"; image: PngPreview } | { phase: "failed"; message: string };
 type CaptureChange = { action: "start"; afterRevision: string } | { action: "retry" | "pause" };
-export interface HistoryState { status: StatusResult | null; summaries: ClipSummary[]; listRevision: number; cursor: ListCursor | null; loading: boolean; changing: CaptureChange | false; error: string | null; hostMissing: boolean; query: string; filters: SearchFilters | null; favoritesOnly: boolean; favoriteBusy: boolean; favoriteMessage: string | null; selectedId: string | null; previewText: string; previewLoading: boolean; previewError: string | null; previewNextOffset: number | null; pngPreview: PngPreviewState | null; copyBusy: "text" | "png" | "merged" | false; copyMessage: string | null; copyAvailable: boolean;
+export interface HistoryState { status: StatusResult | null; summaries: ClipSummary[]; listRevision: number; cursor: ListCursor | null; loading: boolean; changing: CaptureChange | false; error: string | null; hostMissing: boolean; query: string; filters: SearchFilters | null; favoritesOnly: boolean; favoriteBusy: boolean; favoriteMessage: string | null; selectedId: string | null; previewText: string; previewLoading: boolean; previewError: string | null; previewNextOffset: number | null; pngPreview: PngPreviewState | null; copyBusy: "text" | "text-original" | "png" | "merged" | "merged-original" | false; copyMessage: string | null; copyAvailable: boolean;
   mergeItems: MergeItem[];
   mergeRevision: number;
   mergeCopyMessage: string | null;
@@ -29,6 +29,7 @@ function mergedCopyMessage(result: CopyMergedTextResult) {
       : "未执行合并复制：有已选条目不存在，请检查已选列表。";
     case "invalid_input": return "未执行合并复制：合并正文超出 2 MiB 上限或包含非纯文本条目。";
     case "storage_unavailable": return "未执行合并复制：历史存储暂不可用。";
+    case "cleaning_failed": return "自动清洗失败，剪贴板未写入。可合并复制原文。";
     case "busy": return "未执行合并复制：当前操作繁忙，请稍后手动重试。";
     case "timeout": return "未执行合并复制：请求在写入前已到期。";
     case "permission_unknown": return "未执行合并复制：宿主未允许当前面板会话复制。";
@@ -744,26 +745,30 @@ export function createHistoryModel(bridge: DesktopBridge, library?: {
     return [lifetime, "merge", mergeRevision, mergeItems.map(item => item.id).join(",")].join(":");
   }
 
-  function canCopyMergedText() {
+  function canCopyMergedText(original = false) {
     const { mergeItems, status } = store.getState();
-    return active && ready && bridge.available && !!bridge.copyMergedText && !copyPending &&
+    const write = original ? bridge.copyMergedOriginalText : bridge.copyMergedText;
+    return active && ready && bridge.available && !!write && !copyPending &&
       mergeItems.length >= MIN_MERGE_CLIP_IDS && mergeItems.length <= MAX_MERGE_CLIP_IDS &&
       status?.services.storage === "ready" && status.state !== "stopping";
   }
 
-  async function copyMergedText() {
-    if (!bridge.copyMergedText || !canCopyMergedText()) return;
+  async function copyMergedText(original = false) {
+    const write = original ? bridge.copyMergedOriginalText : bridge.copyMergedText;
+    if (!write || !canCopyMergedText(original)) return;
     const token = lifetime, sequence = ++copyRequest;
     const request = { request_id: `copy-${sequence}`, clip_ids: store.getState().mergeItems.map(item => item.id) };
     copyPending = true;
-    store.setState({ copyBusy: "merged", mergeCopyMessage: null, mergeMissingClipId: null });
+    store.setState({ copyBusy: original ? "merged-original" : "merged", mergeCopyMessage: null, mergeMissingClipId: null });
     let message = uncertainMergedCopy;
     let mayHaveWritten = true;
     let missingClipId: string | null = null;
     try {
-      const result = parseCopyMergedTextResult(await bridge.copyMergedText(request.request_id, [...request.clip_ids]), request);
+      const result = parseCopyMergedTextResult(await write.call(bridge, request.request_id, [...request.clip_ids]), request);
       if (result.ok) {
-        message = mergedCopyMessage(result.value);
+        message = original && result.value.outcome === "copied"
+          ? "已合并复制 " + result.value.clip_ids.length + " 条原文，可手动粘贴。"
+          : mergedCopyMessage(result.value);
         mayHaveWritten = result.value.outcome !== "not_written";
         missingClipId = result.value.missing_clip_id;
       }
@@ -782,17 +787,17 @@ export function createHistoryModel(bridge: DesktopBridge, library?: {
     }
   }
 
-  async function copy(format: "text" | "png"): Promise<boolean> {
+  async function copy(format: "text" | "png", original = false): Promise<boolean> {
     const state = store.getState();
     const selected = state.summaries.find(item => item.id === state.selectedId);
-    const write = format === "png" ? bridge.copyPng : bridge.copyText;
+    const write = format === "png" ? bridge.copyPng : original ? bridge.copyOriginalText : bridge.copyText;
     if (!active || !ready || !bridge.available || !write || copyPending || state.loading || !state.status || state.status.state === "stopping" || state.status.services.storage !== "ready") return false;
     if (!selected?.format_names.includes(format === "png" ? "PNG" : "CF_UNICODETEXT")) return false;
     if (format === "png" && state.pngPreview?.phase !== "ready") return false;
     const token = lifetime, sel = selection, gen = generation;
     const request = { request_id: `copy-${++copyRequest}`, clip_id: selected.id };
     copyPending = true;
-    store.setState({ copyBusy: format, copyMessage: null });
+    store.setState({ copyBusy: original ? "text-original" : format, copyMessage: null });
     let copied = false;
     let mayHaveWritten = true;
     let message = "无法确认复制结果，剪贴板可能已变化。请自行检查；不会自动重试。";
@@ -802,14 +807,16 @@ export function createHistoryModel(bridge: DesktopBridge, library?: {
         const result = parsed.value;
         if (result.outcome === "copied") {
           copied = true;
-          message = format === "png" ? "图片已复制，可手动粘贴。" : "已复制，可手动粘贴。";
+          message = format === "png" ? "图片已复制，可手动粘贴。" : original ? "原文已复制，可手动粘贴。" : "已复制，可手动粘贴。";
         }
         if (result.outcome === "not_written") {
           mayHaveWritten = false;
           const reasons: Partial<Record<NonNullable<typeof result.reason>, string>> = {
             busy: "当前操作繁忙，请稍后手动重试。", not_found: "历史条目已不存在。", invalid_input: format === "png" ? "PNG 已损坏或超出复制限制。" : "此条目没有可复制的纯文本。", timeout: "请求在写入前已到期。", permission_unknown: "宿主未允许复制。", storage_unavailable: "历史存储不可用。",
           };
-          message = `未执行复制：${(result.reason && reasons[result.reason]) || "无法开始复制，请稍后手动重试。"}`;
+          if (result.reason === "cleaning_failed") {
+            message = "自动清洗失败，剪贴板未写入。可复制原文。";
+          } else message = `未执行复制：${(result.reason && reasons[result.reason]) || "无法开始复制，请稍后手动重试。"}`;
         }
       }
     } catch { /* Once dispatched, transport failure is uncertain; never replay. */ }
@@ -836,5 +843,5 @@ export function createHistoryModel(bridge: DesktopBridge, library?: {
     });
   }
   function copyIdentity() { return `${lifetime}:${generation}:${selection}`; }
-  return { store, start, refresh, refreshAfterRemoval, more, toggle, setEnabled, setQuery, beginTagChange, setFilters, setFavoritesOnly, setFavorite, selectClip, retryPreview, retryPng, morePreview, copyText: () => copy("text"), copyPng: () => copy("png"), copyIdentity, toggleMergeItem, removeMergeItem, moveMergeItem, clearMergeItems, canCopyMergedText, copyMergedText, mergeIdentity, measurementReceipt, acknowledgeMeasurement, cancelSearchTiming, confirmComposition, finishSearchTiming };
+  return { store, start, refresh, refreshAfterRemoval, more, toggle, setEnabled, setQuery, beginTagChange, setFilters, setFavoritesOnly, setFavorite, selectClip, retryPreview, retryPng, morePreview, copyText: () => copy("text"), copyOriginalText: () => copy("text", true), copyPng: () => copy("png"), copyIdentity, toggleMergeItem, removeMergeItem, moveMergeItem, clearMergeItems, canCopyMergedText, copyMergedText, mergeIdentity, measurementReceipt, acknowledgeMeasurement, cancelSearchTiming, confirmComposition, finishSearchTiming };
 }

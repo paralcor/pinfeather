@@ -1,7 +1,8 @@
 //! Manual history transformations. Never read the clipboard or evaluate markup.
 use crate::contracts::{ContractError, ContractResult, MAX_TEXT_FORMAT_BYTES};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Rule {
     PlainText,
@@ -29,6 +30,14 @@ fn check_text(text: &str) -> ContractResult<()> {
 }
 
 pub(crate) fn transform(text: &str, rules: &[Rule]) -> ContractResult<String> {
+    transform_inner(text, rules, None)
+}
+
+pub(crate) fn transform_before(text: &str, rules: &[Rule], deadline: Instant) -> ContractResult<String> {
+    transform_inner(text, rules, Some(deadline))
+}
+
+fn transform_inner(text: &str, rules: &[Rule], deadline: Option<Instant>) -> ContractResult<String> {
     use Rule::*;
     if rules.is_empty()
         || rules.len() > 5
@@ -43,7 +52,7 @@ pub(crate) fn transform(text: &str, rules: &[Rule]) -> ContractResult<String> {
     check_text(text)?;
     // The checkbox order, never the order of user clicks, defines the transformation.
     let mut result = if rules.contains(&HtmlToText) {
-        html_text(text)?
+        html_text(text, deadline)?
     } else {
         text.to_owned()
     };
@@ -182,7 +191,7 @@ fn append_link(out: &mut String, link: &str) {
     out.push_str(fragment);
 }
 
-fn html_text(text: &str) -> ContractResult<String> {
+fn html_text(text: &str, deadline: Option<Instant>) -> ContractResult<String> {
     use html5ever::tendril::StrTendril;
     use html5ever::tokenizer::{
         states::RawKind, BufferQueue, CharacterTokens, StartTag, TagToken, Token, TokenSink,
@@ -279,10 +288,11 @@ fn html_text(text: &str) -> ContractResult<String> {
     // even when one malformed tag holds thousands of attributes.
     let parser = Tokenizer::new(Extract::default(), Default::default());
     let queue = BufferQueue::default();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let html_deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = deadline.map_or(html_deadline, |outer| outer.min(html_deadline));
     let mut remaining = text;
     while !remaining.is_empty() {
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(ContractError::new(
                 crate::contracts::ErrorCode::Timeout,
                 "HTML conversion timed out",

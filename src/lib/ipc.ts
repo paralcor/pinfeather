@@ -39,7 +39,8 @@ export type ErrorCode =
   | "injection_failed"
   | "timeout"
   | "protocol_error"
-  | "cleanup_failed";
+  | "cleanup_failed"
+  | "cleaning_failed";
 
 export const ERROR_CODES: readonly ErrorCode[] = [
   "invalid_input",
@@ -56,6 +57,7 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   "timeout",
   "protocol_error",
   "cleanup_failed",
+  "cleaning_failed",
 ];
 
 const RETRYABLE: ReadonlySet<ErrorCode> = new Set(["busy", "timeout", "storage_unavailable"]);

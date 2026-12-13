@@ -1,6 +1,6 @@
 type KeyIdentity = { key: string; code?: string; keyCode?: number; isComposing?: boolean; repeat?: boolean; ctrlKey?: boolean; altKey?: boolean; metaKey?: boolean; shiftKey?: boolean };
 type CompositionQuery = { value: string; start: number; end: number };
-export const mergeActions = ["copy-merged", "toggle-merge", "merge-remove", "merge-up", "merge-down", "merge-clear"] as const;
+export const mergeActions = ["copy-merged", "copy-merged-original", "toggle-merge", "merge-remove", "merge-up", "merge-down", "merge-clear"] as const;
 type MergeAction = typeof mergeActions[number];
 export function isMergeAction(value: string | null | undefined): value is MergeAction {
   return mergeActions.some(action => action === value);
@@ -13,7 +13,7 @@ export function panelChord(event: KeyIdentity): Chord | null {
   if (event.key.toLowerCase() === "d") return "star";
   return /^[1-9]$/.test(event.key) ? "number" : null;
 }
-export type PanelAction = Chord | "row" | "copy" | "copy-png" | "favorite" | "paste" | "hide" | MergeAction;
+export type PanelAction = Chord | "row" | "copy" | "copy-original" | "copy-png" | "favorite" | "paste" | "hide" | MergeAction;
 export type PanelIntent = { action: PanelAction; target: EventTarget; context: string; clipId?: string };
 type Pointer = { button: number; pointerId: number; isPrimary?: boolean };
 type HeldKey = "key" | "ime-confirmation" | "ended-confirmation";

@@ -91,8 +91,10 @@ export interface DesktopBridge {
   getText(requestId: string, clipId: string, offset: number): Promise<GetClipTextResult>;
   getPngPreview?(requestId: string, clipId: string): Promise<PngPreview>;
   copyText?(requestId: string, clipId: string): Promise<CopyClipTextResult>;
+  copyOriginalText?(requestId: string, clipId: string): Promise<CopyClipTextResult>;
   copyPng?(requestId: string, clipId: string): Promise<CopyClipTextResult>;
   copyMergedText?(requestId: string, clipIds: string[]): Promise<CopyMergedTextResult>;
+  copyMergedOriginalText?(requestId: string, clipIds: string[]): Promise<CopyMergedTextResult>;
   setFavorite?(requestId: string, clipId: string, favorited: boolean): Promise<SetFavoriteResult>;
   subscribeFavorite?(callback: (change: FavoriteChange) => void): Promise<() => void>;
   setEnabled(enabled: boolean): Promise<StatusResult>;
@@ -152,8 +154,10 @@ export const nativePanelControl: ManualPanelControl = {
         return reply.name;
       },
       copyText: (requestId, clipId) => copyFromPanel("copy_manual_panel_text", session, requestId, clipId),
+      copyOriginalText: (requestId, clipId) => copyFromPanel("copy_manual_panel_original_text", session, requestId, clipId),
       copyPng: (requestId, clipId) => copyFromPanel("copy_manual_panel_png", session, requestId, clipId),
-      copyMergedText: (requestId, clipIds) => copyMergedFromPanel(session, requestId, clipIds),
+      copyMergedText: (requestId, clipIds) => copyMergedFromPanel("copy_manual_panel_merged_text", session, requestId, clipIds),
+      copyMergedOriginalText: (requestId, clipIds) => copyMergedFromPanel("copy_manual_panel_merged_original_text", session, requestId, clipIds),
     };
   },
 };
@@ -168,8 +172,11 @@ function checked<T>(result: ContractResult<T>): T {
   if (!result.ok) throw new Error("无法读取宿主数据，请重试。");
   return result.value;
 }
+type SinglePanelCopyCommand = "copy_manual_panel_text" | "copy_manual_panel_original_text" | "copy_manual_panel_png";
+type MergedPanelCopyCommand = "copy_manual_panel_merged_text" | "copy_manual_panel_merged_original_text";
+
 async function copyFromPanel(
-  command: "copy_manual_panel_text" | "copy_manual_panel_png", session: string, requestId: string, clipId: string,
+  command: SinglePanelCopyCommand, session: string, requestId: string, clipId: string,
 ): Promise<CopyClipTextResult> {
   const request = checked(parseCopyClipTextRequest({ request_id: requestId, clip_id: clipId }));
   const envelope = checked(parseManualPanelCopyRequest({ session_id: session, request }));
@@ -179,17 +186,19 @@ async function copyFromPanel(
   });
 }
 
-async function copyMergedFromPanel(session: string, requestId: string, clipIds: string[]): Promise<CopyMergedTextResult> {
+async function copyMergedFromPanel(
+  command: MergedPanelCopyCommand, session: string, requestId: string, clipIds: string[],
+): Promise<CopyMergedTextResult> {
   const request = checked(parseCopyMergedTextRequest({ request_id: requestId, clip_ids: clipIds }));
   const envelope = { ...checked(parseManualPanelSessionRequest({ session_id: session })), request };
-  return copyWithPanelPermit("copy_manual_panel_merged_text", envelope, value => parseCopyMergedTextResult(value, request), {
+  return copyWithPanelPermit(command, envelope, value => parseCopyMergedTextResult(value, request), {
     busy: { ...request, outcome: "not_written", reason: "busy", missing_clip_id: null },
     unknown: { ...request, outcome: "unknown", reason: "protocol_error", missing_clip_id: null },
   });
 }
 
 async function copyWithPanelPermit<T>(
-  command: "copy_manual_panel_text" | "copy_manual_panel_png" | "copy_manual_panel_merged_text",
+  command: SinglePanelCopyCommand | MergedPanelCopyCommand,
   envelope: { session_id: string; request: { request_id: string } },
   parse: (value: unknown) => ContractResult<T>,
   fallback: { busy: T; unknown: T },
@@ -208,7 +217,7 @@ async function copyWithPanelPermit<T>(
 }
 
 async function copyFromMain(
-  command: "copy_clip_text" | "copy_clip_png", requestId: string, clipId: string,
+  command: "copy_clip_text" | "copy_clip_original_text" | "copy_clip_png", requestId: string, clipId: string,
 ): Promise<CopyClipTextResult> {
   const parsed = parseCopyClipTextRequest({ request_id: requestId, clip_id: clipId });
   if (!parsed.ok) throw new Error("invalid copy request");
@@ -282,6 +291,7 @@ export const nativeBridge: DesktopBridge = {
   },
   async setEnabled(enabled) { return checked(parseStatusResult(await invoke("set_capture_enabled", { request: { enabled } }))); },
   copyText: (requestId, clipId) => copyFromMain("copy_clip_text", requestId, clipId),
+  copyOriginalText: (requestId, clipId) => copyFromMain("copy_clip_original_text", requestId, clipId),
   copyPng: (requestId, clipId) => copyFromMain("copy_clip_png", requestId, clipId),
   async subscribe(name, callback) { return listen(name, event => { if (parseRevisionEvent(event.payload, "revision").ok) callback(); }); },
 };

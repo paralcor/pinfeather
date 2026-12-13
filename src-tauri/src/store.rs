@@ -91,6 +91,7 @@ pub struct StoredClip {
 
 #[derive(Debug)]
 pub enum MergedTextError {
+    Transform(ContractError),
     NotFound(i64),
     InvalidInput,
     Storage(ContractError),
@@ -208,6 +209,12 @@ fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<Sche
         return Err(unavailable());
     }
     Ok(state)
+}
+
+pub(crate) struct AutomaticCleaningMetadata {
+    pub(crate) source: Option<String>,
+    pub(crate) has_html: bool,
+    pub(crate) html: Option<Vec<u8>>,
 }
 
 struct CheckedText<'a> {
@@ -767,7 +774,34 @@ impl Store {
     }
 
     pub fn get_merged_utf16_text(&self, clip_ids: &[i64]) -> Result<Vec<u8>, MergedTextError> {
-        use MergedTextError::{InvalidInput, NotFound, Storage};
+        self.get_merged_utf16_text_with(clip_ids, |_, _| Ok(None))
+    }
+
+    pub(crate) fn get_automatic_cleaning_metadata(
+        &self, id: i64, include_html: bool,
+    ) -> ContractResult<AutomaticCleaningMetadata> {
+        let sql = format!(
+            "SELECT CASE WHEN c.source_confidence='owner' THEN c.source_process END,
+                    h.clip_id IS NOT NULL,
+                    CASE WHEN ?2 AND length(h.data) <= {MAX_TEXT_FORMAT_BYTES} THEN h.data END
+             FROM clips c LEFT JOIN payloads h ON h.clip_id=c.id AND h.format_name='HTML Format'
+             WHERE c.id=?1"
+        );
+        self.conn.query_row(&sql, params![id, include_html], |row| {
+            Ok(AutomaticCleaningMetadata {
+                source: row.get(0)?,
+                has_html: row.get(1)?,
+                html: row.get(2)?,
+            })
+        }).map_err(sql_error)
+    }
+
+    pub(crate) fn get_merged_utf16_text_with(
+        &self,
+        clip_ids: &[i64],
+        mut transform: impl FnMut(i64, &str) -> ContractResult<Option<String>>,
+    ) -> Result<Vec<u8>, MergedTextError> {
+        use MergedTextError::{InvalidInput, NotFound, Storage, Transform};
         const SEPARATOR: [u8; 8] = [b'\r', 0, b'\n', 0, b'\r', 0, b'\n', 0];
         if !(MIN_MERGE_CLIP_IDS..=MAX_MERGE_CLIP_IDS).contains(&clip_ids.len()) {
             return Err(InvalidInput);
@@ -776,17 +810,28 @@ impl Store {
         let tx = self.conn.unchecked_transaction().map_err(sql)?;
         let mut parts = Vec::with_capacity(clip_ids.len());
         let mut total = (clip_ids.len() - 1) * SEPARATOR.len() + 2;
+        let mut changed = false;
         {
             let mut statement = text_statement(&tx, true).map_err(Storage)?;
             for &id in clip_ids {
                 let mut rows = statement.query([id]).map_err(sql)?;
                 let row = rows.next().map_err(sql)?.ok_or(NotFound(id))?;
                 let part = checked_row(row).map_err(|_| InvalidInput)?.ok_or(InvalidInput)?;
-                total += part.utf16.len();
+                let transformed = transform(id, part.text).map_err(Transform)?;
+                changed |= transformed.is_some();
+                let body = match transformed {
+                    Some(text) => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                    None => part.utf16.to_vec(),
+                };
+                total += body.len();
                 if total > MAX_TEXT_FORMAT_BYTES {
-                    return Err(InvalidInput);
+                    return Err(if changed {
+                        Transform(ContractError::new(ErrorCode::CleaningFailed, "cleaned merge exceeds clipboard limit"))
+                    } else {
+                        InvalidInput
+                    });
                 }
-                parts.push(part.utf16.to_vec());
+                parts.push(body);
             }
         }
         tx.commit().map_err(sql)?;

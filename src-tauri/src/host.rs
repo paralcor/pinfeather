@@ -19,12 +19,15 @@ pub(crate) mod materials;
 pub(crate) mod daily;
 #[path="cleaning.rs"]
 pub(crate) mod cleaning;
+#[path="automatic_cleaning.rs"]
+pub(crate) mod automatic_cleaning;
 #[path="dynamic_template.rs"]
 pub(crate) mod dynamic;
 use crate::store::search::Filters;
 enum CopySource {
     Single(i64, WriteFormat),
-    MergedText(Vec<i64>),
+    ReuseText(i64),
+    MergedText(Vec<i64>, bool),
     Material {
         data: Vec<u8>,
         policy_epoch: Option<i64>,
@@ -56,7 +59,7 @@ impl From<MergedTextError> for CopyFailure {
                 ..ContractError::new(ErrorCode::NotFound, "clip not found").into()
             },
             MergedTextError::InvalidInput => ContractError::invalid_input("invalid merged clipboard text").into(),
-            MergedTextError::Storage(error) => error.into(),
+            MergedTextError::Storage(error) | MergedTextError::Transform(error) => error.into(),
         }
     }
 }
@@ -114,6 +117,7 @@ pub struct SharedRuntime {
     cleanup_errors:Mutex<Vec<String>>,
     settings_file:Mutex<Option<crate::config::SettingsFile>>,
     startup_capture: Mutex<StartupCapture>,
+    automatic_cleaning: Mutex<automatic_cleaning::Config>,
     // Serializes writes and records the latest manual choice already resolved by a writer.
     startup_capture_writer: Mutex<u64>,
     manual_capture_sequence: AtomicU64,
@@ -480,6 +484,7 @@ impl HostRuntime {
             cleanup_errors:Mutex::new(Vec::new()),
             settings_file:Mutex::new(None),
             startup_capture:Mutex::new(StartupCapture::without_file(start_paused)),
+            automatic_cleaning: Mutex::default(),
             startup_capture_writer:Mutex::new(0),
             manual_capture_sequence:AtomicU64::new(0),
             #[cfg(all(test,feature="test-fixtures"))]test_cleanup_attempt:Mutex::new(None),
@@ -500,6 +505,8 @@ impl HostRuntime {
             let settings_path=match &target{Target::File(path)=>Some(path.with_file_name("settings.json")),#[cfg(feature="test-fixtures")]Target::Manual{path,..}=>Some(path.with_file_name("settings.json")),#[cfg(feature="test-fixtures")]Target::Memory=>None};
             let preference_dir = settings_path.as_deref().and_then(Path::parent);
             let startup = StartupCapture::load(preference_dir, start_paused, &read_preference);
+            *storage_shared.automatic_cleaning.lock().unwrap_or_else(|e| e.into_inner()) =
+                automatic_cleaning::Config::load(preference_dir);
             if let Some(path)=settings_path {
                 let(file,loaded)=crate::config::SettingsFile::load(path);
                 let mut state=storage_shared.state.lock().unwrap_or_else(|e|e.into_inner());
@@ -878,16 +885,26 @@ impl HostRuntime {
     fn copy_with_budget(&self,id:i64,format:WriteFormat,deadline:Instant,wait:Duration)->WriteReply{
         wait_for_copy(self.queue_copy(CopySource::Single(id, format), deadline)?, wait)
     }
-    pub fn copy_clip_text(&self,request:CopyClipTextRequest)->ContractResult<CopyClipTextResult>{
-        self.copy_clip(request, WriteFormat::Text)
+    pub fn copy_clip_text(&self, request: CopyClipTextRequest) -> ContractResult<CopyClipTextResult> {
+        let request = parse_copy_clip_text_request(&serde_json::json!({
+            "request_id": request.request_id, "clip_id": request.clip_id,
+        }))?;
+        let deadline = Instant::now() + COPY_BUDGET;
+        let result = self.queue_copy(CopySource::ReuseText(positive_id_as_i64(&request.clip_id)), deadline)
+            .and_then(|reply| wait_for_copy(reply, COPY_BUDGET));
+        Ok(copy_result(&request, result))
     }
     pub(crate) fn copy_clip(&self,request:CopyClipTextRequest,format:WriteFormat)->ContractResult<CopyClipTextResult>{
         let request=parse_copy_clip_text_request(&serde_json::json!({"request_id":request.request_id,"clip_id":request.clip_id}))?;
         let result=self.copy_with_budget(positive_id_as_i64(&request.clip_id),format,Instant::now()+Duration::from_secs(3),Duration::from_secs(3));
         Ok(copy_result(&request,result))
     }
-    pub fn copy_panel_text(&self,panel:&crate::manual_panel::PanelSessions,session:&str,request:CopyClipTextRequest)->ContractResult<CopyClipTextResult>{
-        self.copy_panel(panel, session, request, WriteFormat::Text)
+    pub fn copy_panel_text(&self, panel: &crate::manual_panel::PanelSessions, session: &str, request: CopyClipTextRequest) -> ContractResult<CopyClipTextResult> {
+        let request = parse_copy_clip_text_request(&serde_json::json!({
+            "request_id": request.request_id, "clip_id": request.clip_id,
+        }))?;
+        let source = CopySource::ReuseText(positive_id_as_i64(&request.clip_id));
+        Ok(copy_result(&request, self.copy_panel_source(panel, session, source)))
     }
     pub(crate) fn copy_panel(&self,panel:&crate::manual_panel::PanelSessions,session:&str,request:CopyClipTextRequest,format:WriteFormat)->ContractResult<CopyClipTextResult>{
         let request=parse_copy_clip_text_request(&serde_json::json!({"request_id":request.request_id,"clip_id":request.clip_id}))?;
@@ -898,11 +915,18 @@ impl HostRuntime {
     pub(crate) fn copy_panel_merged_text(
         &self, panel: &crate::manual_panel::PanelSessions, session: &str, request: CopyMergedTextRequest,
     ) -> ContractResult<CopyMergedTextResult> {
+        self.copy_panel_merged_text_with_policy(panel, session, request, true)
+    }
+
+    pub(crate) fn copy_panel_merged_text_with_policy(
+        &self, panel: &crate::manual_panel::PanelSessions, session: &str, request: CopyMergedTextRequest,
+        clean: bool,
+    ) -> ContractResult<CopyMergedTextResult> {
         let request = parse_copy_merged_text_request(&serde_json::json!({
             "request_id": request.request_id, "clip_ids": request.clip_ids,
         }))?;
         let ids = request.clip_ids.iter().map(|id| positive_id_as_i64(id)).collect();
-        let result = self.copy_panel_source(panel, session, CopySource::MergedText(ids));
+        let result = self.copy_panel_source(panel, session, CopySource::MergedText(ids, clean));
         Ok(match result {
             Ok(_) => CopyMergedTextResult::new(request, CopyOutcome::Copied, None, None),
             Err(failure) => CopyMergedTextResult::new(request, failure.outcome(), Some(failure.error.code),
@@ -1126,13 +1150,23 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySo
         _ => None,
     };
     let (format, data) = match source {
-        CopySource::Single(id, WriteFormat::Text) => {
+        CopySource::Single(id, WriteFormat::Text) | CopySource::ReuseText(id) => {
             let clip = store.get(id)?.ok_or_else(|| ContractError::new(ErrorCode::NotFound, "clip not found"))?;
             let text = clip.snapshot.payloads.into_iter().find(|payload| payload.format_name == "CF_UNICODETEXT")
                 .ok_or_else(|| ContractError::invalid_input("clip has no Unicode text"))?;
             crate::clipboard::capture::validate_payloads(std::slice::from_ref(&text))
                 .map_err(|_| ContractError::invalid_input("invalid clipboard text"))?;
-            (PreparedFormat::Text, text.data)
+            let data = if matches!(source, CopySource::ReuseText(_)) {
+                let body = clip.text_full.as_deref().ok_or_else(|| ContractError::invalid_input("clip has no Unicode text"))?;
+                let cleaned = match shared.cleaning_policy()? {
+                    Some(rules) => rules.reuse(store, id, body, deadline)?,
+                    None => None,
+                };
+                cleaned.map_or(text.data, |clean| automatic_cleaning::encode(&clean))
+            } else {
+                text.data
+            };
+            (PreparedFormat::Text, data)
         }
         CopySource::Single(id, WriteFormat::Png) => {
             let data = store.get_png(id)?;
@@ -1140,11 +1174,18 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySo
             (PreparedFormat::Png { dib }, data)
         }
         CopySource::Material { data, .. } => (PreparedFormat::Text, data),
-        CopySource::MergedText(ids) => {
+        CopySource::MergedText(ids, clean) => {
             if shared.state.lock().unwrap_or_else(|e| e.into_inner()).storage_failed {
                 return Err(unavailable().into());
             }
-            (PreparedFormat::Text, store.get_merged_utf16_text(&ids)?)
+            let policy = if clean { shared.cleaning_policy()? } else { None };
+            let data = match policy {
+                Some(rules) => store.get_merged_utf16_text_with(&ids, |id, text| {
+                    rules.reuse(store, id, text, deadline)
+                })?,
+                None => store.get_merged_utf16_text(&ids)?,
+            };
+            (PreparedFormat::Text, data)
         }
     };
     before_write()?;
@@ -1324,7 +1365,7 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
         for _ in 0..4 {match queries.try_recv(){
             Ok(Query::AutoCopy(id,baseline,cancel,permit,reply))=>{
                 use crate::auto_paste::ClipboardFact;
-                let(result,receipt)=execute_copy_checked(shared,store,CopySource::Single(id, WriteFormat::Text),cancel.deadline(),Some((baseline,cancel)));
+                let(result,receipt)=execute_copy_checked(shared,store,CopySource::ReuseText(id),cancel.deadline(),Some((baseline,cancel)));
                 let result=match result{Ok(_)=>receipt.ok_or(ClipboardFact::Unknown),Err(f)=>Err(if f.error.code==ErrorCode::ClipboardChanged{ClipboardFact::Changed}else if f.may_have_written{ClipboardFact::Unknown}else{ClipboardFact::NotWritten})};
                 drop(permit);let _=reply.send(result);shared.wake.notify_all();
             }
@@ -1359,7 +1400,18 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
             Ok(Query::Text(request,reply))=>{let _=reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s|s.get_clip_text(&request)));}
             Ok(Query::EditorText(id, cancel, reply)) => {
                 let result = if cancel.valid() {
-                    store.as_ref().ok_or_else(unavailable).and_then(|s| s.editor_paste_text(id))
+                    (|| {
+                        let store = store.as_ref().ok_or_else(unavailable)?;
+                        let original = store.editor_paste_text(id)?;
+                        let cleaned = match shared.cleaning_policy()? {
+                            Some(rules) => rules.reuse(store, id, &original, cancel.deadline())?,
+                            None => None,
+                        };
+                        if !cancel.valid() {
+                            return Err(ContractError::new(ErrorCode::TargetChanged, "editor paste no longer active"));
+                        }
+                        Ok(cleaned.unwrap_or(original))
+                    })()
                 } else {
                     Err(ContractError::new(ErrorCode::TargetChanged, "editor paste no longer active"))
                 };

@@ -46,6 +46,7 @@ pub enum ErrorCode {
     Timeout,
     ProtocolError,
     CleanupFailed,
+    CleaningFailed,
 }
 
 impl ErrorCode {
@@ -65,6 +66,7 @@ impl ErrorCode {
             ErrorCode::Timeout => "timeout",
             ErrorCode::ProtocolError => "protocol_error",
             ErrorCode::CleanupFailed => "cleanup_failed",
+            ErrorCode::CleaningFailed => "cleaning_failed",
         }
     }
 
@@ -84,6 +86,7 @@ impl ErrorCode {
             "timeout" => ErrorCode::Timeout,
             "protocol_error" => ErrorCode::ProtocolError,
             "cleanup_failed" => ErrorCode::CleanupFailed,
+            "cleaning_failed" => ErrorCode::CleaningFailed,
             _ => return None,
         })
     }
