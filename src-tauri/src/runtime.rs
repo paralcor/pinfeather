@@ -27,7 +27,8 @@ impl CloseControl {
     }
 }
 
-use crate::contracts::windows_path_equal;
+use crate::contracts::{windows_path_equal, ContractError, ContractResult, ErrorCode,
+    MAX_HISTORY_ITEMS, MAX_HISTORY_PAYLOAD_BYTES};
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Admission {UserPaused,Active,Overloaded,Failed,Stopped}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -54,6 +55,7 @@ pub struct QueuedSnapshot {
 pub struct CaptureState {
     pub admission:Admission,pub counters:Counters,pub epoch:i64,pub notice:Option<Notice>,
     pub user_enabled:bool,pub history:crate::contracts::HistoryUsage,pub storage_inflight:(usize,u64),
+    incoming_history_bytes: Option<u64>,
     pub(crate) retention_enabled:bool,
     pub(crate) double_copy_enabled:bool,
     pub(crate) previous_copy:Option<crate::host::daily::Candidate>,
@@ -72,6 +74,7 @@ pub struct CaptureState {
     pub(crate) device_epoch: u64,
     pub(crate) prepared_device: Option<String>,
     pub(crate) active_device: Option<(String, u64)>,
+    draining_device: Option<(String, u64)>,
     latest_manual_capture: u64,
     last_application_skip:Option<ApplicationSkip>,
     instance:String,next:u64,pending:VecDeque<CaptureTicket>,last:Option<(u32,String)>,
@@ -80,7 +83,7 @@ pub struct CaptureState {
 impl CaptureState {
     pub fn new(instance:&str)->Self{
         assert!(!instance.is_empty()&&instance.len()<=40&&instance.bytes().all(|b|b.is_ascii_graphic()));
-        Self{admission:Admission::UserPaused,counters:Counters::default(),epoch:0,notice:None,user_enabled:false,history:crate::contracts::HistoryUsage{items:0,payload_bytes:0,favorites:0},storage_inflight:(0,0),retention_enabled:false,double_copy_enabled:false,previous_copy:None,storage_ready:false,storage_failed:false,storage_retry:false,listener_ready:false,worker_service:"not_started".into(),stopping:false,revision:0,history_revision:0,origins:crate::clipboard::origin::OriginRegistry::new(uuid::Uuid::parse_str(instance).unwrap_or_else(|_|uuid::Uuid::new_v4()).into_bytes(),0),internal_ignored:0,restart_worker:false,settings_saving:false,settings_blocked:false,settings_error:None,settings_known:false,settings_hotkey:None,active_hotkey:None,hotkey_error:None,hotkey_stopping:false,automatic_cleaning_saving:false,startup_capture_writes:Default::default(),device_epoch:0,prepared_device:None,active_device:None,latest_manual_capture:0,last_application_skip:None,instance:instance.into(),next:0,pending:VecDeque::new(),last:None,in_flight:None,queue:VecDeque::new(),bytes:0,exclusions:vec![],acquired:None}
+        Self{admission:Admission::UserPaused,counters:Counters::default(),epoch:0,notice:None,user_enabled:false,history:crate::contracts::HistoryUsage{items:0,payload_bytes:0,favorites:0},storage_inflight:(0,0),incoming_history_bytes:None,retention_enabled:false,double_copy_enabled:false,previous_copy:None,storage_ready:false,storage_failed:false,storage_retry:false,listener_ready:false,worker_service:"not_started".into(),stopping:false,revision:0,history_revision:0,origins:crate::clipboard::origin::OriginRegistry::new(uuid::Uuid::parse_str(instance).unwrap_or_else(|_|uuid::Uuid::new_v4()).into_bytes(),0),internal_ignored:0,restart_worker:false,settings_saving:false,settings_blocked:false,settings_error:None,settings_known:false,settings_hotkey:None,active_hotkey:None,hotkey_error:None,hotkey_stopping:false,automatic_cleaning_saving:false,startup_capture_writes:Default::default(),device_epoch:0,prepared_device:None,active_device:None,draining_device:None,latest_manual_capture:0,last_application_skip:None,instance:instance.into(),next:0,pending:VecDeque::new(),last:None,in_flight:None,queue:VecDeque::new(),bytes:0,exclusions:vec![],acquired:None}
     }
     pub(crate) fn accept_manual_capture(&mut self, sequence: u64) -> bool {
         if sequence <= self.latest_manual_capture { return false; }
@@ -149,7 +152,8 @@ impl CaptureState {
         self.active_device = Some((pair, self.next));
     }
     pub(crate) fn transfer_destination(&self, ticket: &CaptureTicket) -> Option<&str> {
-        self.active_device.as_ref().filter(|(_, start)| ticket.notification > *start)
+        self.active_device.as_ref().or(self.draining_device.as_ref())
+            .filter(|(_, start)| ticket.notification > *start)
             .map(|(pair, _)| pair.as_str())
     }
     pub(crate) fn transfer_source_allowed(&self, source: Option<&str>) -> bool {
@@ -158,6 +162,29 @@ impl CaptureState {
     }
     pub fn notification_count(&self)->usize{self.pending.len()}
     pub fn queue_usage(&self)->(usize,u64){(self.queue.len()+self.storage_inflight.0,self.bytes+self.storage_inflight.1)}
+    // Include already admitted local captures, including a write that has left
+    // the queue. The caller supplies the candidate additions to that total.
+    fn history_fits(&self, items: u64, bytes: u64) -> bool {
+        let (queued_items, queued_bytes) = self.queue_usage();
+        (self.history.items as u64).saturating_add(queued_items as u64).saturating_add(items) <= MAX_HISTORY_ITEMS
+            && (self.history.payload_bytes as u64).saturating_add(queued_bytes).saturating_add(bytes)
+                <= MAX_HISTORY_PAYLOAD_BYTES
+    }
+
+    pub(crate) fn reserve_incoming_history(&mut self, bytes: u64) -> ContractResult<()> {
+        if self.incoming_history_bytes.is_some() {
+            return Err(ContractError::new(ErrorCode::Busy, "incoming history is already being stored"));
+        }
+        if !self.retention_enabled && !self.history_fits(1, bytes) {
+            return Err(ContractError::new(ErrorCode::CapacityExceeded, "history capacity reserved for local captures"));
+        }
+        self.incoming_history_bytes = Some(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn release_incoming_history(&mut self) {
+        self.incoming_history_bytes = None;
+    }
     pub(crate) fn last_application_skip(&self)->Option<ApplicationSkip>{self.last_application_skip}
     pub(crate) fn owner_allowed(&mut self,source:Option<&str>)->bool{
         let owner_path=source.and_then(|p|crate::contracts::normalize_windows_exe_path(p).ok());
@@ -211,8 +238,19 @@ impl CaptureState {
         }
         let bytes=response.payloads.iter().map(|p|p.data.len() as u64).sum::<u64>();
         let (reserved,reserved_bytes)=self.queue_usage();
-        if !self.retention_enabled && (self.history.items as u64+reserved as u64>=crate::contracts::MAX_HISTORY_ITEMS || (self.history.payload_bytes as u64).saturating_add(reserved_bytes).saturating_add(bytes)>crate::contracts::MAX_HISTORY_PAYLOAD_BYTES) {
-            self.counters.overloaded+=1;self.admission=Admission::Overloaded;self.notice=Some(Notice::HistoryCapacity);return;
+        if !self.retention_enabled {
+            if !self.history_fits(1, bytes) {
+                self.counters.overloaded += 1;
+                self.admission = Admission::Overloaded;
+                self.notice = Some(Notice::HistoryCapacity);
+                return;
+            }
+            if self.incoming_history_bytes.is_some_and(|incoming| !self.history_fits(2, incoming.saturating_add(bytes))) {
+                // A provisional claim may still roll back. Count this refusal
+                // without closing capture on later clipboard notifications.
+                self.counters.overloaded += 1;
+                return;
+            }
         }
         if reserved>=MAX_QUEUE_ITEMS as usize || reserved_bytes.saturating_add(bytes)>MAX_QUEUE_BYTES {
             self.counters.overloaded+=1;self.admission=Admission::Overloaded;self.notice=Some(Notice::SnapshotQueueFull);return;
@@ -233,7 +271,16 @@ impl CaptureState {
         if terminal&&!self.stopping{self.admission=Admission::Failed;self.notice=Some(Notice::WorkerFailed);}
     }
     pub fn stop(&mut self){self.set_enabled(false);self.admission=Admission::Stopped;}
-    pub fn stop_observing(&mut self){self.stopping=true;self.admission=Admission::Stopped;self.counters.cancelled+=self.pending.len() as u64;self.pending.clear();}
+    pub fn stop_observing(&mut self) {
+        // Closing turns off all socket work. Preserve just the original
+        // destination for accepted snapshots until their local commits drain.
+        // Paused/revoked pairs were already removed from active_device.
+        if !self.stopping { self.draining_device = self.active_device.take(); }
+        self.stopping = true;
+        self.admission = Admission::Stopped;
+        self.counters.cancelled += self.pending.len() as u64;
+        self.pending.clear();
+    }
 }
 
 /// Owns the listener and supervisor. E06 calls poll_capture on its background

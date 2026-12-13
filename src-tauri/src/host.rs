@@ -1091,9 +1091,9 @@ impl HostRuntime {
     #[cfg(feature="test-fixtures")]
     pub fn set_test_fault(&self,enabled:bool)->ContractResult<()> {let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::Fault(enabled,tx)).map_err(|_|unavailable())?;self.shared.wake.notify_all();rx.recv_timeout(Duration::from_secs(3)).map_err(|_|unavailable())?}
     pub fn begin_shutdown(&self,deadline:Instant){
+        {let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.closing.publish(deadline);state.stop_observing();}
         self.devices.begin_close();
         self.sharing.seal();
-        {let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.closing.publish(deadline);state.stop_observing();}
         self.shared.dynamic.clear();
         self.shared.revoke_copy_owner();
         self.shared.wake.notify_all();

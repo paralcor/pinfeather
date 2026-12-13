@@ -161,7 +161,6 @@ impl Mailbox for Local {
             self.sharing.revoke();
         }
         drop(guard);
-        if collection && changed { (self.shared.events)("library_received", 0); }
         result.map(|_| ()).map_err(storage_error)
     }
 
@@ -195,6 +194,16 @@ pub(super) fn on_storage(shared: &SharedRuntime, store: &mut Option<Store>, work
         Work::Stats(pair) => return db.device_queue(&pair).map(Reply::Stats),
         Work::Next(pair) => {
             active(&pair)?;
+            // The settings writer publishes under this gate. Never turn an
+            // unreadable or changing policy into a permissive empty list or
+            // into a permanent rejection that would remove the queue head.
+            let Ok(_policy) = shared.gate.try_lock() else { return Ok(Reply::Outgoing(None)); };
+            {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.settings_known || state.settings_blocked || state.settings_saving {
+                    return Ok(Reply::Outgoing(None));
+                }
+            }
             let next = db.next_transfer(&pair, |source| {
                 shared.state.lock().unwrap_or_else(|e| e.into_inner()).transfer_source_allowed(source)
             })?;
@@ -213,12 +222,47 @@ pub(super) fn on_storage(shared: &SharedRuntime, store: &mut Option<Store>, work
             active(&pair)?;
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
                 .as_millis().min(JS_SAFE_INTEGER_MAX as u128) as i64;
-            match db.receive_transfer(&pair, msg, now)? {
+            struct Reservation<'a> {
+                shared: &'a SharedRuntime,
+                held: bool,
+            }
+            impl Drop for Reservation<'_> {
+                fn drop(&mut self) {
+                    if self.held {
+                        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).release_incoming_history();
+                    }
+                }
+            }
+            let mut reservation = Reservation { shared, held: false };
+            match db.receive_transfer_with_history_admission(&pair, msg, now, |bytes| {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.closing.closing() || state.active_device.as_ref().is_none_or(|(id, _)| id != &pair) {
+                    return Err(changed());
+                }
+                if Instant::now() >= deadline {
+                    return Err(ContractError::new(ErrorCode::Timeout, "incoming history admission expired"));
+                }
+                state.reserve_incoming_history(bytes)?;
+                reservation.held = true;
+                drop(state);
+                #[cfg(all(test, feature = "test-fixtures"))]
+                tests::admission::history_admitted(shared);
+                Ok(())
+            })? {
                 Received::Duplicate => {}
-                Received::Collection => return Ok(Reply::Imported),
+                Received::Collection => {
+                    // A timeout at the caller may revoke grants conservatively,
+                    // but only a committed, non-duplicate import is an arrival.
+                    (shared.events)("library_received", 0);
+                    return Ok(Reply::Imported);
+                }
                 Received::History(ack) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.history = ack.usage;
+                    // Publish durable usage and retire the temporary charge as
+                    // one transition so capture can see neither a gap nor both.
+                    state.release_incoming_history();
+                    reservation.held = false;
                     state.history_revision += 1;
                     let revision = state.history_revision;
                     drop(state);
@@ -283,6 +327,10 @@ impl HostRuntime {
         let latest = service.status();
         if latest.ticket != connection.ticket { queue = None; }
         connection = latest;
+        if connection.paired && connection.error.is_none() {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.settings_known || state.settings_blocked { connection.error = Some("settings"); }
+        }
         Ok(Snapshot { connection, local_addresses: addresses::local(), queue })
     }
 

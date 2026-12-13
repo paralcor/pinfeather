@@ -221,7 +221,15 @@ impl Store {
         tx.commit().map_err(sql_error)
     }
 
+    #[cfg(test)]
     pub(crate) fn receive_transfer(&mut self, pair: &str, msg: Envelope, now: i64) -> ContractResult<Received> {
+        self.receive_transfer_with_history_admission(pair, msg, now, |_| Ok(()))
+    }
+
+    pub(crate) fn receive_transfer_with_history_admission(
+        &mut self, pair: &str, msg: Envelope, now: i64,
+        admit_history: impl FnOnce(u64) -> ContractResult<()>,
+    ) -> ContractResult<Received> {
         let seq = checked(msg.seq)?;
         if seq <= check_pair(&self.conn, pair)? { return Ok(Received::Duplicate); }
         let packet = wire::decode(&msg.body)?;
@@ -229,6 +237,9 @@ impl Store {
             // Replay protection is the transactional watermark, independent
             // of this local capture identity which persists after revocation.
             let item = wire::history(packet, uuid::Uuid::new_v4().to_string(), now)?;
+            // Replays and collections do not consume a history reservation.
+            let bytes = item.payloads.iter().map(|payload| payload.data.len() as u64).sum();
+            admit_history(bytes)?;
             let result = self.insert_with(&item, false, |tx, id| {
                 tx.execute("INSERT INTO lan_received VALUES(?1)", [id]).map_err(sql_error)?;
                 record_incoming(tx, pair, seq)

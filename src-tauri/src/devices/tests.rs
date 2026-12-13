@@ -7,6 +7,9 @@ use crate::{
 };
 use std::{net::TcpListener, sync::atomic::{AtomicUsize, Ordering}};
 
+#[path = "tests/admission.rs"]
+pub(super) mod admission;
+
 fn directory() -> PathBuf {
     let root = PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap());
     assert!(root.is_absolute());
@@ -200,4 +203,111 @@ fn two_sqlite_hosts_pair_over_loopback_resume_offline_delivery_and_never_touch_a
     assert_eq!(history(&b).len(), 3);
     close(a);
     close(b);
+}
+
+fn active_mailbox(rt: &HostRuntime) -> Arc<Local> {
+    let local = rt.mailbox();
+    local.bind(PEER).unwrap();
+    local.activate(PEER, true).unwrap();
+    local.publish(PEER).unwrap();
+    local
+}
+
+fn hold_next_commit(rt: &HostRuntime) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (enter, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(Some(resume));
+    *rt.shared.before_commit.lock().unwrap() = Some(Arc::new(move || {
+        if let Some(rx) = resume.lock().unwrap().take() {
+            enter.send(()).unwrap();
+            rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+    }));
+    (entered, release)
+}
+
+#[test]
+fn integration_blocked_settings_never_release_or_discard_the_previous_queue() {
+    let dir = directory();
+    let rt = open(&dir);
+    let local = active_mailbox(&rt);
+    capture(&rt, 1, "only send with a confirmed policy", true);
+    assert!(local.next(PEER).unwrap().is_some());
+    close(rt);
+
+    let settings = dir.join("settings.json");
+    std::fs::write(&settings, b"{").unwrap();
+    let restart = || {
+        let host = HostRuntime::for_test_file(dir.join("history.sqlite3"), Arc::new(|_, _| {})).unwrap();
+        let mail = host.mailbox();
+        mail.activate(PEER, true).unwrap();
+        mail.publish(PEER).unwrap();
+        (host, mail)
+    };
+    let (rt, local) = restart();
+    assert!(rt.settings().blocked);
+    let refused = local.next(PEER).unwrap().is_none();
+    let Reply::Stats(queue) = local.submit(Work::Stats(PEER.into())).unwrap() else { panic!() };
+    rt.shutdown(Duration::from_secs(4)).unwrap();
+    assert!(refused, "a corrupt policy released an existing capture");
+    assert_eq!((queue.clips, queue.skipped), (1, 0));
+
+    std::fs::write(&settings, br#"{"schema_version":1,"excluded_apps":["C:\\Private\\vault.exe"]}"#).unwrap();
+    let (rt, local) = restart();
+    assert!(!rt.settings().blocked);
+    // The capture has no verified owner, so a valid nonempty policy now excludes it.
+    assert!(local.next(PEER).unwrap().is_none());
+    let Reply::Stats(queue) = local.submit(Work::Stats(PEER.into())).unwrap() else { panic!() };
+    assert_eq!((queue.clips, queue.skipped), (0, 1));
+    rt.shutdown(Duration::from_secs(4)).unwrap();
+}
+
+#[test]
+fn integration_exit_drains_existing_local_captures_to_the_original_active_pair_only() {
+    for pause in [false, true] {
+        let dir = directory();
+        let rt = open(&dir);
+        let local = active_mailbox(&rt);
+        let (entered, release) = hold_next_commit(&rt);
+        rt.inject_response(1, response(1, "saving", true)).unwrap();
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        rt.inject_response(2, response(2, "admitted", true)).unwrap();
+        assert_eq!(rt.shared.state.lock().unwrap().queue_usage().0, 2);
+        if pause { local.suspend(); }
+        rt.begin_shutdown(Instant::now() + Duration::from_secs(5));
+        assert!(local.next(PEER).is_err());
+        release.send(()).unwrap();
+        close(rt);
+        let mut db = Store::open(&dir.join("history.sqlite3")).unwrap();
+        assert_eq!(db.usage().unwrap().items, 2);
+        assert_eq!(db.device_queue(PEER).unwrap().clips, if pause { 1 } else { 2 });
+        let first = db.next_transfer(PEER, |_| true).unwrap().unwrap();
+        db.acknowledge(PEER, first.seq).unwrap();
+        assert_eq!(db.next_transfer(PEER, |_| true).unwrap().is_none(), pause);
+    }
+}
+
+#[test]
+fn integration_expired_import_is_not_an_arrival_then_one_commit_emits_exactly_once() {
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    let events = arrivals.clone();
+    let rt = HostRuntime::for_test_file(directory().join("history.sqlite3"), Arc::new(move |event, _| {
+        if event == "library_received" { events.fetch_add(1, Ordering::SeqCst); }
+    })).unwrap();
+    rt.set_enabled(true).unwrap();
+    let local = active_mailbox(&rt);
+    let (entered, release) = hold_next_commit(&rt);
+    rt.inject_response(1, response(1, "hold storage", false)).unwrap();
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let message = || Envelope { seq: 1, body: b"PF1M\0\0\0\x01x\x01\x01\0\0\0\x01A".to_vec() };
+    let deferred = local.accept(PEER, message());
+    release.send(()).unwrap();
+    assert!(deferred.is_err());
+    assert!(rt.materials(LibraryRequest::Load).unwrap().collections.is_empty());
+    assert_eq!(arrivals.load(Ordering::SeqCst), 0, "a timed-out request is not a receipt");
+    local.accept(PEER, message()).unwrap();
+    local.accept(PEER, message()).unwrap();
+    assert_eq!(rt.materials(LibraryRequest::Load).unwrap().collections.len(), 1);
+    assert_eq!(arrivals.load(Ordering::SeqCst), 1);
+    rt.shutdown(Duration::from_secs(5)).unwrap();
 }
