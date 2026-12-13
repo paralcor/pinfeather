@@ -13,8 +13,8 @@ export function panelChord(event: KeyIdentity): Chord | null {
   if (event.key.toLowerCase() === "d") return "star";
   return /^[1-9]$/.test(event.key) ? "number" : null;
 }
-export type PanelAction = Chord | "row" | "copy" | "copy-original" | "copy-png" | "favorite" | "paste" | "hide" | MergeAction;
-export type PanelIntent = { action: PanelAction; target: EventTarget; context: string; clipId?: string };
+export type PanelAction = Chord | "row" | "preview-row" | "copy" | "copy-original" | "copy-png" | "favorite" | "paste" | "hide" | MergeAction;
+export type PanelIntent = { action: PanelAction; target: EventTarget; context: string; clipId?: string; results?: readonly unknown[] };
 type Pointer = { button: number; pointerId: number; isPrimary?: boolean };
 type HeldKey = "key" | "ime-confirmation" | "ended-confirmation";
 const modifiers = new Set(["Control", "Alt", "Shift", "Meta"]);
@@ -23,7 +23,8 @@ const isConfirmation = (event: KeyIdentity) => imeConfirmation.test(event.key) |
 const anonymousConfirmation = "ime:unknown-confirmation";
 const identity = (event: KeyIdentity) => event.code ? `code:${event.code}` : `key:${event.key}`;
 export const isImeKey = (event: KeyIdentity) => !!event.isComposing || event.key === "Process" || event.keyCode === 229;
-const same = (a: PanelIntent, b: PanelIntent | null) => !!b && a.action === b.action && a.target === b.target && a.context === b.context && a.clipId === b.clipId;
+const same = (a: PanelIntent, b: PanelIntent | null) => !!b && a.action === b.action && a.target === b.target &&
+  a.context === b.context && a.clipId === b.clipId && a.results === b.results;
 
 /** Receipts authorize one explicit operation, never native IME completion. */
 export class ManualPanelInput {

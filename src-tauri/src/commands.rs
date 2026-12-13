@@ -86,7 +86,7 @@ pub async fn apply_excluded_apps(window:tauri::WebviewWindow,runtime:tauri::Stat
 pub(crate) fn get_quick_panel_hotkey_state(
     window: tauri::WebviewWindow, runtime: tauri::State<'_, Arc<HostRuntime>>,
 ) -> ContractResult<HotkeySettingsSnapshot> {
-    authorize_main(&window)?;
+    authorize(&window)?;
     Ok(runtime.hotkey_settings())
 }
 
@@ -326,7 +326,10 @@ pub async fn ready_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'
         return tauri::async_runtime::spawn_blocking(move || panel.ready_native(session)).await.map_err(|_| join_failed())?;
     }
     if panel.sessions.auto_presentation(&session)?.is_none(){
-        return panel.sessions.ready_desktop(&session, &panel.window, &panel.auto_paste);
+        let panel = panel.inner().clone();
+        return tauri::async_runtime::spawn_blocking(move ||
+            panel.sessions.ready_desktop(&session, &panel.window, &panel.auto_paste)
+        ).await.map_err(|_| join_failed())?;
     }
     let panel=panel.inner().clone();tauri::async_runtime::spawn_blocking(move||panel.ready_auto(session)).await.map_err(|_|join_failed())?
 }

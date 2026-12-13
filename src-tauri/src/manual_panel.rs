@@ -245,17 +245,25 @@ impl PanelSessions {
         self.changed.notify_all();
         Ok(snapshot)
     }
-    pub fn ready(&self,session:&str,window:&impl PanelWindow)->ContractResult<PanelSnapshot>{self.present(session,window,None)}
+    pub fn ready(&self,session:&str,window:&impl PanelWindow)->ContractResult<PanelSnapshot>{self.present(session,window,None,None)}
     pub(crate) fn ready_desktop(&self, session: &str, window: &impl PanelWindow, host: &crate::auto_paste_host::Host) -> ContractResult<PanelSnapshot> {
-        self.ready(session, window).inspect_err(|_| host.cancel_session(session))
+        let mut owner = false;
+        let result = self.present(session, window, None, Some(&mut owner));
+        if owner && result.is_err() { host.cancel_session(session); }
+        result
     }
-    pub(crate) fn present_auto(&self,session:&str,window:&impl PanelWindow,permit:&PresentPermit)->ContractResult<PanelSnapshot>{self.present(session,window,Some(permit))}
-    fn present(&self,session:&str,window:&impl PanelWindow,permit:Option<&PresentPermit>)->ContractResult<PanelSnapshot>{
+    pub(crate) fn present_auto(&self,session:&str,window:&impl PanelWindow,permit:&PresentPermit)->ContractResult<PanelSnapshot>{self.present(session,window,Some(permit),None)}
+    fn present(&self,session:&str,window:&impl PanelWindow,permit:Option<&PresentPermit>, desktop_owner:Option<&mut bool>)->ContractResult<PanelSnapshot>{
         let (live,editor_valid,auto,copy_origin)={let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
             if s.session.as_deref()!=Some(session){return Err(denied());}
             if s.native.is_some() { return Err(denied()); }
             match (&s.auto,permit){(None,None)=>{},(Some(p),Some(token)) if token.belongs_to(p)=>{},_=>return Err(denied())}
+            if s.phase == Phase::Presenting && desktop_owner.is_some() {
+                drop(s);
+                return self.wait_ready(session, Instant::now() + CAPTURE_BUDGET * 2);
+            }
             if s.phase==Phase::Ready{return Ok(s.snapshot());}if s.phase!=Phase::Waiting{return Err(denied());}
+            if let Some(owner) = desktop_owner { *owner = true; }
             s.phase=Phase::Presenting;s.revision+=1;(s.live.clone(),s.editor.as_ref().is_none_or(ObservedEditor::still_foreground),s.auto.clone(),s.copy_origin.take())};
         let live_effect=||self.current(session,&live)&&permit.is_none_or(|p|p.effects_valid());
         if !editor_valid||!live_effect()||permit.is_some_and(|p|!p.consume()){return Err(self.fail_current(session,&live,"presentation revoked".into(),window));}
@@ -588,6 +596,7 @@ struct DispatchState {
 }
 
 struct PendingDispatch {
+    on_timeout: Option<Box<dyn FnOnce() + Send>>,
     ticket: DispatchTicket,
     expires: Option<Instant>,
     capture: Option<HotkeyCapture>,
@@ -612,13 +621,19 @@ impl DispatchState {
             return None;
         }
         let expired = self.pending.take()?;
-        self.revoking = expired.native_target.is_some();
+        self.revoking = expired.native_target.is_some() || expired.on_timeout.is_some();
         expired.invalidate_measurement("dispatch_timeout");
         Some(expired)
     }
 }
 
 impl DispatchGate {
+    fn on_timeout(&self, ticket: DispatchTicket, notify: impl FnOnce() + Send + 'static) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = state.pending.as_mut().filter(|p| p.ticket == ticket && !p.committed) {
+            pending.on_timeout = Some(Box::new(notify));
+        }
+    }
     fn begin_hotkey(&self, now: Instant, native_editor: bool) -> Option<DispatchTicket> {
         self.begin_hotkey_with(now, native_editor, || {})
     }
@@ -650,6 +665,7 @@ impl DispatchGate {
         state.generation = state.generation.wrapping_add(1);
         let ticket = DispatchTicket { generation: state.generation, trigger, started: now, deadline: budget.map(|_| deadline) };
         state.pending = Some(PendingDispatch {
+            on_timeout: None,
             ticket, expires: ticket.deadline, capture: None, native_target: None, committed: false, measurement: None,
         });
         Some(ticket)
@@ -669,10 +685,15 @@ impl DispatchGate {
         }
     }
 
-    fn revoke_expired(&self, expired: PendingDispatch, revoke: impl FnOnce(&NativeEditorTarget)) {
-        let Some(target) = &expired.native_target else { return; };
-        // The slot stays unavailable while the captured pipe closes outside the dispatch lock.
-        revoke(target);
+    fn revoke_expired(&self, mut expired: PendingDispatch, revoke: impl FnOnce(&NativeEditorTarget)) {
+        if expired.native_target.is_none() && expired.on_timeout.is_none() { return; }
+        // Keep the slot reserved until the captured pipe closes and the
+        // current ticket's notification is published, outside the gate lock.
+        if let Some(target) = &expired.native_target { revoke(target); }
+        if let Some(notify) = expired.on_timeout.take() {
+            let closed = self.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+            if !closed { notify(); }
+        }
         drop(expired);
         self.state.lock().unwrap_or_else(|error| error.into_inner()).revoking = false;
         self.revoked.notify_all();
@@ -1056,6 +1077,12 @@ impl PanelHost {
             let Some(panel) = weak.upgrade() else { return; };
             let budget = panel.auto_paste.coordinator.snapshot().enabled.then_some(Duration::from_secs(2));
             let Some(ticket) = panel.dispatch_pending.begin_with_trigger(Instant::now(), budget, trigger, || {}) else { return; };
+            let owner = Arc::downgrade(&panel);
+            panel.dispatch_pending.on_timeout(ticket, move || {
+                if let Some(panel) = owner.upgrade() {
+                    panel.sessions.hotkey("ready", Some("快捷键唤出超时，请重新按快捷键或从主窗口打开面板。".into()), &panel.window);
+                }
+            });
             if panel.dispatch_hotkey(ticket, |target, result| {
                 if result.is_err() {
                     target.sessions.hotkey("ready", Some("原目标未取得回贴资格，请从主窗口打开面板浏览或复制。".into()), &target.window);
@@ -1168,6 +1195,63 @@ mod tests {
     }
 
     #[test]
+    fn panel_revision_concurrent_ready_calls_share_one_presentation() {
+        use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+        struct BlockingShow {
+            started: SyncSender<()>,
+            resume: Mutex<Receiver<()>>,
+            shown: AtomicUsize,
+        }
+        impl PanelWindow for BlockingShow {
+            fn show(&self) -> Result<(), String> {
+                self.shown.fetch_add(1, Ordering::AcqRel);
+                self.started.send(()).unwrap();
+                self.resume.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(())
+            }
+            fn hide(&self) -> Result<(), String> { Ok(()) }
+            fn focus(&self) -> Result<(), String> { Ok(()) }
+            fn publish(&self, _: &PanelSnapshot) -> Result<(), String> { Ok(()) }
+        }
+        let (started, entered) = sync_channel(1);
+        let (resume, ready) = sync_channel(1);
+        let window = BlockingShow { started, resume: Mutex::new(ready), shown: AtomicUsize::new(0) };
+        let panel = PanelSessions::new(true);
+        let session = panel.open(&window).unwrap().session_id.unwrap();
+        let host = crate::auto_paste_host::Host::new(true);
+        let generation = host.cancel();
+        host.coordinator.bind(&session, None);
+        let (send, result) = sync_channel(1);
+        std::thread::scope(|scope| {
+            let owner = scope.spawn(|| panel.ready_desktop(&session, &window, &host));
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            scope.spawn(|| send.send(panel.ready_desktop(&session, &window, &host)).unwrap());
+            assert!(matches!(result.recv_timeout(Duration::from_millis(50)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            resume.send(()).unwrap();
+            let shown = owner.join().unwrap().unwrap();
+            let duplicate = result.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+            assert_eq!(shown.revision, duplicate.revision);
+        });
+        assert!(host.generation_is(generation));
+        assert_eq!(window.shown.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn panel_revision_duplicate_ready_timeout_preserves_owner_binding() {
+        let panel = PanelSessions::new(true);
+        let window = Window::default();
+        let host = crate::auto_paste_host::Host::new(true);
+        let session = panel.open(&window).unwrap().session_id.unwrap();
+        let generation = host.cancel();
+        host.coordinator.bind(&session, None);
+        panel.state.lock().unwrap().phase = Phase::Presenting;
+        assert!(panel.ready_desktop(&session, &window, &host).is_err());
+        assert!(host.generation_is(generation));
+        assert!(panel.presentation_active());
+        assert_eq!(window.shown.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn review_failed_desktop_presentation_retires_only_its_binding() {
         let panel = PanelSessions::new(true);
         let host = crate::auto_paste_host::Host::new(true);
@@ -1191,6 +1275,29 @@ mod tests {
         assert!(panel.ready_desktop(&session, &window, &host).is_err());
         assert!(host.coordinator.snapshot().eligible);
         assert!(host.generation_is(generation));
+    }
+
+    #[test]
+    fn panel_revision_dispatch_timeout_reports_once_only_for_its_ticket() {
+        for delayed_capture in [false, true] {
+            let gate = DispatchGate::default();
+            let now = Instant::now();
+            let ticket = gate.begin_with_trigger(now, Some(Duration::from_secs(2)), 0, || {}).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let report = calls.clone();
+            gate.on_timeout(ticket, move || { report.fetch_add(1, Ordering::Release); });
+            let late = now + Duration::from_secs(3);
+            let time = if delayed_capture { late } else { now };
+            assert_eq!(gate.store_capture(ticket, time, HotkeyCapture::Desktop(None)), !delayed_capture);
+            assert!(gate.take_capture(ticket, late).is_none());
+            gate.expire(late);
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+            let fresh = gate.begin_with_trigger(late, Some(Duration::from_secs(2)), 0, || {}).unwrap();
+            gate.on_timeout(fresh, || panic!("cancelled work is not a timeout"));
+            assert!(gate.store_capture(fresh, late, HotkeyCapture::Desktop(None)));
+            gate.discard_queued_hotkey();
+            gate.expire(late + Duration::from_secs(3));
+        }
     }
 
     #[test]

@@ -9,7 +9,10 @@ use std::{collections::BTreeMap,sync::atomic::{AtomicUsize,AtomicU32}};
 #[derive(Default)]
 struct Written { calls:usize,created:usize,next:usize,owned:BTreeMap<usize,Vec<u8>>,transferred:Vec<(String,Vec<u8>)>,freed:usize,closed:usize,dropped:usize,emptied:usize }
 struct Control { fail:AtomicUsize,block:AtomicUsize,sequence:AtomicU32,entered:mpsc::SyncSender<()>,release:Mutex<mpsc::Receiver<()>>,written:Mutex<Written>,owner_alive:Arc<AtomicBool>,owner_violation:AtomicBool,target_valid:AtomicBool,stamp_fail:AtomicBool,write_close_advance:AtomicBool,external_on_close:AtomicUsize,clipboard_owner:AtomicUsize,confirm_close_advance:AtomicBool,receipt_open_barrier:AtomicBool,attest_fail:AtomicBool }
-impl crate::auto_paste::TargetValidity for Control {fn valid(&self)->bool{self.target_valid.load(Ordering::Acquire)}}
+impl crate::auto_paste::TargetValidity for Control {
+    fn valid(&self)->bool{self.target_valid.load(Ordering::Acquire)}
+    fn desktop_ime_epoch(&self) -> Option<u32> { Some(1) }
+}
 struct MockWriter {control:Arc<Control>,step:usize}
 impl MockWriter {
     fn check(&mut self)->ContractResult<()> {
@@ -268,6 +271,142 @@ mod editor_paste {
     }
     fn desktop_observation() -> crate::auto_paste::Observation {
         crate::auto_paste::Observation { editable_edge: false, ime: crate::auto_paste::Ime::Idle, ..auto_observation() }
+    }
+
+    #[test]
+    fn panel_revision_busy_then_new_enter_can_only_copy() {
+        let data = fixture(vec![text("copy after busy")]);
+        let host = Host::new(true);
+        let panel = Arc::new(PanelSessions::new(true));
+        let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+        assert!(host.coordinator.bind_desktop(&session, &desktop_observation()));
+        panel.ready(&session, &TestWindow).unwrap();
+        let io = auto_ports(&data);
+        let request = |id: &str, list| host.desktop_action_with(&panel, &Request {
+            session_id: session.clone(), request_id: id.into(), clip_id: "1".into(),
+        }, list, |_| (DesktopFixturePorts {
+            io: io.clone(), panel: panel.clone(), boundary: Box::new(|_| {}), held_trigger: false,
+        }, Some(data.control.clone() as Arc<dyn crate::auto_paste::TargetValidity>)));
+        let lease = data.runtime.acquire_paste_writer(None).unwrap();
+        let busy = request("first", true).unwrap();
+        assert_eq!(busy.reason.as_deref(), Some("busy"));
+        drop(lease);
+        assert_eq!(request("first", true).unwrap().operation_id, busy.operation_id);
+        assert!(request("other", false).is_err());
+        assert!(request("second", true).unwrap().reason.as_deref() == Some("copied"));
+        assert!(request("first", true).is_err());
+        assert_eq!(panel.snapshot().phase, "hidden");
+        assert_eq!(io.sends.load(Ordering::Acquire), 0);
+        assert_eq!(data.control.written.lock().unwrap().emptied, 1);
+    }
+
+    #[test]
+    fn panel_revision_editor_buttons_refuse_unsupported_text_before_hiding() {
+        for value in ["a\nb".to_string(), "🪶".repeat(257)] {
+            let data = fixture(vec![text(&value)]);
+            let host = Host::new(true);
+            let panel = PanelSessions::new(true);
+            let target = Arc::new(Editor::new(Some(EditorResult::Committed)));
+            let request = open(&panel, &host, target.clone());
+            let hidden = AtomicBool::new(false);
+            let result = host.request_native_editor_fixture::<AutoPorts>(&panel, &data.runtime, &request, |_| {
+                hidden.store(true, Ordering::Release);
+                true
+            }).unwrap();
+            assert_eq!(result.editor_result, Some(EditorResult::Refused));
+            assert!(!hidden.load(Ordering::Acquire));
+            assert!(target.commits.lock().unwrap().is_empty());
+            assert_eq!(data.control.written.lock().unwrap().calls, 0);
+        }
+    }
+
+    #[test]
+    fn panel_revision_editor_preflight_failure_allows_a_fresh_list_copy_only() {
+        for list in [false, true] {
+            let data = fixture(vec![text("first\nsecond")]);
+            let host = Host::new(true);
+            let panel = Arc::new(PanelSessions::new(true));
+            let target = Arc::new(Editor::new(Some(EditorResult::Committed)));
+            let mut request = open(&panel, &host, target.clone());
+            let ports = DesktopFixturePorts {
+                io: auto_ports(&data), panel: panel.clone(), boundary: Box::new(|_| panic!()), held_trigger: false,
+            };
+            if list {
+                let lease = data.runtime.acquire_paste_writer(None).unwrap();
+                let result = host.request_editor_list_fixture(&panel, &data.runtime, &request, &ports).unwrap();
+                assert_eq!(result.reason.as_deref(), Some("busy"));
+                drop(lease);
+            } else {
+                let result = host.request_native_editor_fixture::<AutoPorts>(&panel, &data.runtime, &request, |_| true).unwrap();
+                assert_eq!(result.editor_result, Some(EditorResult::Refused));
+            }
+            assert_eq!(panel.snapshot().phase, "ready");
+            request.request_id = "next-enter".into();
+            assert!(!host.coordinator.editor_request(&request));
+            let result = host.desktop_action_with(&panel, &request, true, |_| (ports, None)).unwrap();
+            assert_eq!(result.reason.as_deref(), Some("copied"));
+            assert_eq!(result.editor_result, None);
+            assert!(target.commits.lock().unwrap().is_empty());
+            assert_eq!(data.control.written.lock().unwrap().emptied, 1);
+        }
+    }
+
+    #[test]
+    fn panel_revision_editor_enter_copies_only_definitely_unsupported_text() {
+        for value in ["one\ntwo".to_string(), "🪶".repeat(257)] {
+            let data = fixture(vec![text(&value)]);
+            let host = Host::new(true);
+            let panel = Arc::new(PanelSessions::new(true));
+            let target = Arc::new(Editor::new(Some(EditorResult::Committed)));
+            let request = open(&panel, &host, target.clone());
+            let ports = DesktopFixturePorts {
+                io: auto_ports(&data), panel: panel.clone(), boundary: Box::new(|_| panic!()), held_trigger: false,
+            };
+            let result = host.request_editor_list_fixture(&panel, &data.runtime, &request, &ports).unwrap();
+            assert_eq!(result.reason.as_deref(), Some("copied"));
+            assert_eq!(result.input, InputFact::NotSent);
+            assert!(target.commits.lock().unwrap().is_empty());
+            assert_eq!(panel.snapshot().phase, "hidden");
+            assert_eq!(last_written_text(&data), STANDARD.decode(text(&value).data).unwrap());
+        }
+    }
+
+    #[test]
+    fn panel_revision_cleaning_failure_is_specific_without_body_or_dispatch() {
+        let invalid = br#"{"schema_version":2,"enabled":true,"rules":[]}"#;
+        let empty = br#"{"schema_version":1,"enabled":true,"rules":[
+            {"enabled":true,"source":"","kind":"any","contains":"","action":"html_to_text"}
+        ]}"#;
+        for config in [&invalid[..], &empty[..]] {
+            for editor in [false, true] {
+                let data = automatic_cleaning_fixture(config, "<script>synthetic_secret</script>");
+                let host = Host::new(true);
+                let panel = Arc::new(PanelSessions::new(true));
+                let target = Arc::new(Editor::new(Some(EditorResult::Committed)));
+                let io = auto_ports(&data);
+                let ports = DesktopFixturePorts {
+                    io: io.clone(), panel: panel.clone(), boundary: Box::new(|_| {}), held_trigger: false,
+                };
+                let result = if editor {
+                    let request = open(&panel, &host, target.clone());
+                    host.request_editor_list_fixture(&panel, &data.runtime, &request, &ports).unwrap()
+                } else {
+                    let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+                    assert!(host.coordinator.bind_desktop(&session, &desktop_observation()));
+                    panel.ready(&session, &TestWindow).unwrap();
+                    let request = Request { session_id: session, request_id: "paste".into(), clip_id: "1".into() };
+                    host.desktop_action_with(&panel, &request, true, |_| (ports,
+                        Some(data.control.clone() as Arc<dyn crate::auto_paste::TargetValidity>))).unwrap()
+                };
+                assert_eq!(result.reason.as_deref(), Some("cleaning_failed"));
+                assert_eq!(result.editor_result, None);
+                assert!(!serde_json::to_string(&result).unwrap().contains("synthetic_secret"));
+                assert_eq!((result.clipboard, result.input), (ClipboardFact::NotWritten, InputFact::NotSent));
+                assert_eq!(io.sends.load(Ordering::Acquire), 0);
+                assert!(target.commits.lock().unwrap().is_empty());
+                assert_eq!(data.control.written.lock().unwrap().calls, 0);
+            }
+        }
     }
 
     #[test]
@@ -685,8 +824,11 @@ mod editor_paste {
         let query = |window| crate::commands::auto_paste_state_for_window(window, &url, &host.coordinator).unwrap();
         assert_eq!(query("quick-panel").operation_id, copied.operation_id);
         let main = query("main");
-        assert_eq!(main.operation_id, unknown.operation_id);
-        assert_eq!(main.editor_result, Some(EditorResult::Unknown));
+        assert_eq!(main.operation_id, copied.operation_id);
+        assert_eq!(main.editor_result, None);
+        assert_eq!(main.reason.as_deref(), Some("copied"));
+        assert_eq!(serde_json::to_value(&main).unwrap()["unresolved_editor"], true);
+        assert_eq!(host.coordinator.unknown_editor_receipt().unwrap().operation_id, unknown.operation_id);
         assert_eq!(main.revision, copied.revision);
     }
 

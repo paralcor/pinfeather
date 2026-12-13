@@ -51,3 +51,9 @@ it("uses request_list_enter_v1 with three IDs, accepts copied reply, and rejects
     await expect(auto.requestListEnter!("enter-42", "1")).rejects.toThrow();
   }
 });
+it("preserves the latest desktop facts and unresolved editor marker in the main receipt", async () => {
+  const reply = { ...listEnterFixture.terminal.copied, input: "partial", reason: "input_result_unknown", unresolved_editor: true };
+  mocks.invoke.mockResolvedValue(reply);
+  await expect(nativePanelControl.autoPasteState!()).resolves.toEqual(reply);
+  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("get_auto_paste_state_v1");
+});

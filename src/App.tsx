@@ -7,7 +7,7 @@ import { AutomaticCleaningSettingsPanel } from "./AutomaticCleaningSettings";
 import { nativeAutomaticCleaningControl, type AutomaticCleaningControl } from "./lib/automatic-cleaning";
 import { HistoryList } from "./HistoryList";
 import { AppearanceSettings, useAppearance } from "./Appearance";
-import { PanelActions, usePanelActions } from "./PanelActions";
+import { PanelActions, usePanelActions, useQuickCollectionShortcutConflict } from "./PanelActions";
 import { nativeManagement, type ManagementRequest } from "./lib/history-management";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
@@ -39,7 +39,9 @@ function HistoryItem({ item, selected, disabled, onSelect, merge, pick }: {
   const previewButton = <button type="button" aria-pressed={selected} disabled={disabled} onClick={() => onSelect(item.id)}>{item.kind === "png" ? "查看图片" : "查看正文"}</button>;
   return (
     <>
-      <p className="preview">{item.preview || (item.kind === "png" ? "已保存 PNG 样本" : "已保存非文本内容")}</p>
+      <p className="preview">{item.preview
+        ? <span data-paste-summary={merge && text ? true : undefined}>{item.preview}</span>
+        : item.kind === "png" ? "已保存 PNG 样本" : "已保存非文本内容"}</p>
       <p className="item-meta">
         {item.favorited && <span className="favorite-mark">★ 已收藏</span>}
         <time dateTime={validTime ? date.toISOString() : undefined} title={validTime ? date.toLocaleString() : undefined}>{validTime ? date.toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "时间超出可显示范围"}</time>
@@ -65,6 +67,11 @@ function HistoryItem({ item, selected, disabled, onSelect, merge, pick }: {
 
 function historyPick(row: ClipSummary): HistoryPick {
   return { id: row.id, preview: row.preview, png: row.format_names.includes("PNG"), text: row.format_names.includes("CF_UNICODETEXT") };
+}
+
+function quickCollectionMaterial(row: ClipSummary | undefined): "text" | "png" | null {
+  if (row?.format_names.includes("CF_UNICODETEXT")) return "text";
+  return row?.format_names.includes("PNG") ? "png" : null;
 }
 
 const editorUnavailable: Record<NativeEditorUnavailable, string> = {
@@ -189,7 +196,10 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const [samples, setSamples] = useState<SearchSample[]>([]);
   const timingsTsv = useMemo(() => samples.length ? searchTimingsTsv(samples) : "", [samples]);
   const display = useAppearance(!readOnlyView && bridge.available && !bridge.measurement);
-  const quick = usePanelActions(!!panel && !readOnlyView && bridge.available && !bridge.measurement);
+  const quickActionsEnabled = !!panel && !readOnlyView && bridge.available && !bridge.measurement;
+  const quick = usePanelActions(quickActionsEnabled);
+  const appendAvailable = quickActionsEnabled && !!bridge.appendToCurrent;
+  const appendShortcutConflict = useQuickCollectionShortcutConflict(hotkeyControl, appendAvailable);
   const previewHeading = useRef<HTMLHeadingElement>(null);
   const pressPoint = useRef<{ x: number; y: number } | null>(null);
   const lastPointer = useRef<{ x: number; y: number } | null>(null);
@@ -377,13 +387,15 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   function intent(action: PanelAction | null, target: HTMLElement, clipId?: string, hover = false): PanelIntent | null {
     if (!action || closing || hidePending.current) return null;
     const state = model.store.getState();
-    if (action === "row" || action === "number" || action === "append") {
+    if (action === "row" || action === "preview-row" || action === "number" || action === "append") {
       if (!panel || readOnlyView || bridge.measurement || state.loading || state.error || state.copyBusy ||
           autoPending.current || appending.current || state.status?.services.storage !== "ready" || state.status.state === "stopping") return null;
-      if (action === "row" && !hover && input.pointerBlocked) return null;
+      if ((action === "row" || action === "preview-row") && !hover && input.pointerBlocked) return null;
+      if (action === "append" && target instanceof HTMLButtonElement && target.disabled) return null;
       if (action === "append") clipId = state.selectedId ?? undefined;
       if (!clipId || !state.summaries.some(row => row.id === clipId)) return null;
-      return { action, target, clipId, context: [model.copyIdentity(), state.listRevision, autoState?.revision, quick.choices.click].join(":") };
+      return { action, target, clipId, results: state.summaries,
+        context: [model.copyIdentity(), state.listRevision, autoState?.revision, quick.choices.click].join(":") };
     }
     if (isMergeAction(action)) {
       if (state.status?.state === "stopping" || (target instanceof HTMLButtonElement && target.disabled)) return null;
@@ -421,9 +433,14 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   }
   function pointerIntent(target: EventTarget, modified: boolean) {
     const ctrl = control(target);
-    if (ctrl) return intent(ctrl.action, ctrl.target, ctrl.clipId);
+    if (ctrl) return ctrl.action === "append" && (modified || input.pointerBlocked)
+      ? null : intent(ctrl.action, ctrl.target, ctrl.clipId);
     const row = modified ? null : rowAt(target);
-    return row ? intent("row", row, row.dataset.historyId) : null;
+    if (!row) return null;
+    const summary = target instanceof HTMLElement ? target.closest<HTMLElement>("[data-paste-summary]") : null;
+    return summary && row.contains(summary)
+      ? intent("row", summary, row.dataset.historyId)
+      : intent("preview-row", row, row.dataset.historyId);
   }
   function control(target: EventTarget): { action: PanelAction; target: HTMLButtonElement; clipId?: string } | null {
     const element = (target as HTMLElement).closest<HTMLButtonElement>("button");
@@ -431,6 +448,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     if (element?.dataset.copyAction === "true") return { action: "copy" as const, target: element };
     if (element?.dataset.copyAction === "original") return { action: "copy-original", target: element };
     if (element?.dataset.copyAction === "png") return { action: "copy-png" as const, target: element };
+    if (element?.dataset.appendAction === "true") return { action: "append", target: element };
     if (element?.dataset.favoriteAction === "true") return { action: "favorite" as const, target: element };
     if (element?.dataset.hideAction === "true") return { action: "hide" as const, target: element };
     if (element && isMergeAction(element.dataset.mergeAction)) {
@@ -442,6 +460,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     const { key, code } = event;
     if (key === "Escape" || (code === "Escape" && isImeKey(event))) return "hide";
     const chord = panelChord(event);
+    if (chord === "append" && appendShortcutConflict) return null;
     if (chord === "number" && (target === listRef.current || target === searchRef.current)) return chord;
     if (!browsing) return null;
     if (chord && target === listRef.current) return chord;
@@ -484,7 +503,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       "回贴或复制结果不确定，请先核对剪贴板或原应用；不会自动重试。",
     );
   }
-  function useRow(action: "number" | "row", id: string) {
+  function useRow(action: "number" | "row" | "preview-row", id: string) {
     const item = model.store.getState().summaries.find(row => row.id === id);
     if (!item || !enterBrowse(id) || !item.format_names.includes("CF_UNICODETEXT")) return;
     if (action === "number" && listRef.current) void activateFromList(listRef.current);
@@ -492,6 +511,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     if (action === "row" && quick.choices.click && autoState?.eligible) void pasteText();
   }
   async function addCurrent(clipId: string) {
+    const material = quickCollectionMaterial(model.store.getState().summaries.find(row => row.id === clipId));
+    if (!material) return;
     if (!bridge.appendToCurrent) {
       setQuickNote("请先在主窗口的集合页指定当前集合。");
       return;
@@ -500,9 +521,17 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     setQuickNote("正在加入集合…");
     try {
       const name = await bridge.appendToCurrent(clipId);
-      setQuickNote(name ? "已加入「" + name + "」。" : "请先在主窗口的集合页指定当前集合。");
-    } catch {
-      setQuickNote("无法确认是否已加入，请在集合中核对后再试。");
+      setQuickNote(name ? (material === "png" ? "图片已加入「" : "已加入「") + name + "」。"
+        : "请先在主窗口的集合页指定当前集合。");
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error ? error.code : null;
+      switch (code) {
+        case "invalid_input": setQuickNote("此条目的内容无法加入快捷集合。"); break;
+        case "not_found": setQuickNote("历史条目或快捷集合已不存在。"); break;
+        case "capacity_exceeded": setQuickNote("快捷集合已满，或此条目超出大小限制。"); break;
+        case "busy": setQuickNote("当前操作繁忙，请稍后重试。"); break;
+        default: setQuickNote("无法确认是否已加入，请在集合中核对后再试。");
+      }
     } finally { appending.current = false; }
   }
   function perform(action: PanelAction, clipId?: string) {
@@ -511,7 +540,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     else if (action === "copy-png") void model.copyPng();
     else if (action === "paste") void pasteText();
     else if (action === "favorite" || action === "star") void model.setFavorite();
-    else if ((action === "row" || action === "number") && clipId) useRow(action, clipId);
+    else if ((action === "row" || action === "preview-row" || action === "number") && clipId) useRow(action, clipId);
     else if (action === "append" && clipId) void addCurrent(clipId);
     else if (action === "hide") void hidePanel();
     else if (action === "copy-merged" || action === "copy-merged-original") void model.copyMergedText(action === "copy-merged-original");
@@ -693,7 +722,12 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       input.pointerDown(event.nativeEvent, pointerIntent(event.target, event.ctrlKey || event.altKey || event.metaKey || event.shiftKey));
     }} onPointerUpCapture={event => {
       if (!panel) return;
+      const point = pressPoint.current;
       pressPoint.current = null;
+      if (point && Math.hypot(event.clientX - point.x, event.clientY - point.y) > 6) {
+        input.invalidate();
+        return;
+      }
       input.pointerUp(event.nativeEvent, pointerIntent(event.target, event.ctrlKey || event.altKey || event.metaKey || event.shiftKey));
     }} onBlurCapture={event => { input.focusLeft(event.target); focusVersion.current++; }} onPointerCancelCapture={() => {
       pressPoint.current = null;
@@ -761,7 +795,9 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             <button disabled={!actionsAllowed || view.loading} onClick={() => { if (actionsAllowed) void model.refresh(); }}>刷新</button>
             {libraryEnabled && <AppearanceSettings {...display} />}
           </div>
-          {panel && !readOnlyView && <PanelActions {...quick} eligible={!!autoState?.eligible} />}
+          {panel && !readOnlyView && <PanelActions {...quick} eligible={!!autoState?.eligible}
+            appendAvailable={appendAvailable} appendShortcutConflict={appendShortcutConflict} />}
+          {appendShortcutConflict && <p className="notice" role="status">Ctrl+Shift+S 与全局快捷面板热键冲突。请点击「加入快捷集合」。</p>}
           {panel && quickNote && <p role="status">{quickNote}</p>}
           {display.unsaved && <p role="status">外观更改仅在当前窗口生效。</p>}
           <div className="search-bar">
@@ -872,6 +908,9 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             {!imageOnly && <button type="button" data-copy-action="true" disabled={copyDisabled || !view.copyAvailable || !copyHasText} onClick={copyText}>{view.copyBusy === "text" ? "复制中…" : "复制纯文本"}</button>}
             {copyHasText && bridge.copyOriginalText && <button type="button" data-copy-action="original" disabled={copyDisabled} onClick={copyOriginalText}>{view.copyBusy === "text-original" ? "正在复制原文…" : "复制原文"}</button>}
             {hasPng && bridge.copyPng && <button type="button" data-copy-action="png" disabled={copyDisabled || view.pngPreview?.phase !== "ready"} onClick={copyPng}>{view.copyBusy === "png" ? "复制中…" : "复制图片"}</button>}
+            {appendAvailable && <button type="button" data-append-action="true" disabled={copyDisabled || !!view.error ||
+              appending.current || !quickCollectionMaterial(selectedItem)}
+              title="有文字时加入文字，其余 PNG 条目加入图片">加入快捷集合</button>}
             {panel && <button type="button" data-paste-action="true" disabled={copyDisabled || !bridge.autoPaste || !autoState?.eligible || !!view.error || !copyHasText}>回贴原应用</button>}
             {selectedItem && bridge.setFavorite && <button type="button" data-favorite-action="true" disabled={favoriteDisabled} onClick={() => {
               if (!panel && !favoriteDisabled) void model.setFavorite();
@@ -886,8 +925,13 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           {!imageOnly && !view.copyAvailable && <p className="notice">当前宿主不支持复制纯文本。</p>}
           {view.favoriteMessage && <p role="alert">{view.favoriteMessage}</p>}
           {view.copyMessage && <p role="status" aria-live="polite">{view.copyMessage}</p>}
+          {appendAvailable && selectedItem && !quickCollectionMaterial(selectedItem) &&
+            <p className="notice">此条目没有可加入快捷集合的文字或 PNG 图片。</p>}
           {panel && <p role="status" aria-live="polite">{autoError??(autoState?autoPasteMessage(autoState):bridge.autoPaste?"正在读取自动回贴状态…":"当前宿主未提供自动回贴能力。")}</p>}
           {!panel && panelControl.autoPasteState && <><button type="button" onClick={()=>void panelControl.autoPasteState?.().then(next=>{setAutoError(null);applyAutoState(next);}).catch(()=>setAutoError("无法读取回贴状态。"))}>查看最近回贴状态</button>{(autoState||autoError)&&<p role="status" aria-live="polite">{autoError??(autoState?autoPasteMessage(autoState):"")}</p>}</>}
+          {!panel && autoState?.unresolved_editor && <p className="error" role="alert">
+            此前的配套编辑器回贴结果仍不确定，请在原应用核对。
+          </p>}
           {!view.selectedId ? <p className="notice">从列表中选择一条历史以预览正文。</p> : <>
             {hasPng && <>
               {!bridge.getPngPreview && <p className="notice">当前宿主无法预览 PNG。</p>}

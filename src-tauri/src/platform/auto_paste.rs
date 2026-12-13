@@ -52,6 +52,7 @@ unsafe extern "C" {
     fn pf_watch_valid_ex(watch:*mut std::ffi::c_void,out:*mut RawWatchDiagnostic)->bool;
     fn pf_watch_diagnostic(watch:*mut std::ffi::c_void,out:*mut RawWatchDiagnostic);
     fn pf_watch_current(watch:*mut std::ffi::c_void)->bool;
+    fn pf_desktop_ime_epoch(watch:*mut std::ffi::c_void)->u32;
     fn pf_watch_current_reason(watch:*mut std::ffi::c_void,reason:*mut u32)->bool;
     #[cfg(all(test,feature="test-fixtures"))]fn pf_watch_test_cached_current(flags:u32,policy:u32,reason:*mut u32,ordinary:*mut bool)->bool;
     #[cfg(all(test,feature="test-fixtures"))]fn pf_watch_test_cached_snapshot(out:*mut RawWatchDiagnostic)->bool;
@@ -490,6 +491,9 @@ fn cached_watch_result(valid:bool,code:u32)->TargetValidityResult{
 }
 impl TargetValidity for NativeSession {
     fn valid(&self)->bool{unsafe{pf_watch_current(self.watch as _)}}
+    fn desktop_ime_epoch(&self) -> Option<u32> {
+        self.trigger.map(|_| unsafe { pf_desktop_ime_epoch(self.watch as _) })
+    }
     fn cached_validity(&self)->TargetValidityResult{
         let mut reason=0;let valid=unsafe{pf_watch_current_reason(self.watch as _,&mut reason)};cached_watch_result(valid,reason)
     }
@@ -524,7 +528,8 @@ impl NativeSession {
         let Some(observed) = sample_mode(deadline,true) else { return false; };
         let mut identity = observed.target.clone();
         identity.control.clear();
-        if !observed.desktop_eligible() || identity != self.bound.target || !self.origin_valid() { return false; }
+        if !observed.desktop_eligible() || identity != self.bound.target || !self.origin_valid()
+            || self.desktop_ime_epoch() != Some(1) { return false; }
         self.bound = observed;
         true
     }
@@ -696,7 +701,32 @@ pub fn send()->u32 {
     }
     #[cfg(feature="test-fixtures")]
     unsafe extern "C" {fn pf_test_ime_from_ranges(active:bool,conversion:bool)->u32;}
-    #[cfg(feature="test-fixtures")]
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn panel_revision_observed_composition_cycle_revokes_initial_permission() {
+        unsafe extern "C" { fn pf_test_desktop_ime_revocation(kind: u32) -> bool; }
+        for event in [0x8027, 0x8028, 0x8029, 0x8030] {
+            assert!(unsafe { pf_test_desktop_ime_revocation(event) });
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn panel_revision_control_needs_positive_writable_evidence() {
+        unsafe extern "C" { fn pf_test_desktop_writable(kind: i32, value: i32, text: i32) -> bool; }
+        // 0 absent, 1 explicitly writable, 2 explicitly read-only, 3 query failed.
+        for kind in [50004, 50030, 50025] {
+            for value in 0..=3 {
+                for text in 0..=3 {
+                    let writable = (value == 1 || text == 1) && value < 2 && text < 2;
+                    assert_eq!(unsafe { pf_test_desktop_writable(kind, value, text) }, writable);
+                }
+            }
+        }
+        assert!(!unsafe { pf_test_desktop_writable(50000, 1, 1) });
+    }
+
+    #[cfg(feature = "test-fixtures")]
     #[test]
     fn review_desktop_ime_requires_two_successful_empty_ranges_for_idle() {
         unsafe extern "C" { fn pf_test_desktop_ime(active_hr:i32, active:bool, conversion_hr:i32, conversion:bool) -> u32; }

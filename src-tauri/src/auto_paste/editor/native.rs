@@ -560,7 +560,7 @@ impl Drop for NativeEditorTarget {
 
 fn foreground() -> usize { (unsafe { GetForegroundWindow() }) as usize }
 
-fn valid_payload(text: &str) -> bool {
+pub(super) fn valid_payload(text: &str) -> bool {
     !text.is_empty() && !text.bytes().any(|byte| byte < 0x20) && text.encode_utf16().count() <= TEXT_LIMIT
 }
 

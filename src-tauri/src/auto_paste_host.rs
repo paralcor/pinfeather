@@ -175,6 +175,7 @@ impl Host {
         let editor = self.coordinator.editor_request(request);
         let result = if editor { self.request_panel_action(
             &panel.sessions, &runtime, request, true,
+            list.then_some(&DesktopPorts { panel: panel.clone(), runtime: runtime.clone(), session: None, hiding } as &dyn Ports),
             |cancel, editor| {
                 let cancel = cancel.clone();
                 hide_panel(panel, &request.session_id, cancel.deadline(), hiding,
@@ -211,7 +212,9 @@ impl Host {
         if snapshot.request_id.as_ref() == Some(&request.request_id) && snapshot.clip_id.as_ref() == Some(&request.clip_id) {
             return Ok(snapshot);
         }
-        if snapshot.operation_id.is_some() || active.running || active.stopping {
+        let fresh_copy = list && snapshot.can_copy_after_failure()
+            && snapshot.request_id.as_deref() != Some(&request.request_id);
+        if (snapshot.operation_id.is_some() && !fresh_copy) || active.running || active.stopping {
             return Err(ContractError::new(ErrorCode::Busy, "panel operation unavailable"));
         }
         let binding = self.binding.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -248,6 +251,7 @@ impl Host {
         runtime: &HostRuntime,
         request: &Request,
         native_editor: bool,
+        list_ports: Option<&dyn Ports>,
         hide_editor: impl FnOnce(&Arc<Cancellation>, Arc<dyn EditorTarget>) -> bool,
         native_ports: impl FnOnce(Arc<NativeSession>, SessionSource) -> P,
     ) -> ContractResult<Snapshot> {
@@ -295,9 +299,13 @@ impl Host {
             BoundSession::Editor(target) => {
                 let operation = editor_operation.expect("editor admission owns the active slot");
                 active.retire = true;
-                Ok(self.coordinator.run_editor(operation, target.as_ref(),
-                    |clip, cancel| runtime.read_editor_paste_text(clip, cancel).ok(),
-                    |cancel| hide_editor(cancel, target.clone())))
+                let read = |clip: &str, cancel: &Arc<Cancellation>| runtime.read_editor_paste_text(clip, cancel).ok();
+                let hide = |cancel: &Arc<Cancellation>| hide_editor(cancel, target.clone());
+                Ok(if native_editor {
+                    self.coordinator.run_native_editor(operation, target.as_ref(), read, hide, list_ports)
+                } else {
+                    self.coordinator.run_editor(operation, target.as_ref(), read, hide)
+                })
             }
         }
     }
@@ -332,6 +340,7 @@ impl Host {
             input: InputFact::NotSent,
             reason: None,
             editor_result: Some(EditorResult::Refused),
+            unresolved_editor: None,
         }
     }
 
@@ -349,7 +358,7 @@ impl Host {
         request: &Request,
         hide: impl FnOnce(&Cancellation) -> bool,
     ) -> ContractResult<Snapshot> {
-        self.request_panel_action(panel, runtime, request, false, |cancel, _| hide(cancel),
+        self.request_panel_action(panel, runtime, request, false, None, |cancel, _| hide(cancel),
             |_, _| -> P { panic!("the editor route must not acquire native clipboard or input ports") })
     }
 
@@ -358,8 +367,17 @@ impl Host {
         &self, panel: &crate::manual_panel::PanelSessions, runtime: &HostRuntime, request: &Request,
         hide: impl FnOnce(&Cancellation) -> bool,
     ) -> ContractResult<Snapshot> {
-        self.request_panel_action(panel, runtime, request, true, |cancel, _| hide(cancel),
+        self.request_panel_action(panel, runtime, request, true, None, |cancel, _| hide(cancel),
             |_, _| -> P { panic!("the editor route must not acquire native clipboard or input ports") })
+    }
+
+    #[cfg(all(test, feature = "test-fixtures"))]
+    pub(crate) fn request_editor_list_fixture<P: Ports>(
+        &self, panel: &crate::manual_panel::PanelSessions, runtime: &HostRuntime,
+        request: &Request, list_ports: &P,
+    ) -> ContractResult<Snapshot> {
+        self.request_panel_action(panel, runtime, request, true, Some(list_ports), |_, _| true,
+            |_, _| -> P { panic!("unexpected native route") })
     }
 }
 

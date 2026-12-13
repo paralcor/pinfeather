@@ -60,6 +60,17 @@ pub struct Snapshot {
     pub clipboard: ClipboardFact, pub input: InputFact, pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor_result: Option<EditorResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved_editor: Option<bool>,
+}
+
+impl Snapshot {
+    pub(crate) fn can_copy_after_failure(&self) -> bool {
+        self.phase == "terminal" && self.clipboard == ClipboardFact::NotWritten
+            && self.input == InputFact::NotSent
+            && (self.editor_result == Some(EditorResult::Refused)
+                || matches!(self.reason.as_deref(), Some("busy" | "permission_unknown" | "write_not_executed" | "timeout")))
+    }
 }
 mod desktop;
 pub(crate) mod editor;
@@ -86,6 +97,8 @@ struct RealClock;impl Clock for RealClock{fn now(&self)->Instant{Instant::now()}
 /// Only cached sticky state: this may run under state or clipboard locks.
 pub trait TargetValidity:Send+Sync {
     fn valid(&self)->bool;
+    /// Only a freshly armed origin watch reports 1. A detected event retires it permanently.
+    fn desktop_ime_epoch(&self) -> Option<u32> { None }
     /// One cached evaluation; bool-only targets cannot supply an exact watch reason.
     fn cached_validity(&self)->TargetValidityResult{TargetValidityResult{valid:self.valid(),watch_reason:None}}
 }
@@ -101,13 +114,23 @@ pub(crate) trait CancellationRequest:Send+Sync {fn requested(&self)->bool;}
 pub(crate) enum ValidityFailure {CancelRequested,DeadlineElapsed,TargetInvalid}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct ValidityCheckFailure {pub(crate) check:ValidityFailure,pub(crate) watch_reason:Option<CachedWatchReason>}
-pub struct Cancellation { desktop_stage: std::sync::atomic::AtomicU8, cancelled: AtomicBool, deadline: Instant, clock:Arc<dyn Clock>, target:std::sync::OnceLock<Arc<dyn TargetValidity>>, request:std::sync::OnceLock<Arc<dyn CancellationRequest>>, ime:std::sync::OnceLock<Arc<crate::native_ime_gate::ImePermit>> }
+pub struct Cancellation { cleaning_failed: AtomicBool, desktop_stage: std::sync::atomic::AtomicU8, cancelled: AtomicBool, deadline: Instant, clock:Arc<dyn Clock>, target:std::sync::OnceLock<Arc<dyn TargetValidity>>, request:std::sync::OnceLock<Arc<dyn CancellationRequest>>, ime:std::sync::OnceLock<Arc<crate::native_ime_gate::ImePermit>> }
 impl Cancellation {
-    pub fn new(deadline: Instant) -> Self { Self {desktop_stage:Default::default(),cancelled:AtomicBool::new(false),deadline,clock:Arc::new(RealClock),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()} }
+    // Keep the classified pre-write failure on this operation only. Neither
+    // the clipboard fact nor the event payload carries the cleaning input.
+    pub(crate) fn mark_cleaning_failure(&self) { self.cleaning_failed.store(true, Ordering::Release); }
+    fn cleaning_failed(&self) -> bool { self.cleaning_failed.load(Ordering::Acquire) }
+    pub fn new(deadline: Instant) -> Self { Self {cleaning_failed:Default::default(),desktop_stage:Default::default(),cancelled:AtomicBool::new(false),deadline,clock:Arc::new(RealClock),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()} }
     #[cfg(test)]
-    pub(crate) fn with_test_clock(deadline:Instant,clock:Arc<dyn Clock>)->Self{Self{desktop_stage:Default::default(),cancelled:AtomicBool::new(false),deadline,clock,target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()}}
+    pub(crate) fn with_test_clock(deadline:Instant,clock:Arc<dyn Clock>)->Self{Self{cleaning_failed:Default::default(),desktop_stage:Default::default(),cancelled:AtomicBool::new(false),deadline,clock,target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()}}
     pub fn valid(&self) -> bool { self.check_validity().is_ok() }
-    pub(crate) fn write_valid(&self)->bool { self.valid() && (matches!(self.desktop_stage.load(Ordering::Acquire), desktop::WRITE | desktop::COPY) || self.ime.get().is_some_and(|ime|ime.write_valid())) }
+    pub(crate) fn write_valid(&self)->bool {
+        self.valid() && match self.desktop_stage.load(Ordering::Acquire) {
+            desktop::COPY => true,
+            desktop::WRITE => self.target.get().and_then(|target| target.desktop_ime_epoch()) == Some(1),
+            _ => self.ime.get().is_some_and(|ime|ime.write_valid()),
+        }
+    }
     pub(crate) fn bind_ime(&self,ime:Arc<crate::native_ime_gate::ImePermit>)->bool{self.ime.set(ime).is_ok()}
     fn consume_ime_send(&self)->bool{self.valid()&&self.ime.get().is_some_and(|ime|ime.consume_send())}
     pub(crate) fn check_validity(&self)->Result<(),ValidityFailure>{
@@ -123,6 +146,10 @@ impl Cancellation {
         if self.clock.now()>=self.deadline{return Err(failure(ValidityFailure::DeadlineElapsed));}
         if self.ime.get().is_some_and(|ime|!ime.valid()){self.cancel();return Err(failure(ValidityFailure::CancelRequested));}
         if let Some(target)=self.target.get().filter(|_| self.desktop_stage.load(Ordering::Acquire) != desktop::COPY){
+            if matches!(self.desktop_stage.load(Ordering::Acquire), desktop::VERIFY | desktop::WRITE)
+                && target.desktop_ime_epoch() != Some(1) {
+                return Err(failure(ValidityFailure::TargetInvalid));
+            }
             let result=evaluate(target.as_ref());
             if !result.valid{return Err(ValidityCheckFailure{check:ValidityFailure::TargetInvalid,watch_reason:result.watch_reason});}
         }
@@ -165,7 +192,7 @@ enum BoundTarget {
     Native(Target),
     Editor,
 }
-struct State { snapshot: Snapshot, target: Option<BoundTarget>, cancel: Option<Arc<Cancellation>>, stopping: bool, disabled: bool, uncertain_editor_receipt: Option<Snapshot>, last_terminal: Option<Snapshot>, revision: u64 }
+struct State { snapshot: Snapshot, target: Option<BoundTarget>, cancel: Option<Arc<Cancellation>>, stopping: bool, disabled: bool, uncertain_editor_receipt: Option<Snapshot>, last_terminal: Option<Snapshot>, revision: u64, retired_requests: std::collections::HashSet<String> }
 pub struct Coordinator { state: Mutex<State>, send_gate: Mutex<()>, clock:Arc<dyn Clock> }
 pub struct Operation {target:Target,cancel:Arc<Cancellation>,operation:Option<String>,session:String,clip:String,baseline:Option<u32>}
 impl Coordinator {
@@ -173,19 +200,23 @@ impl Coordinator {
         Self::with_clock(enabled,Arc::new(RealClock))
     }
     pub fn with_clock(enabled:bool,clock:Arc<dyn Clock>)->Self {
-        Self {state:Mutex::new(State {snapshot: Snapshot {revision:"0".into(),enabled,eligible:false,session_id:None,request_id:None,clip_id:None,operation_id:None,phase:"idle".into(),clipboard:ClipboardFact::NotWritten,input:InputFact::NotSent,reason:None,editor_result:None},target:None,cancel:None,stopping:false,disabled:false,uncertain_editor_receipt:None,last_terminal:None,revision:0}),send_gate:Mutex::new(()),clock}
+        Self {state:Mutex::new(State {snapshot: Snapshot {revision:"0".into(),enabled,eligible:false,session_id:None,request_id:None,clip_id:None,operation_id:None,phase:"idle".into(),clipboard:ClipboardFact::NotWritten,input:InputFact::NotSent,reason:None,editor_result:None,unresolved_editor:None},target:None,cancel:None,stopping:false,disabled:false,uncertain_editor_receipt:None,last_terminal:None,revision:0,retired_requests:Default::default()}),send_gate:Mutex::new(()),clock}
     }
     pub fn snapshot(&self) -> Snapshot {self.state.lock().unwrap_or_else(|e|e.into_inner()).snapshot.clone()}
     pub(crate) fn editor_request(&self, request: &Request) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.snapshot.session_id.as_ref() == Some(&request.session_id) &&
-            (matches!(state.target, Some(BoundTarget::Editor)) || state.snapshot.editor_result.is_some())) ||
+            (matches!(state.target, Some(BoundTarget::Editor)) ||
+                (state.snapshot.editor_result.is_some() && !matches!(state.target, Some(BoundTarget::Copy))))) ||
             state.uncertain_editor_receipt.as_ref().is_some_and(|s| s.session_id.as_ref() == Some(&request.session_id) &&
                 s.request_id.as_ref() == Some(&request.request_id) && s.clip_id.as_ref() == Some(&request.clip_id))
     }
     pub(crate) fn latest_receipt_or_snapshot(&self) -> Snapshot {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut snapshot = state.uncertain_editor_receipt.as_ref().or(state.last_terminal.as_ref()).unwrap_or(&state.snapshot).clone();
+        let mut snapshot = state.last_terminal.as_ref().unwrap_or(&state.snapshot).clone();
+        if state.uncertain_editor_receipt.is_some() && snapshot.editor_result.is_none() {
+            snapshot.unresolved_editor = Some(true);
+        }
         snapshot.revision.clone_from(&state.snapshot.revision);
         snapshot
     }
@@ -223,6 +254,7 @@ impl Coordinator {
         let eligible=s.snapshot.enabled && !s.stopping && !s.disabled && available;
         s.target = if eligible { target } else if copy && s.snapshot.enabled && !s.stopping { Some(BoundTarget::Copy) } else { None };
         s.snapshot.session_id=Some(session.into());s.snapshot.eligible=eligible;
+        s.retired_requests.clear();
         s.snapshot.request_id=None;s.snapshot.clip_id=None;s.snapshot.operation_id=None;
         s.snapshot.phase="bound".into();s.snapshot.clipboard=ClipboardFact::NotWritten;s.snapshot.input=InputFact::NotSent;s.snapshot.editor_result=None;
         s.snapshot.reason=if s.disabled{Some("input_state_unknown".into())}else{(!eligible).then(||"permission_unknown".into())};s.bump();
@@ -256,7 +288,7 @@ impl Coordinator {
     }
     fn begin_attempt(&self, s: &mut State, session: &str, request: &str, clip: &str, allow_copy: bool) -> Option<(Arc<Cancellation>, String)> {
         if s.snapshot.session_id.as_deref()!=Some(session) || (!allow_copy && (!s.snapshot.eligible || s.disabled)) || s.stopping || s.snapshot.operation_id.is_some(){return None;}
-        let cancel=Arc::new(Cancellation{desktop_stage:Default::default(),cancelled:AtomicBool::new(false),deadline:self.clock.now()+Duration::from_secs(3),clock:self.clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()});
+        let cancel=Arc::new(Cancellation{cleaning_failed:Default::default(),desktop_stage:Default::default(),cancelled:AtomicBool::new(false),deadline:self.clock.now()+Duration::from_secs(3),clock:self.clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()});
         s.cancel=Some(cancel.clone());s.snapshot.eligible=false;s.snapshot.phase="running".into();
         s.snapshot.request_id=Some(request.into());s.snapshot.clip_id=Some(clip.into());
         let operation = uuid::Uuid::new_v4().simple().to_string();
@@ -295,7 +327,12 @@ impl Coordinator {
             if !cancel.bind_ime(ime.permit().ok_or("permission_unknown")?){return Err("permission_unknown");}
             if !cancel.valid(){return Err("cancelled");}
             stage="write";
-            let receipt=writer.write(&clip,baseline,cancel.clone()).map_err(|fact|{clipboard=fact.clone();if !cancel.valid(){"cancelled"}else{match fact{ClipboardFact::Changed=>"clipboard_changed",ClipboardFact::Unknown=>"write_result_unknown",_=>"write_not_executed"}}})?;
+            let receipt=writer.write(&clip,baseline,cancel.clone()).map_err(|fact|{
+                clipboard=fact.clone();
+                if fact==ClipboardFact::NotWritten && cancel.cleaning_failed() { "cleaning_failed" }
+                else if !cancel.valid(){"cancelled"}
+                else{match fact{ClipboardFact::Changed=>"clipboard_changed",ClipboardFact::Unknown=>"write_result_unknown",_=>"write_not_executed"}}
+            })?;
             clipboard=ClipboardFact::Written;
             stage="after_write";
             if !cancel.valid(){return Err("cancelled");}
@@ -449,7 +486,7 @@ mod tests {
     #[test]fn auto_paste_cancel_diagnostic_does_not_recheck_target(){
         struct TargetChecks(Arc<AtomicUsize>);impl TargetValidity for TargetChecks{fn valid(&self)->bool{self.0.fetch_add(1,Ordering::SeqCst);true}}
         let clock=Arc::new(Time{base:Instant::now(),ms:AtomicUsize::new(0)});let checks=Arc::new(AtomicUsize::new(0));
-        let token=Cancellation{desktop_stage:Default::default(),cancelled:AtomicBool::new(false),deadline:clock.base+Duration::from_secs(3),clock:clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()};
+        let token=Cancellation{cleaning_failed:Default::default(),desktop_stage:Default::default(),cancelled:AtomicBool::new(false),deadline:clock.base+Duration::from_secs(3),clock:clock.clone(),target:std::sync::OnceLock::new(),request:std::sync::OnceLock::new(),ime:std::sync::OnceLock::new()};
         assert!(token.bind_target(Arc::new(TargetChecks(checks.clone()))));assert_eq!(token.diagnostic_state(),(false,false));token.cancel();assert_eq!(token.diagnostic_state(),(true,false));
         clock.ms.store(3000,Ordering::SeqCst);assert_eq!(token.diagnostic_state(),(true,true));assert_eq!(checks.load(Ordering::SeqCst),0);
     }
@@ -482,7 +519,10 @@ mod tests {
     fn fake(count:u32,hook:impl Fn(&str)+Send+Sync+'static)->Fake{Fake{e:Arc::new(Effects{sequence:AtomicU32::new(10),writes:AtomicUsize::new(0),sends:AtomicUsize::new(0),observes:AtomicUsize::new(0),checks:AtomicUsize::new(0),unknown_check:AtomicUsize::new(0),change_before:AtomicBool::new(false),count,hook:Box::new(hook)}),source:ImeSource::test_ready(observation().target),observation:observation(),final_observation:None}}
     fn desktop_run(coordinator: &Coordinator, ports: &Fake, list: bool) -> Snapshot {
         struct Watched;
-        impl TargetValidity for Watched { fn valid(&self) -> bool { true } }
+        impl TargetValidity for Watched {
+            fn valid(&self) -> bool { true }
+            fn desktop_ime_epoch(&self) -> Option<u32> { Some(1) }
+        }
         let attempt = coordinator.admit_desktop("a", "r", "1", ports.sequence(), list, Some(Arc::new(Watched))).unwrap();
         coordinator.run_desktop(attempt, ports)
     }
@@ -496,6 +536,32 @@ mod tests {
         (coordinator, ports)
     }
     #[test]
+    fn panel_revision_ime_change_back_to_idle_revokes_queued_write_and_final_send() {
+        struct Epoch(Arc<AtomicU32>);
+        impl TargetValidity for Epoch {
+            fn valid(&self) -> bool { true }
+            fn desktop_ime_epoch(&self) -> Option<u32> { Some(self.0.load(Ordering::Acquire)) }
+        }
+        for stage in ["before_empty", "after_write", "ready_checked"] {
+            let epoch = Arc::new(AtomicU32::new(1));
+            let events = epoch.clone();
+            let ports = fake(4, move |current| {
+                if current == stage {
+                    events.fetch_add(2, Ordering::AcqRel); // observed composition start then end
+                }
+            });
+            let coordinator = Coordinator::new(true);
+            assert!(coordinator.bind_desktop("a", &ports.observation));
+            let attempt = coordinator.admit_desktop("a", "r", "1", ports.sequence(), false,
+                Some(Arc::new(Epoch(epoch)))).unwrap();
+            let result = coordinator.run_desktop(attempt, &ports);
+            assert_eq!(result.input, InputFact::NotSent);
+            assert_eq!(ports.e.writes.load(Ordering::Acquire), usize::from(stage != "before_empty"));
+            assert_eq!(ports.e.sends.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
     fn desktop_candidate_without_ime_evidence_never_binds_or_dispatches() {
         let (coordinator, mut ports) = desktop_fixture(4);
         ports.observation.ime = Ime::Unknown;
@@ -507,6 +573,26 @@ mod tests {
         assert_eq!(ports.e.sends.load(Ordering::SeqCst), 0);
         assert!(!Coordinator::new(true).bind_desktop("b", &ports.observation));
     }
+    #[test]
+    fn panel_revision_unresolved_editor_does_not_mask_partial_or_unknown_dispatch() {
+        for count in [1, 2, 3, 5] {
+            let (coordinator, ports) = desktop_fixture(count);
+            let mut old = coordinator.snapshot();
+            old.phase = "terminal".into();
+            old.eligible = false;
+            old.editor_result = Some(EditorResult::Unknown);
+            old.operation_id = Some("e".repeat(32));
+            coordinator.state.lock().unwrap().uncertain_editor_receipt = Some(old.clone());
+            let delivered = desktop_run(&coordinator, &ports, false);
+            let main = coordinator.latest_receipt_or_snapshot();
+            assert_eq!(main.operation_id, delivered.operation_id);
+            assert_eq!(main.input, if count == 5 { InputFact::Unknown } else { InputFact::Partial });
+            assert_eq!(main.unresolved_editor, Some(true));
+            assert_eq!(coordinator.unknown_editor_receipt().unwrap().operation_id, old.operation_id);
+            assert_eq!(coordinator.snapshot().unresolved_editor, None);
+        }
+    }
+
     #[test]
     fn desktop_dispatch_counts_and_partial_lockout() {
         for count in 0..=4 {

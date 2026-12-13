@@ -70,3 +70,32 @@ it("parses and explains list_enter_v1 contract requests, confirmed copies, and n
     expect(parseAutoPasteSnapshot(bad)).toBeNull();
   }
 });
+it("accepts a distinct unresolved-editor flag only with terminal non-editor results", () => {
+  const latest = {
+    revision: "5", enabled: true, eligible: false, session_id: "a".repeat(32),
+    request_id: "copy", clip_id: "1", operation_id: "b".repeat(32), phase: "terminal",
+    clipboard: "written", input: "not_sent", reason: "copied", unresolved_editor: true,
+  };
+  expect(parseAutoPasteSnapshot(latest)).toEqual(latest);
+  for (const invalid of [
+    { ...latest, unresolved_editor: false },
+    { ...latest, unresolved_editor: null },
+    { ...latest, phase: "running", reason: null },
+    { ...latest, editor_result: "unknown", clipboard: "not_written", reason: null },
+  ]) expect(parseAutoPasteSnapshot(invalid)).toBeNull();
+});
+
+it("accepts cleaning_failed only before clipboard write or input", () => {
+  const failure = {
+    revision: "5", enabled: true, eligible: false, session_id: "a".repeat(32),
+    request_id: "clean", clip_id: "1", operation_id: "b".repeat(32), phase: "terminal",
+    clipboard: "not_written", input: "not_sent", reason: "cleaning_failed", unresolved_editor: true,
+  };
+  expect(parseAutoPasteSnapshot(failure)).toEqual(failure);
+  for (const invalid of [
+    { ...failure, clipboard: "written" },
+    { ...failure, input: "unknown" },
+    { ...failure, phase: "running" },
+    { ...failure, editor_result: "refused" },
+  ]) expect(parseAutoPasteSnapshot(invalid)).toBeNull();
+});

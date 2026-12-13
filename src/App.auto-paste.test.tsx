@@ -2,12 +2,28 @@
 import { cleanup, render, screen, fireEvent,act } from "@testing-library/react";
 import { afterEach, expect, it,vi } from "vitest";
 import App from "./App";
-import type { DesktopBridge } from "./lib/desktop";
+import { nativePanelControl, type DesktopBridge } from "./lib/desktop";
 import { parseStatusResult, type StatusResult } from "./lib/ipc";
 import type { AutoPasteSnapshot } from "./lib/auto-paste";
 afterEach(cleanup);
 const status:StatusResult={revision:"1",state:"paused",services:{listener:"ready",worker:"not_started",storage:"ready",hotkey:"ready",target_observer:"not_started"},capture:{user_enabled:false,admission_open:false,policy_epoch:1},counters:{observed:"1",captured:"1",persisted:"1",ignored:"0",superseded:"0",failed:"0",overloaded:"0",cancelled:"0"},queue:{items:0,bytes:0},history:{items:1,payload_bytes:100,favorites:0,revision:"1"},data_dir:"D:\\Synthetic",versions:{app:"0.1.0",schema:6,worker_protocol:1},last_paste:null};
 const state:AutoPasteSnapshot={revision:"1",enabled:true,eligible:true,session_id:"a".repeat(32),request_id:null,clip_id:null,operation_id:null,phase:"bound",clipboard:"not_written",input:"not_sent",reason:null};
+it("shows both the latest partial desktop send and the earlier unresolved editor warning", async () => {
+  const reply = {
+    ...state, revision: "5", eligible: false, request_id: "partial", clip_id: "1",
+    operation_id: "b".repeat(32), phase: "terminal", clipboard: "written",
+    input: "partial", reason: "input_result_unknown", unresolved_editor: true,
+  } as const;
+  const bridge: DesktopBridge = {
+    available: true, status: async () => status, setEnabled: async () => status,
+    list: async request_id => ({ request_id, normalized_query: "", summaries: [], next_cursor: null }),
+    subscribe: async () => () => {}, getText: vi.fn(),
+  };
+  render(<App bridge={bridge} panelControl={{ ...nativePanelControl, available: false, autoPasteState: async () => reply }} />);
+  fireEvent.click(await screen.findByRole("button", { name: "查看最近回贴状态" }));
+  await screen.findByText(/输入结果不确定.*请检查按键状态/);
+  expect(screen.getByRole("alert").textContent).toContain("此前的配套编辑器回贴结果仍不确定");
+});
 function fixture(
   capability: boolean | "legacy" = true,
   editorResult?: AutoPasteSnapshot["editor_result"],
@@ -114,6 +130,19 @@ it("rejected requestListEnter shows uncertainty notice and never retries or fall
   await screen.findByText("回贴或复制结果不确定，请先核对剪贴板或原应用；不会自动重试。");
   expect(f.listEnter).toHaveBeenCalledTimes(1);
   expect(f.copy).not.toHaveBeenCalled();
+});
+it("describes cleaning failure as an observed pre-write result and does not retry", async () => {
+  const f = fixture(true, undefined, {
+    listEnterReply: { clipboard: "not_written", input: "not_sent", reason: "cleaning_failed" },
+  });
+  await browse();
+  const list = screen.getByRole("list", { name: "历史条目" });
+  fireEvent.keyDown(list, { key: "Enter", code: "Enter" });
+  fireEvent.keyUp(list, { key: "Enter", code: "Enter" });
+  await screen.findByText(/自动清洗失败.*未写入剪贴板.*未发送粘贴指令.*复制原文/);
+  expect(f.listEnter).toHaveBeenCalledTimes(1);
+  expect(f.copy).not.toHaveBeenCalled();
+  expect(f.paste).not.toHaveBeenCalled();
 });
 it("composition-ending Enter on browse list cannot authorize requestListEnter", async () => {
   const f = fixture(); await browse(); const list = screen.getByRole("list", { name: "历史条目" });

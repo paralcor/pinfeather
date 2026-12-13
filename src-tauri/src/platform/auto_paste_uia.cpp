@@ -283,11 +283,46 @@ static bool desktop_text_input(CONTROLTYPEID type, bool native, bool text, bool 
     }
 }
 
+enum EditEvidence { MissingPattern, Writable, ReadOnly, QueryFailed };
+static EditEvidence value_evidence(IUIAutomationElement* element) {
+    Com<IUIAutomationValuePattern> value;
+    HRESULT hr=element->GetCurrentPatternAs(UIA_ValuePatternId,IID_PPV_ARGS(value.out()));
+    if(hr==UIA_E_NOTSUPPORTED || hr==E_NOINTERFACE || (hr==S_OK && !value.p)) return MissingPattern;
+    BOOL read_only=TRUE;
+    if(hr!=S_OK || !value.p || value->get_CurrentIsReadOnly(&read_only)!=S_OK) return QueryFailed;
+    return read_only ? ReadOnly : Writable;
+}
+
+static EditEvidence text_evidence(IUIAutomationElement* element) {
+    Com<IUIAutomationTextPattern> text;
+    HRESULT hr=element->GetCurrentPatternAs(UIA_TextPatternId,IID_PPV_ARGS(text.out()));
+    if(hr==UIA_E_NOTSUPPORTED || hr==E_NOINTERFACE || (hr==S_OK && !text.p)) return MissingPattern;
+    Com<IUIAutomationTextRange> document;
+    if(hr!=S_OK || !text.p || text->get_DocumentRange(document.out())!=S_OK || !document.p)
+        return QueryFailed;
+    VARIANT attr; VariantInit(&attr);
+    hr=document->GetAttributeValue(UIA_IsReadOnlyAttributeId,&attr);
+    EditEvidence evidence=QueryFailed;
+    if(hr==S_OK && attr.vt==VT_BOOL)
+        evidence=attr.boolVal==VARIANT_FALSE ? Writable : ReadOnly;
+    VariantClear(&attr);
+    return evidence;
+}
+
+static bool desktop_writable(CONTROLTYPEID type,bool native,EditEvidence value,EditEvidence text,bool edit) {
+    if(value==ReadOnly || text==ReadOnly || value==QueryFailed || text==QueryFailed) return false;
+    return (value==Writable || text==Writable) &&
+        desktop_text_input(type,native,text==Writable,value==Writable,edit);
+}
+
 static DWORD desktop_ime(HRESULT active_hr, bool active, HRESULT conversion_hr, bool conversion) {
     return active_hr==S_OK && conversion_hr==S_OK ? ime_from_ranges(active,conversion) : 0;
 }
 
 #ifdef PF_TEST_FIXTURES
+extern "C" bool pf_test_desktop_writable(CONTROLTYPEID type, int value, int text) {
+    return desktop_writable(type,false,static_cast<EditEvidence>(value),static_cast<EditEvidence>(text),true);
+}
 extern "C" bool pf_test_desktop_text_input(CONTROLTYPEID type, bool native, bool text, bool value, bool text_edit) {
     return desktop_text_input(type,native,text,value,text_edit);
 }
@@ -306,31 +341,18 @@ extern "C" bool pf_desktop_observe(PfObservation* out) {
     bool allowed=[&]() {
         Com<IUIAutomation> automation; Com<IUIAutomationElement> element,second;
         if(FAILED(init) || FAILED(CoCreateInstance(CLSID_CUIAutomation,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(automation.out()))) ||
-            !automation.p || FAILED(automation->GetFocusedElement(element.out())) || !element.p) return edit;
+            !automation.p || automation->GetFocusedElement(element.out())!=S_OK || !element.p) return false;
         int pid=0; BOOL value=FALSE;
-        if(FAILED(element->get_CurrentProcessId(&pid)) || static_cast<DWORD>(pid)!=before.pid) return false;
-        if(FAILED(element->get_CurrentHasKeyboardFocus(&value)) || !value) return false;
-        if(FAILED(element->get_CurrentIsPassword(&value)) || value) return false;
-        if(FAILED(element->get_CurrentIsEnabled(&value)) || !value) return false;
+        if(element->get_CurrentProcessId(&pid)!=S_OK || static_cast<DWORD>(pid)!=before.pid) return false;
+        if(element->get_CurrentHasKeyboardFocus(&value)!=S_OK || !value) return false;
+        if(element->get_CurrentIsPassword(&value)!=S_OK || value) return false;
+        if(element->get_CurrentIsEnabled(&value)!=S_OK || !value) return false;
         CONTROLTYPEID type=0;
-        if(FAILED(element->get_CurrentControlType(&type))) return false;
-
-        Com<IUIAutomationValuePattern> pattern;
-        bool has_value=SUCCEEDED(element->GetCurrentPatternAs(UIA_ValuePatternId,IID_PPV_ARGS(pattern.out()))) && pattern.p;
-        if(has_value && (FAILED(pattern->get_CurrentIsReadOnly(&value)) || value)) return false;
+        if(element->get_CurrentControlType(&type)!=S_OK) return false;
 
         Com<IUIAutomationTextEditPattern> text_edit;
-        bool has_text_edit=SUCCEEDED(element->GetCurrentPatternAs(UIA_TextEditPatternId,IID_PPV_ARGS(text_edit.out()))) && text_edit.p;
-        Com<IUIAutomationTextPattern> text; Com<IUIAutomationTextRange> document;
-        bool has_text=SUCCEEDED(element->GetCurrentPatternAs(UIA_TextPatternId,IID_PPV_ARGS(text.out()))) && text.p;
-        if(!desktop_text_input(type,edit,has_text,has_value,has_text_edit)) return false;
-        if(has_text && SUCCEEDED(text->get_DocumentRange(document.out())) && document.p) {
-            VARIANT attr; VariantInit(&attr);
-            bool readonly=SUCCEEDED(document->GetAttributeValue(UIA_IsReadOnlyAttributeId,&attr)) &&
-                attr.vt==VT_BOOL && attr.boolVal==VARIANT_TRUE;
-            VariantClear(&attr);
-            if(readonly) return false;
-        }
+        bool has_text_edit=element->GetCurrentPatternAs(UIA_TextEditPatternId,IID_PPV_ARGS(text_edit.out()))==S_OK && text_edit.p;
+        if(!desktop_writable(type,edit,value_evidence(element.p),text_evidence(element.p),has_text_edit)) return false;
         if(has_text_edit) {
             Com<IUIAutomationTextRange> active,conversion;
             HRESULT active_hr=text_edit->GetActiveComposition(active.out());
@@ -346,8 +368,8 @@ extern "C" bool pf_desktop_observe(PfObservation* out) {
             if(!edit || FAILED(element->get_CurrentNativeWindowHandle(&element_hwnd)) ||
                 reinterpret_cast<HWND>(element_hwnd)!=focus) return false;
         }
-        return SUCCEEDED(automation->GetFocusedElement(second.out())) && second.p &&
-            SUCCEEDED(automation->CompareElements(element.p,second.p,&value)) && value;
+        return automation->GetFocusedElement(second.out())==S_OK && second.p &&
+            automation->CompareElements(element.p,second.p,&value)==S_OK && value;
     }();
     if(SUCCEEDED(init)) CoUninitialize();
     if(!allowed || !pf_desktop_target(&after) || !after.normal || !after.desktop || !same_native(before,after)) return false;
@@ -419,6 +441,9 @@ enum WatchReason:DWORD {Matched=0,Missing=1,NotReady=2,Invalid=3,Stopped=4,Valid
 enum InvalidSource:DWORD {NoInvalidSource=0,HooksFailed=1,ReadyUnconfirmed=2,WaitFailed=3,PostFailure=4,TicketFailure=5,AckFailure=6};
 struct Watch {
     HWND top,focus,panel; DWORD pid;
+    // Per-origin monotonic permit: 0 unavailable, 1 armed, 2 retired.
+    // WinEvents are vetoes, not a claim that a provider reports every change.
+    std::atomic<DWORD> ime_epoch{0};
     PfObservation origin{};
     std::atomic<bool> invalid{false},stop{false},ready{false};
     std::atomic<unsigned long> policy{0};
@@ -512,6 +537,11 @@ extern "C" bool pf_watch_test_drain_gap() {
 #endif
 static void CALLBACK event(HWINEVENTHOOK,DWORD kind,HWND window,LONG object,LONG child,DWORD,DWORD generated_ms) {
     Watch* w=current_watch;if(!w||w->stop) return;
+    if(kind==EVENT_OBJECT_IME_SHOW || kind==EVENT_OBJECT_IME_HIDE ||
+        kind==EVENT_OBJECT_IME_CHANGE || kind==EVENT_OBJECT_TEXTEDIT_CONVERSIONTARGETCHANGED) {
+        w->ime_epoch.store(2);
+        return;
+    }
     PfWinEventSample timing{};
     if(w->timing_enabled&&kind==EVENT_OBJECT_FOCUS&&w->focus_sequence!=MAXDWORD){
         LARGE_INTEGER tick{};
@@ -544,6 +574,7 @@ static Watch* start_watch(unsigned long long top,unsigned long long focus,unsign
         auto focus=SetWinEventHook(EVENT_OBJECT_FOCUS,EVENT_OBJECT_FOCUS,nullptr,event,0,0,WINEVENT_OUTOFCONTEXT);
         auto destroy=SetWinEventHook(EVENT_OBJECT_DESTROY,EVENT_OBJECT_DESTROY,nullptr,event,0,0,WINEVENT_OUTOFCONTEXT);
         if(!foreground||!focus||!destroy)invalidate(w,HooksFailed);
+        HWINEVENTHOOK ime=nullptr, conversion=nullptr;
         // Product capture samples its first identity only after all three hooks
         // are installed. Changes queued during the sample go through the same pump.
         if(bind_desktop) {
@@ -552,6 +583,15 @@ static Watch* start_watch(unsigned long long top,unsigned long long focus,unsign
                 w->top=reinterpret_cast<HWND>(w->origin.window);
                 w->focus=reinterpret_cast<HWND>(w->origin.focus);
                 w->pid=w->origin.pid;
+                // Install on this same pump before the first UIA sample. Do
+                // not disable the copy-only panel if either hook is missing.
+                if(w->pid) {
+                    ime=SetWinEventHook(EVENT_OBJECT_IME_SHOW,EVENT_OBJECT_IME_CHANGE,nullptr,event,w->pid,0,WINEVENT_OUTOFCONTEXT);
+                    conversion=SetWinEventHook(EVENT_OBJECT_TEXTEDIT_CONVERSIONTARGETCHANGED,
+                        EVENT_OBJECT_TEXTEDIT_CONVERSIONTARGETCHANGED,nullptr,event,w->pid,0,WINEVENT_OUTOFCONTEXT);
+                    DWORD unarmed=0;
+                    if(ime && conversion)w->ime_epoch.compare_exchange_strong(unarmed,1);
+                }
             }
         }
         w->ready=true;
@@ -563,6 +603,8 @@ static Watch* start_watch(unsigned long long top,unsigned long long focus,unsign
         if(foreground&&!UnhookWinEvent(foreground))w->cleanup_ok=false;
         if(focus&&!UnhookWinEvent(focus))w->cleanup_ok=false;
         if(destroy&&!UnhookWinEvent(destroy))w->cleanup_ok=false;
+        if(ime&&!UnhookWinEvent(ime))w->cleanup_ok=false;
+        if(conversion&&!UnhookWinEvent(conversion))w->cleanup_ok=false;
         current_watch=nullptr;
     });}catch(...){delete w;return nullptr;}
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(300);
@@ -586,9 +628,31 @@ static bool watch_current_state(Watch* w,WatchReason* reason=nullptr){
     if(w->policy.load()&4){if(reason)*reason=PolicyInvalid;return false;}
     if(reason)*reason=Matched;return true;
 }
-extern "C" bool pf_watch_current(void* pointer){return watch_current_state(static_cast<Watch*>(pointer));}
+extern "C" DWORD pf_desktop_ime_epoch(void* pointer) {
+    auto w=static_cast<Watch*>(pointer);
+    return w ? w->ime_epoch.load() : 0;
+}
+extern "C" bool pf_watch_current(void* pointer){
+    return watch_current_state(static_cast<Watch*>(pointer)) && pf_desktop_ime_epoch(pointer)!=2;
+}
+#ifdef PF_TEST_FIXTURES
+extern "C" bool pf_test_desktop_ime_revocation(DWORD kind) {
+    Watch w(nullptr,nullptr,nullptr,1);
+    w.ready=true;
+    w.ime_epoch=1;
+    if(!pf_watch_current(&w))return false;
+    auto saved=current_watch;
+    current_watch=&w;
+    event(nullptr,kind,nullptr,0,0,0,0);
+    bool retired=!pf_watch_current(&w);
+    event(nullptr,EVENT_OBJECT_IME_HIDE,nullptr,0,0,0,0);
+    current_watch=saved;
+    return retired && !pf_watch_current(&w) && pf_desktop_ime_epoch(&w)==2;
+}
+#endif
 extern "C" bool pf_watch_current_reason(void* pointer,DWORD* output){
     WatchReason reason=Matched;bool result=watch_current_state(static_cast<Watch*>(pointer),&reason);
+    if(result && pf_desktop_ime_epoch(pointer)==2){reason=Invalid;result=false;}
     if(output)*output=reason;return result;
 }
 extern "C" bool pf_watch_valid_ex(void* pointer,PfWatchDiagnostic* out) {

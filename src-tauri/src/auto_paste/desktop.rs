@@ -3,6 +3,7 @@ use super::*;
 pub(super) const WRITE: u8 = 1;
 pub(super) const COPY: u8 = 2;
 const DISPATCHED: u8 = 3;
+pub(super) const VERIFY: u8 = 4;
 
 pub(crate) struct DesktopOperation {
     target: Option<Target>,
@@ -13,12 +14,30 @@ pub(crate) struct DesktopOperation {
 }
 
 impl Coordinator {
+    pub(super) fn editor_list_copy(
+        &self, cancel: Arc<Cancellation>, snapshot: Snapshot, baseline: Option<u32>, ports: &dyn Ports,
+    ) -> Snapshot {
+        self.run_desktop(DesktopOperation { target: None, cancel, snapshot, baseline, list: true }, ports)
+    }
     pub(crate) fn bind_desktop(&self, session: &str, observation: &Observation) -> bool {
         self.bind_target(session, observation.desktop_eligible().then(|| BoundTarget::Desktop(observation.target.clone()))).1
     }
 
     pub(crate) fn admit_desktop(&self, session: &str, request: &str, clip: &str, baseline: Option<u32>, list: bool, guard: Option<Arc<dyn TargetValidity>>) -> Option<DesktopOperation> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if list && state.snapshot.can_copy_after_failure() && !state.stopping
+            && matches!(state.target, Some(BoundTarget::Copy | BoundTarget::Desktop(_)))
+            && state.snapshot.session_id.as_deref() == Some(session) {
+            // The old send capability is spent. Only a fresh list gesture
+            // on the still-ready panel can request an independent copy.
+            let previous = state.snapshot.request_id.clone()?;
+            if previous == request || state.retired_requests.contains(request) { return None; }
+            state.retired_requests.insert(previous);
+            state.snapshot.operation_id = None;
+            state.snapshot.editor_result = None;
+            state.target = Some(BoundTarget::Copy);
+            state.snapshot.phase = "bound".into();
+        }
         let target = match &state.target {
             Some(BoundTarget::Desktop(target)) if guard.is_some() && state.snapshot.eligible && !state.disabled => Some(target.clone()),
             Some(BoundTarget::Desktop(_)) if list && state.disabled => None,
@@ -26,7 +45,11 @@ impl Coordinator {
             _ => return None,
         };
         let (cancel, _) = self.begin_attempt(&mut state, session, request, clip, list)?;
-        if let Some(guard) = guard { let bound = cancel.bind_target(guard); debug_assert!(bound); }
+        if target.is_some() {
+            let bound = cancel.bind_target(guard?);
+            debug_assert!(bound);
+            cancel.desktop_stage.store(VERIFY, Ordering::Release);
+        }
         Some(DesktopOperation { target, cancel, snapshot: state.snapshot.clone(), baseline, list })
     }
 
@@ -96,6 +119,7 @@ impl DesktopOperation {
         self.cancel.desktop_stage.store(WRITE, Ordering::Release);
         let receipt = match self.write(writer.as_mut(), baseline, result) {
             Ok(receipt) => receipt,
+            Err("cleaning_failed") => return Err("cleaning_failed"),
             Err(_) if self.list && result.clipboard == ClipboardFact::NotWritten &&
                 self.cancel.check_validity() == Err(ValidityFailure::TargetInvalid) =>
                 return self.copy(ports, writer.as_mut(), baseline, hidden, result),
@@ -114,6 +138,9 @@ impl DesktopOperation {
         self.check_request()?;
         if self.cancel.desktop_stage.compare_exchange(WRITE, DISPATCHED, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Err("cancelled");
+        }
+        if self.cancel.target.get().and_then(|target| target.desktop_ime_epoch()) != Some(1) {
+            return Err("target_changed");
         }
         result.input = InputFact::Unknown;
         result.input = match ports.send() {
@@ -136,7 +163,12 @@ impl DesktopOperation {
         match writer.write(self.snapshot.clip_id.as_deref().unwrap(), baseline, self.cancel.clone()) {
             Ok(receipt) => { result.clipboard = ClipboardFact::Written; Ok(receipt) }
             Err(fact) => {
-                let reason = match fact { ClipboardFact::Changed => "clipboard_changed", ClipboardFact::Unknown => "write_result_unknown", _ => "write_not_executed" };
+                let reason = match fact {
+                    ClipboardFact::NotWritten if self.cancel.cleaning_failed() => "cleaning_failed",
+                    ClipboardFact::Changed => "clipboard_changed",
+                    ClipboardFact::Unknown => "write_result_unknown",
+                    _ => "write_not_executed",
+                };
                 result.clipboard = fact;
                 Err(reason)
             }

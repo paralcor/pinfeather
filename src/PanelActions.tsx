@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { usesQuickCollectionShortcut, type HotkeySettingsControl } from "./lib/hotkey-settings";
 
 const storageKey = "pinfeather.panel-actions.v1";
 type Choices = { click: boolean; hover: boolean };
@@ -29,7 +30,37 @@ export function usePanelActions(enabled: boolean) {
   return { choices, update, unsaved };
 }
 
-export function PanelActions({ choices, update, unsaved, eligible }: ReturnType<typeof usePanelActions> & { eligible: boolean }) {
+export function useQuickCollectionShortcutConflict(control: HotkeySettingsControl, enabled: boolean) {
+  const [conflict, setConflict] = useState(false);
+  useEffect(() => {
+    setConflict(false);
+    if (!enabled || !control.available) return;
+    let active = true;
+    let latest = 0;
+    let off: (() => void) | undefined;
+    async function read() {
+      const sequence = ++latest;
+      try {
+        const result = await control.snapshot();
+        if (active && sequence === latest) {
+          setConflict(usesQuickCollectionShortcut(result.configured) || usesQuickCollectionShortcut(result.active));
+        }
+      } catch { /* Keep the last confirmed state. The explicit button remains available. */ }
+    }
+    void (async () => {
+      try {
+        off = await control.subscribe(() => { if (active) void read(); });
+        if (!active) { off(); return; }
+      } catch { /* Read once when subscriptions are unavailable. */ }
+      if (active) await read();
+    })();
+    return () => { active = false; off?.(); };
+  }, [control, enabled]);
+  return conflict;
+}
+
+export function PanelActions({ choices, update, unsaved, eligible, appendAvailable, appendShortcutConflict }:
+  ReturnType<typeof usePanelActions> & { eligible: boolean; appendAvailable: boolean; appendShortcutConflict: boolean }) {
   return <details className="panel-actions">
     <summary>面板操作{choices.click ? eligible ? " · 单击回贴" : " · 单击仅预览" : ""}</summary>
     <div className="toolbar">
@@ -37,7 +68,8 @@ export function PanelActions({ choices, update, unsaved, eligible }: ReturnType<
       <label><input type="checkbox" checked={choices.hover} onChange={e => update({ hover: e.target.checked })} /> 悬停预览</label>
     </div>
     <p>单击条目正文可回贴纯文本。目标不可用或点击「查看正文」时只预览。悬停不会写入。</p>
-    <p>Ctrl+1–9 快用前九条。浏览列表时，Enter 或 Shift+Enter 复用纯文本，目标不可用时只复制。Ctrl+D 切换收藏，Ctrl+Shift+S 加入当前集合，单列按 Tab 查看预览。</p>
+    <p>Ctrl+1–9 快用前九条。浏览列表时，Enter 或 Shift+Enter 复用纯文本，目标不可用时只复制。Ctrl+D 切换收藏，单列按 Tab 查看预览。</p>
+    {appendAvailable && <p>选中条目后可点击「加入快捷集合」。{!appendShortcutConflict && "在列表中也可按 Ctrl+Shift+S。"}有文字时加入文字，其余 PNG 条目加入图片。</p>}
     {unsaved && <p role="status">设置仅在当前窗口生效。</p>}
   </details>;
 }

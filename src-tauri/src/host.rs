@@ -1368,7 +1368,10 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
         for _ in 0..4 {match queries.try_recv(){
             Ok(Query::AutoCopy(id,baseline,cancel,permit,reply))=>{
                 use crate::auto_paste::ClipboardFact;
-                let(result,receipt)=execute_copy_checked(shared,store,CopySource::ReuseText(id),cancel.deadline(),Some((baseline,cancel)));
+                let(result,receipt)=execute_copy_checked(shared,store,CopySource::ReuseText(id),cancel.deadline(),Some((baseline,cancel.clone())));
+                if matches!(&result, Err(f) if !f.may_have_written && f.error.code == ErrorCode::CleaningFailed) {
+                    cancel.mark_cleaning_failure();
+                }
                 let result=match result{Ok(_)=>receipt.ok_or(ClipboardFact::Unknown),Err(f)=>Err(if f.error.code==ErrorCode::ClipboardChanged{ClipboardFact::Changed}else if f.may_have_written{ClipboardFact::Unknown}else{ClipboardFact::NotWritten})};
                 drop(permit);let _=reply.send(result);shared.wake.notify_all();
             }
@@ -1428,6 +1431,9 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
                 } else {
                     Err(ContractError::new(ErrorCode::TargetChanged, "editor paste no longer active"))
                 };
+                if matches!(&result, Err(e) if e.code == ErrorCode::CleaningFailed) {
+                    cancel.mark_cleaning_failure();
+                }
                 let _ = reply.send(result);
             }
             Ok(Query::Png(id, deadline, reply)) => {

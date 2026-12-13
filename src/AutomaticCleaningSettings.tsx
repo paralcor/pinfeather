@@ -145,6 +145,7 @@ export function AutomaticCleaningSettingsPanel({ control, closing }: {
       复用历史纯文本时应用规则
     </label>
     <p className="notice">匹配条件取自历史原文，命中的规则按列表顺序执行。详情中的「复制原文」可直接使用保存的纯文本。</p>
+    <p className="notice">历史含 HTML 时，「从 HTML 提取文字」会重新读取保存的 HTML，覆盖前面规则的结果。需要继续加工时，将提取规则排在这些规则前。</p>
     {saved?.error && <p role="alert" className="error">{saved.error}</p>}
     {saved && !saved.error && <>
       <ol className="cleaning-rules">

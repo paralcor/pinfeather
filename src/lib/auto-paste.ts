@@ -6,6 +6,7 @@ export interface AutoPasteSnapshot {
   clipboard:"not_written"|"written"|"changed"|"unknown";
   input:"not_sent"|"zero"|"complete"|"partial"|"unknown"; reason:string|null;
   editor_result?:"committed"|"refused"|"unknown";
+  unresolved_editor?: true;
 }
 export interface AutoPasteControl {
   snapshot():Promise<AutoPasteSnapshot>;
@@ -27,12 +28,14 @@ export function parseAutoPasteSnapshot(value:unknown):AutoPasteSnapshot|null {
   const keys = Object.keys(v).sort().join(",");
   const legacyKeys = "clip_id,clipboard,eligible,enabled,input,operation_id,phase,reason,request_id,revision,session_id";
   const editorKeys = "clip_id,clipboard,editor_result,eligible,enabled,input,operation_id,phase,reason,request_id,revision,session_id";
-  if(keys !== legacyKeys && keys !== editorKeys)return null;
+  const unresolvedKeys = legacyKeys + ",unresolved_editor";
+  if(keys !== legacyKeys && keys !== editorKeys && keys !== unresolvedKeys)return null;
   if(typeof v.revision!=="string"||!/^(0|[1-9][0-9]*)$/.test(v.revision)||BigInt(v.revision)>18446744073709551615n)return null;
   if(typeof v.enabled!=="boolean"||typeof v.eligible!=="boolean"||v.eligible&&!v.enabled)return null;
   if(!["idle","bound","running","terminal"].includes(v.phase as string)||!["not_written","written","changed","unknown"].includes(v.clipboard as string)||!["not_sent","zero","complete","partial","unknown"].includes(v.input as string))return null;
-  if(v.reason!==null&&!["copied","permission_unknown","input_state_unknown","input_result_unknown","cancelled","clipboard_changed","clipboard_check_unknown","busy","target_changed","timeout","write_result_unknown","write_not_executed"].includes(v.reason as string))return null;
+  if(v.reason!==null&&!["copied","cleaning_failed","permission_unknown","input_state_unknown","input_result_unknown","cancelled","clipboard_changed","clipboard_check_unknown","busy","target_changed","timeout","write_result_unknown","write_not_executed"].includes(v.reason as string))return null;
   if(v.reason==="copied"&&(v.phase!=="terminal"||v.clipboard!=="written"||v.input!=="not_sent"))return null;
+  if(v.reason==="cleaning_failed"&&(v.phase!=="terminal"||v.clipboard!=="not_written"||v.input!=="not_sent"))return null;
   for(const name of ["session_id","operation_id"]){if(v[name]!==null&&(typeof v[name]!=="string"||!/^[a-fA-F0-9]{32}$/.test(v[name])))return null;}
   if(v.request_id!==null||v.clip_id!==null){if(!parseCopyClipTextRequest({request_id:v.request_id,clip_id:v.clip_id}).ok)return null;}
   const active=v.phase==="running"||v.phase==="terminal";
@@ -44,6 +47,7 @@ export function parseAutoPasteSnapshot(value:unknown):AutoPasteSnapshot|null {
   if(keys === editorKeys && (v.phase !== "terminal" || v.input !== "not_sent" ||
     v.clipboard !== "not_written" || v.reason !== null ||
     !["committed", "refused", "unknown"].includes(v.editor_result as string)))return null;
+  if(keys === unresolvedKeys && (v.phase !== "terminal" || v.unresolved_editor !== true))return null;
   return v as unknown as AutoPasteSnapshot;
 }
 export function autoPasteMessage(value:AutoPasteSnapshot):string {
@@ -70,6 +74,7 @@ export function autoPasteMessage(value:AutoPasteSnapshot):string {
     return `已复制，未发送粘贴指令；${detail}，请先核对剪贴板。`;
   }
   if(value.phase==="terminal"&&value.reason==="write_not_executed")return "未写入剪贴板，未发送粘贴指令。";
+  if(value.phase==="terminal"&&value.reason==="cleaning_failed")return "自动清洗失败，未写入剪贴板，未发送粘贴指令。请检查自动清洗规则，或选择「复制原文」。";
   if(value.phase==="terminal")return "回贴已取消，未发送粘贴指令。";
   return value.eligible?"按 Enter 或点击「回贴原应用」回贴当前条目。":"当前目标不支持自动回贴；按 Enter 将仅复制当前条目。";
 }
