@@ -1216,17 +1216,69 @@ fn m2_pipeline_timeout_retains_borrowed_listener_and_same_capture_owner_on_retry
 fn copied(f:&Fixture)->CopyClipTextResult{f.runtime.copy_clip_text(request()).unwrap()}
 
 fn automatic_cleaning_fixture(config: &[u8], body: &str) -> Fixture {
+    automatic_cleaning_fixture_formats(config, vec![text(body)])
+}
+
+fn automatic_cleaning_fixture_formats(config: &[u8], formats: Vec<WireFormat>) -> Fixture {
     let root = PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").expect("isolated test root required"));
     assert!(root.is_absolute());
     let dir = root.join(format!("automatic-cleaning-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("automatic-cleaning.json"), config).unwrap();
-    copy_fixture(vec![text(body)], Some(&dir))
+    copy_fixture(formats, Some(&dir))
 }
 
 fn last_written_text(f: &Fixture) -> Vec<u8> {
     f.control.written.lock().unwrap().transferred.iter().rev()
         .find(|(format, _)| format == "CF_UNICODETEXT").unwrap().1.clone()
+}
+
+#[test]
+fn safe_automatic_cleaning_rejects_hidden_or_reordered_text_in_all_reuse_queues() {
+    use crate::auto_paste::{Cancellation, ClipboardFact, InputFact};
+    let config = br#"{"schema_version":1,"enabled":true,"rules":[
+        {"enabled":true,"source":"","kind":"html","contains":"","action":"html_to_text"}
+    ]}"#;
+    let original = "会议 安排";
+    for html in [
+        r#"<span>会议 安排</span><span hidden>内部备注</span>"#,
+        r#"<span style="display:none">内部备注</span><span>会议 安排</span>"#,
+        r#"<span style="visibility:hidden">内部备注</span><span>会议 安排</span>"#,
+        r#"<link rel="stylesheet" href="/style.css"><span>会议 安排</span><span class="hidden">内部备注</span>"#,
+        r#"<span>安排</span><span>会议</span>"#,
+        r#"<span>会议&#x200b; 安排</span>"#,
+    ] {
+        let f = automatic_cleaning_fixture_formats(config, vec![
+            text(original), WireFormat { name: "HTML Format".into(), data: STANDARD.encode(html) },
+        ]);
+        assert_outcome(copied(&f), CopyOutcome::NotWritten, Some(ErrorCode::CleaningFailed));
+        let token = Arc::new(Cancellation::new(Instant::now() + Duration::from_secs(3)));
+        assert_eq!(f.runtime.read_editor_paste_text("1", &token).unwrap_err().code, ErrorCode::CleaningFailed);
+        let ports = auto_ports(&f);
+        let result = auto_coordinator().execute("a", "r", "1", &*ports);
+        assert_eq!((result.clipboard, result.input), (ClipboardFact::NotWritten, InputFact::NotSent));
+        assert_eq!(ports.sends.load(Ordering::Acquire), 0);
+        assert_eq!(f.control.written.lock().unwrap().created, 0);
+
+        let raw = f.runtime.copy_clip(request(), WriteFormat::Text).unwrap();
+        assert_eq!(raw.outcome, CopyOutcome::Copied);
+        assert_eq!(last_written_text(&f), STANDARD.decode(text(original).data).unwrap());
+    }
+}
+
+#[test]
+fn safe_automatic_cleaning_copies_verified_html_layout_and_text_normally() {
+    let f = automatic_cleaning_fixture_formats(
+        br#"{"schema_version":1,"enabled":true,"rules":[
+            {"enabled":true,"source":"","kind":"html","contains":"","action":"html_to_text"}
+        ]}"#,
+        vec![
+            text("A & B\r\nC"),
+            WireFormat { name: "HTML Format".into(), data: STANDARD.encode(b"<p>A &amp; B</p><p>C</p>") },
+        ],
+    );
+    assert_eq!(copied(&f).outcome, CopyOutcome::Copied);
+    assert_eq!(last_written_text(&f), STANDARD.decode(text("A & B\nC").data).unwrap());
 }
 
 #[test]

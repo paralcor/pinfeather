@@ -155,8 +155,12 @@ impl Settings {
             } else {
                 applied.text.as_ref()
             };
-            applied.text = Cow::Owned(clean_text::transform_before(source, &[rule.action], deadline)
-                .map_err(|error| if error.code == ErrorCode::Timeout { error } else { cleaning_failure() })?);
+            let cleaned = clean_text::transform_before(source, &[rule.action], deadline)
+                .map_err(|error| if error.code == ErrorCode::Timeout { error } else { cleaning_failure() })?;
+            if rule.action == Action::HtmlToText {
+                check_html_output(input.text, &cleaned, input.has_html)?;
+            }
+            applied.text = Cow::Owned(cleaned);
             applied.matched.push(index);
         }
         check_deadline(deadline)?;
@@ -164,17 +168,55 @@ impl Settings {
     }
 }
 
+fn text_without_layout(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().filter(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+fn check_html_output(original: &str, extracted: &str, alternate_format: bool) -> ContractResult<()> {
+    // The captured Unicode body is what the history preview displays. A
+    // tokenizer cannot resolve browser CSS, remote stylesheets or DOM state.
+    // Accept companion HTML only as a second layout of the exact same text.
+    let mut original = text_without_layout(original);
+    let mut extracted = text_without_layout(extracted);
+    let verified = if alternate_format {
+        original.eq(extracted)
+    } else {
+        // Literal markup already appears in the Unicode preview. Removing its
+        // characters is safe, while decoding unseen characters is forbidden.
+        extracted.all(|next| original.by_ref().any(|c| c == next))
+    };
+    if !verified {
+        return Err(cleaning_failure());
+    }
+    Ok(())
+}
+
 fn html_fragment(bytes: &[u8]) -> ContractResult<&str> {
     let bytes = bytes.split(|byte| *byte == 0).next().unwrap_or_default();
-    if !bytes.starts_with(b"Version:") {
-        return std::str::from_utf8(bytes).map_err(|_| cleaning_failure());
+    let content = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let prefix = &content[..content.len().min(4096)];
+    let markup = prefix.iter().position(|byte| *byte == b'<');
+    let header = &prefix[..markup.unwrap_or(prefix.len())];
+    if !content.starts_with(b"Version:") {
+        // A malformed CF_HTML header must not be decoded as literal text.
+        let cf_html_fields: &[&[u8]] = &[
+            b"Version", b"StartHTML", b"EndHTML", b"StartFragment", b"EndFragment",
+            b"StartSelection", b"EndSelection", b"SourceURL",
+        ];
+        if header.split(|b| *b == b'\n' || *b == b'\r').any(|line| {
+            line.iter().position(|byte| *byte == b':').is_some_and(|colon| {
+                cf_html_fields.iter().any(|name| line[..colon].trim_ascii().eq_ignore_ascii_case(name))
+            })
+        }) {
+            return Err(cleaning_failure());
+        }
+        return std::str::from_utf8(content).map_err(|_| cleaning_failure());
     }
     // CF_HTML uses byte offsets. The selected fragment excludes the header,
-    // SourceURL, and surrounding context.
-    let header_end = bytes[..bytes.len().min(4096)].iter()
-        .position(|byte| *byte == b'<').ok_or_else(cleaning_failure)?;
+    // SourceURL, and surrounding context. A UTF-8 BOM still occupies bytes.
+    let header_end = markup.ok_or_else(cleaning_failure)? + (bytes.len() - content.len());
+    let header = std::str::from_utf8(header).map_err(|_| cleaning_failure())?;
     let offset = |field: &str| {
-        let header = std::str::from_utf8(&bytes[..header_end]).ok()?;
         let mut found = header.lines().filter_map(|line| line.strip_prefix(field));
         let value = found.next()?.trim().parse::<usize>().ok()?;
         found.next().is_none().then_some(value)
@@ -279,7 +321,7 @@ impl Config {
         Snapshot { revision: self.revision, settings: self.settings.as_ref().clone(), error: self.error }
     }
 
-    fn save(&mut self, request: SaveRequest, closing: impl Fn() -> bool) -> ContractResult<Snapshot> {
+    fn save(&mut self, request: SaveRequest, closing: impl FnOnce() -> bool) -> ContractResult<Snapshot> {
         if let Some(error) = self.error {
             return Err(ContractError::new(ErrorCode::StorageUnavailable, error));
         }
@@ -322,11 +364,42 @@ impl HostRuntime {
     }
 
     pub(crate) fn save_automatic_cleaning(&self, request: SaveRequest) -> ContractResult<Snapshot> {
-        let closing = || self.shared.closing.closing();
-        if closing() {
-            return Err(busy());
-        }
-        self.shared.automatic_cleaning.try_lock().map_err(|_| busy())?.save(request, closing)
+        self.save_automatic_cleaning_with(request, || {}, || {})
+    }
+
+    fn save_automatic_cleaning_with(
+        &self,
+        request: SaveRequest,
+        before_replace: impl FnOnce(),
+        before_release: impl FnOnce(),
+    ) -> ContractResult<Snapshot> {
+        let _saving = {
+            // Admission shares the state lock that publishes shutdown.
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.stopping || self.shared.closing.closing() || state.automatic_cleaning_saving {
+                return Err(busy());
+            }
+            state.automatic_cleaning_saving = true;
+            CleaningSave(&self.shared)
+        };
+        let result = self.shared.automatic_cleaning.try_lock().map_err(|_| busy())?.save(request, || {
+            let closing = self.shared.closing.closing();
+            if !closing {
+                before_replace();
+            }
+            closing
+        });
+        before_release();
+        result
+    }
+}
+
+struct CleaningSave<'a>(&'a SharedRuntime);
+
+impl Drop for CleaningSave<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).automatic_cleaning_saving = false;
+        self.0.wake.notify_all();
     }
 }
 
@@ -381,6 +454,93 @@ mod tests {
         let dir = root.join(format!("cleaning-settings-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    fn wait_for_pending_rule_save(after_replace: bool) {
+        use std::sync::{atomic::Ordering, mpsc};
+
+        let dir = fixture();
+        let path = dir.join("history.sqlite3");
+        let runtime = Arc::new(HostRuntime::for_test_file(path.clone(), Arc::new(|_, _| {})).unwrap());
+        let owner = runtime.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let save = std::thread::spawn(move || {
+            let (mut entered_tx, mut release_rx) = (Some(entered_tx), Some(release_rx));
+            let barrier = |sender: &mut Option<mpsc::Sender<()>>, receiver: &mut Option<mpsc::Receiver<()>>| {
+                sender.take().unwrap().send(()).unwrap();
+                receiver.take().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            };
+            let request = SaveRequest { revision: 0, settings: settings(vec![rule(Action::Trim, Kind::Any, "", "")]) };
+            if after_replace {
+                owner.save_automatic_cleaning_with(request, || {}, || barrier(&mut entered_tx, &mut release_rx))
+            } else {
+                owner.save_automatic_cleaning_with(request, || barrier(&mut entered_tx, &mut release_rx), || {})
+            }
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let original_file = dir.join(FILE_NAME);
+        let expected_exists = original_file.exists();
+        let exited = runtime.shutdown_until(Instant::now() + Duration::from_millis(450));
+        let ready = runtime.exit_ready.load(Ordering::Acquire);
+        release_tx.send(()).unwrap();
+        assert!(save.join().unwrap().unwrap().settings.enabled);
+
+        assert_eq!(expected_exists, after_replace);
+        let blocked = exited.unwrap_err();
+        assert_eq!(blocked.code, ErrorCode::Timeout);
+        assert!(blocked.message.contains("自动清洗设置仍在保存"), "{}", blocked.message);
+        assert!(!ready);
+        let request = SaveRequest { revision: 1, settings: Settings::default() };
+        assert_eq!(runtime.save_automatic_cleaning(request).unwrap_err().code, ErrorCode::Busy);
+        runtime.shutdown(Duration::from_secs(2)).unwrap();
+        drop(runtime);
+        let reopened = HostRuntime::for_test_file(path, Arc::new(|_, _| {})).unwrap();
+        let confirmed = reopened.automatic_cleaning_settings().unwrap();
+        assert!(confirmed.settings.enabled);
+        assert_eq!(confirmed.settings.rules.len(), 1);
+        reopened.shutdown(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn safe_automatic_cleaning_exit_waits_before_atomic_replacement() {
+        wait_for_pending_rule_save(false);
+    }
+
+    #[test]
+    fn safe_automatic_cleaning_exit_waits_for_the_confirmed_save_to_release() {
+        wait_for_pending_rule_save(true);
+    }
+
+    #[test]
+    fn safe_automatic_cleaning_uses_byte_offsets_even_with_a_utf8_bom() {
+        let header = |start, end| format!(
+            "\u{feff}Version:1.0\r\nStartFragment:{start:010}\r\nEndFragment:{end:010}\r\nSourceURL:https://context.test\r\n"
+        );
+        let prefix = "<html><body>PRIVATE before<!--StartFragment-->";
+        let fragment = "<p>甲 &amp; 乙</p><p>丙</p>";
+        let suffix = "<!--EndFragment-->PRIVATE after</body></html>";
+        let start = header(0, 0).len() + prefix.len();
+        let raw = header(start, start + fragment.len()) + prefix + fragment + suffix;
+        let make_preview = |html| PreviewRequest {
+            settings: settings(vec![rule(Action::HtmlToText, Kind::Html, "", "")]),
+            sample: Sample { text: "甲 & 乙 丙".into(), source: String::new(), html: Some(html) },
+        }.preview();
+        assert_eq!(make_preview(raw.clone()).unwrap().text, "甲 & 乙\n丙");
+        assert_eq!(make_preview(raw.replace("StartFragment:", "????Fragment:")).unwrap_err().code, ErrorCode::CleaningFailed);
+    }
+
+    #[test]
+    fn safe_automatic_cleaning_never_decodes_unseen_nonlayout_characters_in_literal_markup() {
+        let policy = settings(vec![rule(Action::HtmlToText, Kind::Any, "", "")]);
+        let apply = |text| policy.apply(
+            Input { text, source: None, has_html: false, html: None },
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(apply("<b>甲</b> <i>乙</i>").unwrap().text, "甲 乙");
+        let failure = apply("<p>甲&#x200B;乙</p>").err().unwrap();
+        assert_eq!(failure.code, ErrorCode::CleaningFailed);
+        assert_eq!(clean_text::transform("<p>甲&#x200B;乙</p>", &[Action::HtmlToText]).unwrap(), "甲\u{200b}乙");
     }
 
     #[test]
@@ -446,7 +606,7 @@ mod tests {
         assert_eq!(result.text, "https://e.test/?x=%2B");
         assert_eq!(result.matched, [2]);
 
-        let input = Input { text: "正文", source: None, has_html: true, html: Some(b"<b>body</b>") };
+        let input = Input { text: "body", source: None, has_html: true, html: Some(b"<b>body</b>") };
         assert_eq!(policy.apply(input, Instant::now() + Duration::from_secs(1)).unwrap().text, "body");
         policy.enabled = false;
         assert_eq!(run(&policy, Some(r"C:\Synthetic\编辑器.exe")).text, body);
@@ -462,7 +622,7 @@ mod tests {
         // Compare trim before HTML extraction with trim applied to extracted text.
         ordered.rules[1] = rule(Action::HtmlToText, Kind::Any, "", "");
         let extract = |policy: &Settings| {
-            policy.apply(Input { text: " original ", source: None, has_html: true, html: Some(b"<p> C </p>") },
+            policy.apply(Input { text: " C ", source: None, has_html: true, html: Some(b"<p> C </p>") },
                 Instant::now() + Duration::from_secs(1)).unwrap()
         };
         assert_eq!(extract(&ordered).text, " C ");
@@ -482,10 +642,10 @@ mod tests {
         let start = header(0, 0).len() + prefix.len();
         let end = start + fragment.len();
         let cf_html = header(start, end) + prefix + fragment + suffix;
-        let policy = || settings(vec![rule(Action::HtmlToText, Kind::Html, "web.exe", "原文")]);
+        let policy = || settings(vec![rule(Action::HtmlToText, Kind::Html, "web.exe", "片羽")]);
         let preview = |html: String| PreviewRequest {
             settings: policy(),
-            sample: Sample { source: "WEB.EXE".into(), text: "原文".into(), html: Some(html) },
+            sample: Sample { source: "WEB.EXE".into(), text: "片羽 & 安全".into(), html: Some(html) },
         }.preview();
         let result = preview(cf_html.clone()).unwrap();
         assert_eq!(result.text, "片羽 & 安全");

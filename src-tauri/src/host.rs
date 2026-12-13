@@ -1095,20 +1095,23 @@ impl HostRuntime {
     pub fn shutdown_until(&self,deadline:Instant)->ContractResult<()> {
         if self.shared.closing.current().1!=Some(deadline){self.begin_shutdown(deadline);}
         let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
-        while state.settings_saving || state.startup_capture_writes.saving != 0 {
+        while state.settings_saving || state.startup_capture_writes.saving != 0 || state.automatic_cleaning_saving {
             let remaining=deadline.saturating_duration_since(Instant::now());if remaining.is_zero(){break;}
             state=self.shared.wake.wait_timeout(state,remaining).unwrap_or_else(|e|e.into_inner()).0;
         }
         let settings_pending=state.settings_saving;
-        let startup_pending=state.startup_capture_writes.saving != 0;drop(state);
+        let startup_pending=state.startup_capture_writes.saving != 0;
+        let automatic_cleaning_pending=state.automatic_cleaning_saving;
+        drop(state);
         let capture=finish_thread(&self.capture,deadline,&self.shared.cleanup_failed);
         let storage=finish_thread(&self.storage,deadline,&self.shared.cleanup_failed);
         let writer = finish_thread(&self.startup_writer, deadline, &self.shared.cleanup_failed);
         let terminal=self.shared.cleanup_failed.load(Ordering::Acquire);
-        if capture.is_err()||storage.is_err()||writer.is_err()||terminal||settings_pending||startup_pending{
+        if capture.is_err()||storage.is_err()||writer.is_err()||terminal||settings_pending||startup_pending||automatic_cleaning_pending{
             let mut errors=self.shared.cleanup_errors.lock().unwrap_or_else(|e|e.into_inner()).clone();
             if capture.is_err(){errors.push("抓取资源仍在回收或已失败".into());}if storage.is_err(){errors.push("存储资源仍在回收或已失败".into());}
             if settings_pending{errors.push("设置保存仍在结束；尚不能退出".into());}
+            if automatic_cleaning_pending{errors.push("自动清洗设置仍在保存；尚不能退出".into());}
             if startup_pending{errors.push("启动恢复设置仍在保存；尚不能退出".into());}
             else if writer.is_err(){errors.push("启动恢复设置写入线程仍在回收或已失败".into());}
             if self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).storage_failed{errors.push("保存失败，已接纳队列仍保留".into());}
