@@ -363,6 +363,28 @@ fn integration_collection_grant_is_closed_before_arrival_becomes_visible() {
 }
 
 #[test]
+fn suspended_storage_rejects_late_mail_without_importing_or_dropping_the_head() {
+    let rt = open(&directory());
+    let local = active_mailbox(&rt);
+    capture(&rt, 1, "queued", true);
+    let msg = local.next(PEER).unwrap().unwrap().envelope;
+    let seq = msg.seq;
+    local.suspend();
+    for result in [
+        local.next(PEER).map(|_| ()),
+        local.accept(PEER, msg).map(|_| ()),
+        local.ack(PEER, seq),
+    ] {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+    }
+    assert_eq!(history(&rt).len(), 1);
+    local.activate(PEER, true).unwrap();
+    local.publish(PEER).unwrap();
+    assert_eq!(local.next(PEER).unwrap().unwrap().envelope.seq, seq);
+    close(rt);
+}
+
+#[test]
 fn integration_each_write_requires_the_current_policy_and_active_pair() {
     let rt = open(&directory());
     let local = active_mailbox(&rt);

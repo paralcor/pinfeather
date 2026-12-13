@@ -30,7 +30,9 @@ impl Mail {
     fn check_active(&self, pair: &str) -> io::Result<()> {
         // A concurrent suspend may already have closed admission. Keep a
         // wrong live pair a hard failure, but never poison the shutdown lock.
-        let active = self.active.lock().unwrap().clone().ok_or(ErrorKind::Interrupted)?;
+        // Local maps storage admission failures to Other, so send_one must
+        // recheck cancellation before it can send a DEFERRED response.
+        let active = self.active.lock().unwrap().clone().ok_or(ErrorKind::Other)?;
         assert_eq!(active, pair);
         Ok(())
     }
@@ -97,14 +99,15 @@ impl Mailbox for Mail {
     }
 
     fn next(&self, pair: &str) -> io::Result<Option<PendingSend>> {
+        // Allow pause/shutdown to win after Session::mail's admission check.
+        if let Some((entered, wait)) = self.block.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
         self.check_active(pair)?;
         self.next_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(kind) = *self.fail_next.lock().unwrap() {
             return Err(kind.into());
-        }
-        if let Some((entered, wait)) = self.block.lock().unwrap().take() {
-            entered.send(()).unwrap();
-            wait.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         Ok(self.queued.lock().unwrap().map(|seq| Envelope { seq, body: vec![7, 0, 21] }.into()))
     }
@@ -127,7 +130,7 @@ impl Mailbox for Mail {
 }
 
 #[test]
-fn in_flight_mail_after_suspend_is_interrupted_without_mutation() {
+fn in_flight_mail_after_suspend_is_rejected_without_mutation() {
     let mail = Mail::default();
     mail.activate("pair", true).unwrap();
     mail.publish("pair").unwrap();
@@ -141,7 +144,7 @@ fn in_flight_mail_after_suspend_is_interrupted_without_mutation() {
         mail.accept("pair", msg).map(|_| ()),
         mail.ack("pair", 17),
     ] {
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Other);
     }
     mail.suspend();
     assert!(mail.received.lock().unwrap().is_empty());
