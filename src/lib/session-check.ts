@@ -29,7 +29,7 @@ const body = "PINFEATHER-READ-ONLY\n只读合成条目，不来自剪贴板或�
 const syntheticStatus: StatusResult = {
   revision: "1", state: "paused", services: { listener: "not_started", worker: "not_started", storage: "ready", hotkey: "not_started", target_observer: "not_started" },
   capture: { user_enabled: false, admission_open: false, policy_epoch: 1 }, counters: { observed: "0", captured: "0", persisted: "0", ignored: "0", superseded: "0", failed: "0", overloaded: "0", cancelled: "0" },
-  queue: { items: 0, bytes: 0 }, history: { items: 1, payload_bytes: body.length * 2, favorites: 0, revision: "1" }, data_dir: "D:\\Synthetic\\ReadOnlyView", versions: { app: "0.1.0", schema: 4, worker_protocol: 1 }, last_paste: null,
+  queue: { items: 0, bytes: 0 }, history: { items: 1, payload_bytes: body.length * 2, favorites: 0, revision: "1" }, data_dir: "D:\\Synthetic\\ReadOnlyView", versions: { app: "0.1.0", schema: 5, worker_protocol: 1 }, last_paste: null,
 };
 function denied(): never { throw new Error("只读验收模式不允许此操作。"); }
 

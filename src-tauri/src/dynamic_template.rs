@@ -39,13 +39,18 @@ pub(crate) enum Request {
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum Response {
-    Preview { text: String, ticket: String },
+    Preview {
+        text: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        images: Vec<render::rich::ImageSlot>,
+        ticket: String,
+    },
     Finished { path: Option<String> },
 }
 
 struct Frozen {
     ticket: String,
-    text: String,
+    document: render::rich::Document,
     expires: Instant,
     revision: String,
     policy_epoch: Option<i64>,
@@ -380,8 +385,8 @@ impl HostRuntime {
                 }
                 let (date, time) = local_time();
                 let render = |clipboard: Option<&str>| {
-                    render::render_snapshot(
-                        collection.items.iter().map(|item| item.text.as_str()),
+                    render::rich::document(
+                        &collection.items,
                         Some(body),
                         &params,
                         Some(&render::Snapshot {
@@ -392,7 +397,7 @@ impl HostRuntime {
                     )
                 };
                 // Validate all user fields and the fixed part of the output before reading anything.
-                let mut text = render(read_clipboard.then_some("x"))?;
+                let mut document = render(read_clipboard.then_some("x"))?;
                 let policy_epoch = if read_clipboard {
                     let epoch = self
                         .shared
@@ -401,7 +406,7 @@ impl HostRuntime {
                         .unwrap_or_else(|e| e.into_inner())
                         .epoch;
                     let input = read()?;
-                    text = render(Some(&input))?;
+                    document = render(Some(&input))?;
                     check_state(
                         &self.shared.state.lock().unwrap_or_else(|e| e.into_inner()),
                         epoch,
@@ -415,14 +420,19 @@ impl HostRuntime {
                 if self.shared.closing.closing() {
                     return Err(busy());
                 }
-                *slot = Some(Frozen {
+                let result = Response::Preview {
                     ticket: ticket.clone(),
-                    text: text.clone(),
+                    text: document.text.clone(),
+                    images: document.images.clone(),
+                };
+                *slot = Some(Frozen {
+                    ticket,
+                    document,
                     revision,
                     policy_epoch,
                     expires: Instant::now() + Duration::from_secs(120),
                 });
-                Ok(Response::Preview { text, ticket })
+                Ok(result)
             }
             Request::Copy { ticket } | Request::Export { ticket } => {
                 let frozen = dynamic.take(&ticket)?;
@@ -432,6 +442,11 @@ impl HostRuntime {
                 {
                     return Err(changed());
                 }
+                let html = self.material_html(&frozen.revision, &frozen.document, copy)?;
+                // Fetching and validating PNG bytes can outlive the original ticket.
+                if self.shared.closing.closing() || Instant::now() >= frozen.expires {
+                    return Err(changed());
+                }
                 if let Some(epoch) = frozen.policy_epoch {
                     check_state(
                         &self.shared.state.lock().unwrap_or_else(|e| e.into_inner()),
@@ -439,14 +454,10 @@ impl HostRuntime {
                     )?;
                 }
                 let path = if copy {
-                    self.copy_before(&frozen.text, Some(frozen.expires), frozen.policy_epoch)?;
+                    self.copy_material(&frozen.document.text, html, Some(frozen.expires), frozen.policy_epoch)?;
                     None
                 } else {
-                    Some(crate::export::export(
-                        Path::new(&self.data_dir),
-                        crate::export::Format::Markdown,
-                        frozen.text.as_bytes(),
-                    )?)
+                    Some(self.export_material(&frozen.document.text, html.as_deref())?)
                 };
                 Ok(Response::Finished { path })
             }

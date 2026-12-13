@@ -68,7 +68,7 @@ fn closing_before_writable_open_or_migration_commit_keeps_v3_intact() {
     let mut s = Store::open(&path).unwrap();
     s.insert(&sample("v3")).unwrap();
     s.conn
-        .execute_batch("DROP TABLE clip_tags; DROP TABLE retention; PRAGMA user_version=3;")
+        .execute_batch("DROP TABLE library_png; DROP TABLE clip_tags; DROP TABLE retention; PRAGMA user_version=3;")
         .unwrap();
     drop(s);
     let original = std::fs::read(&path).unwrap();

@@ -81,6 +81,7 @@ pub(crate) enum WriteFormat { Text, Png }
 pub(crate) enum PreparedFormat {
     Text,
     Png { dib: Vec<u8> },
+    Html { fallback: Vec<u8> },
 }
 pub(crate) fn write_registered_text(api:&mut dyn WriteApi,owner:usize,counter:u64,marker:&[u8;28],text:&[u8],before_empty:impl FnOnce()->ContractResult<()>)->WriteAttempt {
     write_registered_payload(api,owner,counter,marker,PreparedFormat::Text,text,before_empty)
@@ -111,6 +112,7 @@ fn write_payload(
             api.empty()?;
             let (primary, extra) = match &format {
                 PreparedFormat::Text => ("CF_UNICODETEXT", None),
+                PreparedFormat::Html { fallback } => ("HTML Format", Some(("CF_UNICODETEXT", fallback.as_slice()))),
                 PreparedFormat::Png { dib } => ("PNG", Some(("CF_DIB", dib.as_slice()))),
             };
             let required = [(super::capture::INTERNAL,marker.as_slice()),(super::capture::HISTORY,&[0u8;4]),(super::capture::CLOUD,&[0u8;4]),(primary,data)];

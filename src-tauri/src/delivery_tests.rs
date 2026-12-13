@@ -18,6 +18,93 @@ fn clean(op: CleanAction) -> Clean {
 }
 
 #[test]
+fn mixed_materials_copy_html_offsets_escaping_and_protected_plain_text() {
+    use crate::host::materials::{Action, Delivery};
+    let png = crate::png_clip::sample_png(2, 4);
+    let f = fixture(vec![png_wire(&png)]);
+    let rt = &f.runtime;
+    let Request::Preview { revision, collection_id, template_id, .. } =
+        dynamic_request(rt, "{{@clipboard}}📌{{材料}} <&> {{材料}}", true) else { panic!() };
+    let saved = rt.materials(LibraryRequest::Append {
+        revision,
+        collection_id: collection_id.clone(),
+        clip_ids: vec!["1".into()],
+    }).unwrap();
+    let request = Delivery {
+        op: Action::Share, revision: saved.revision.clone(), collection_id: collection_id.clone(),
+        template_id: None, params: Params::new(),
+    };
+    assert!(rt.deliver(request.clone()).is_err());
+    assert!(rt.share_status().is_none());
+    let preview = rt.deliver(Delivery { op: Action::Preview, ..request }).unwrap();
+    assert!(preview.text.ends_with("[图片 1]"));
+    let request = Request::Preview {
+        revision: saved.revision, collection_id, template_id, params: Params::new(), read_clipboard: true,
+    };
+    let Response::Preview { ticket, text, .. } = rt.dynamic_with(request,
+        || Ok("[图片 1]<script>&\"".into())).unwrap() else { panic!() };
+    rt.dynamic_with(Request::Copy { ticket: ticket.clone() }, || panic!()).unwrap();
+    assert!(rt.dynamic_with(Request::Copy { ticket }, || panic!()).is_err());
+    let w = f.control.written.lock().unwrap();
+    let formats: Vec<_> = w.transferred.iter().map(|(n,_)| n.as_str()).collect();
+    assert_eq!(formats, [INTERNAL, HISTORY, CLOUD, "HTML Format", "CF_UNICODETEXT"]);
+    assert_eq!(w.transferred[1].1, [0;4]);
+    assert_eq!(w.transferred[2].1, [0;4]);
+    assert_eq!(w.transferred[4].1, text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    let html = std::str::from_utf8(&w.transferred[3].1).unwrap();
+    let number = |key: &str| html.lines().find_map(|line| line.strip_prefix(key)).unwrap().parse::<usize>().unwrap();
+    assert_eq!(&html[number("EndHTML:")..], "\0");
+    assert!(html[number("StartHTML:")..].starts_with("<html>"));
+    let fragment = &html[number("StartFragment:")..number("EndFragment:")];
+    assert!(fragment.starts_with("<div"));
+    assert!(fragment.ends_with("</div>"));
+    assert!(fragment.contains("[图片 1]&lt;script&gt;&amp;&quot;📌"));
+    assert!(!fragment.contains("<script>"));
+    assert_eq!(fragment.matches(&format!("data:image/png;base64,{}", STANDARD.encode(&png))).count(), 2);
+}
+
+#[test]
+fn mixed_materials_partial_copy_cannot_report_success_or_retry() {
+    use crate::host::materials::{Action, Delivery};
+    let f = fixture(vec![png_wire(&crate::png_clip::sample_png(1, 1))]);
+    let rt = &f.runtime;
+    let mut library = rt.materials(LibraryRequest::Load).unwrap();
+    let collection_id = uuid::Uuid::new_v4().to_string();
+    library.collections.push(Collection {
+        id: collection_id.clone(),
+        name: "图片".into(),
+        items: vec![],
+    });
+    let saved = rt.materials(LibraryRequest::Save { library }).unwrap();
+    let mixed = rt.materials(LibraryRequest::Append {
+        revision: saved.revision,
+        collection_id: collection_id.clone(),
+        clip_ids: vec!["1".into()],
+    }).unwrap();
+    let request = Delivery {
+        op: Action::Copy,
+        revision: mixed.revision,
+        collection_id,
+        template_id: None,
+        params: Params::new(),
+    };
+    let gate = rt.material_gate.lock().unwrap();
+    assert!(matches!(rt.deliver(request.clone()), Err(error) if error.code == ErrorCode::Busy));
+    assert_eq!(f.control.written.lock().unwrap().calls, 0);
+    drop(gate);
+    // HTML has transferred. Reject SetClipboardData for the fallback.
+    f.control.fail.store(12, Ordering::Release);
+    assert!(matches!(rt.deliver(request), Err(error) if error.code == ErrorCode::Timeout));
+    let written = f.control.written.lock().unwrap();
+    assert_eq!(written.created, 1);
+    assert_eq!(written.transferred.len(), 4);
+    assert_eq!(written.transferred[3].0, "HTML Format");
+    assert_eq!(written.closed, 1);
+    assert_eq!(written.freed, 1);
+    assert!(written.owned.is_empty());
+}
+
+#[test]
 fn clean_copy_consumes_the_same_preview_without_editing_or_replaying_history() {
     let f = fixture(vec![text(" \ta\tb 📌  ")]);
     let rt = &f.runtime;
@@ -61,6 +148,7 @@ fn dynamic_request(rt: &HostRuntime, body: &str, read_clipboard: bool) -> Reques
         id: collection_id.clone(),
         name: "示例".into(),
         items: vec![Item {
+            png: None,
             id: id(),
             text: "原文 {{@clipboard}}".into(),
         }],
@@ -90,7 +178,7 @@ fn clipboard_is_read_once_with_consent_and_the_exact_preview_is_copied_once() {
         true,
     );
     let mut reads = 0;
-    let Response::Preview { text, ticket } = rt
+    let Response::Preview { text, ticket, .. } = rt
         .dynamic_with(request, || {
             reads += 1;
             Ok("值 {{@date}}".into())

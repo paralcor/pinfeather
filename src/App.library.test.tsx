@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import type { DesktopBridge } from "./lib/desktop";
@@ -175,10 +175,62 @@ it("invalidates a preview on selection changes and refuses template sharing", as
   expect(screen.queryByLabelText("Markdown 预览")).toBeNull();
 });
 
+it("mixed materials preserve order, request thumbnails individually and restrict tool access", async () => {
+  await mount();
+  const image = { id: crypto.randomUUID(), text: "", png: { id: crypto.randomUUID(), bytes: 88, crc32: 42 } };
+  const saved = { ...library, revision: "5", collections: [{ ...collection, items: [
+    ...collection.items, image, { id: crypto.randomUUID(), text: "完整2" },
+  ] }] };
+  fireEvent.click(screen.getByLabelText("选入集合 · 历史 3"));
+  fireEvent.click(screen.getByLabelText("选入集合 · 历史 2"));
+  click("加入集合（2 条）");
+  await screen.findByLabelText("当前集合");
+  invoke.mockResolvedValueOnce(saved);
+  click("加入当前集合");
+  await screen.findByText("完整2");
+  expect(invoke).toHaveBeenLastCalledWith("library_v1", { request: {
+    op: "append_mixed", collection_id: collection.id, revision: "4", clip_ids: ["3", "2"], png_ids: ["3"],
+  } });
+  const mixed = { ...result, text: "甲\n\n[图片 1]\n\n完整2", images: [{ item_id: image.id, offset: 3 }] };
+  invoke.mockResolvedValueOnce(mixed);
+  click("预览结果");
+  const preview = await screen.findByLabelText("图文预览");
+  expect(screen.queryByText("授权只读访问")).toBeNull();
+  expect(invoke).toHaveBeenCalledTimes(4);
+  invoke.mockResolvedValueOnce({ source_width: 1, source_height: 1, width: 1, height: 1, rgba_base64: "AQIDBA==" });
+  fireEvent.click(within(preview).getByRole("button", { name: "查看图片 1" }));
+  await screen.findByRole("img", { name: "PNG 缩略图" });
+  expect(invoke).toHaveBeenLastCalledWith("material_thumbnail_v1", { request: { revision: "5", item_id: image.id } });
+  invoke.mockResolvedValueOnce({ ...mixed, path: "D:\\exports\\example.html" });
+  click("导出 HTML");
+  await screen.findByText(/example\.html/);
+  invoke.mockResolvedValueOnce(mixed);
+  click("复制图文");
+  await screen.findByText(/已复制图文/);
+});
+
+it("offers an explicit PNG choice for a history row with both formats", async () => {
+  const dual = { ...rows[0], format_names: ["CF_UNICODETEXT", "PNG"] };
+  render(<App bridge={{ ...bridge, list: async id => ({
+    request_id: id, summaries: [dual], normalized_query: "", next_cursor: null,
+  }) }} />);
+  fireEvent.click(await screen.findByLabelText("选入集合 · 历史 1"));
+  click("加入集合（1 条）");
+  const format = await screen.findByLabelText("历史 1 的材料格式") as HTMLSelectElement;
+  expect(format.value).toBe("text");
+  fill("历史 1 的材料格式", "png");
+  invoke.mockRejectedValueOnce({ code: "capacity_exceeded" });
+  click("加入当前集合");
+  await screen.findByText(/图片每张 8 MiB/);
+  expect(invoke).toHaveBeenLastCalledWith("library_v1", { request: {
+    op: "append_mixed", collection_id: collection.id, revision: "4", clip_ids: ["1"], png_ids: ["1"],
+  } });
+});
+
 it("appends full text by ordered IDs only, without sending snippets or PNG", async () => {
   await mount();
   const boxes = screen.getAllByRole("checkbox", { name: /选入集合/ });
-  expect(boxes).toHaveLength(2);
+  expect(boxes).toHaveLength(3);
   fireEvent.click(boxes[1]);
   fireEvent.click(boxes[0]);
   click("加入集合（2 条）");

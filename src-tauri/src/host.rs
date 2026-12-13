@@ -30,6 +30,7 @@ enum CopySource {
     MergedText(Vec<i64>, bool),
     Material {
         data: Vec<u8>,
+        html: Option<Vec<u8>>,
         policy_epoch: Option<i64>,
     },
 }
@@ -148,6 +149,7 @@ pub enum HistoryManagement {
 pub struct HistoryManagementResult { pub items:u64, pub favorites:u64, pub deleted:u64, pub backup_path:Option<String> }
 
 enum Query {
+    MaterialImages(String, Vec<String>, Instant, SyncSender<ContractResult<materials::Images>>),
     Library(crate::store::library::LibraryRequest, Instant, SyncSender<ContractResult<crate::store::library::Library>>),
     AutoCopy(i64,u32,Arc<crate::auto_paste::Cancellation>,Arc<WritePermit>,SyncSender<Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>>),
     EditorText(i64, Arc<crate::auto_paste::Cancellation>, SyncSender<ContractResult<String>>),
@@ -1173,7 +1175,8 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySo
             let dib = crate::png_clip::dib::from_png(&data)?;
             (PreparedFormat::Png { dib }, data)
         }
-        CopySource::Material { data, .. } => (PreparedFormat::Text, data),
+        CopySource::Material { data, html: Some(html), .. } => (PreparedFormat::Html { fallback: data }, html),
+        CopySource::Material { data, html: None, .. } => (PreparedFormat::Text, data),
         CopySource::MergedText(ids, clean) => {
             if shared.state.lock().unwrap_or_else(|e| e.into_inner()).storage_failed {
                 return Err(unavailable().into());
@@ -1368,6 +1371,16 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
                 let(result,receipt)=execute_copy_checked(shared,store,CopySource::ReuseText(id),cancel.deadline(),Some((baseline,cancel)));
                 let result=match result{Ok(_)=>receipt.ok_or(ClipboardFact::Unknown),Err(f)=>Err(if f.error.code==ErrorCode::ClipboardChanged{ClipboardFact::Changed}else if f.may_have_written{ClipboardFact::Unknown}else{ClipboardFact::NotWritten})};
                 drop(permit);let _=reply.send(result);shared.wake.notify_all();
+            }
+            Ok(Query::MaterialImages(revision, ids, deadline, reply)) => {
+                let result = materials::storage(shared, store, deadline).and_then(|db| {
+                    if let [id] = ids.as_slice() {
+                        db.material_png(&revision, id).map(|data| materials::Images::from([(id.clone(), data)]))
+                    } else {
+                        db.material_images(&revision, &ids)
+                    }
+                });
+                let _ = reply.send(result);
             }
             Ok(Query::Library(request, deadline, reply)) => {
                 let _ = reply.send(materials::on_storage(shared,store,request,deadline));

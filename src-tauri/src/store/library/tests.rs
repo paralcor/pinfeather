@@ -32,6 +32,140 @@ fn damaged_live_history_cannot_be_copied_or_appended() {
     }
 }
 
+#[test]
+fn mixed_materials_append_independent_png_between_text_and_link() {
+    let mut store = Store::open_in_memory().unwrap();
+    let saved = save(&mut store, sample()).unwrap();
+    let png = crate::png_clip::sample_png(2, 3);
+    let clip = image(&mut store, &png, false);
+    let last = history(&mut store, Some("末尾"));
+    let mixed = append(&mut store, &saved, vec![clip, last]).unwrap();
+    let json = serde_json::to_value(&mixed).unwrap();
+    assert_eq!(json["collections"][0]["items"][1]["png"]["bytes"], png.len());
+    assert_eq!(mixed.collections[0].items[2].text, "末尾");
+    store.clear_history().unwrap();
+    assert_eq!(store.library(LibraryRequest::Load).unwrap(), mixed);
+    let blob: Vec<u8> = store.conn.query_row("SELECT data FROM library_png", [], |r| r.get(0)).unwrap();
+    assert_eq!(blob, png);
+}
+
+fn image(store: &mut Store, data: &[u8], dual: bool) -> String {
+    let mut payloads = vec![Payload { format_name: "PNG".into(), data: data.to_vec() }];
+    if dual {
+        payloads.push(Payload { format_name: "CF_UNICODETEXT".into(), data: vec![65, 0, 0, 0] });
+    }
+    store.insert(&Snapshot {
+        capture_id: id(), captured_at_ms: 123, source_process: None,
+        source_confidence: SourceConfidence::Unknown, omitted_formats: vec![],
+        payloads,
+    }).unwrap().clip_id.to_string()
+}
+
+#[test]
+fn mixed_materials_dual_format_atomicity_board_copy_and_last_reference() {
+    let mut db = Store::open_in_memory().unwrap();
+    let original = save(&mut db, sample()).unwrap();
+    let png = crate::png_clip::sample_png(3, 2);
+    let dual = image(&mut db, &png, true);
+    let text = append(&mut db, &original, vec![dual.clone()]).unwrap();
+    assert_eq!(text.collections[0].items[1].text, "A");
+    let clip = image(&mut db, &png, false);
+    let broken = image(&mut db, &crate::png_clip::adler_test_png(true), false);
+    assert!(append(&mut db, &text, vec![clip, broken]).is_err());
+    assert_eq!(db.library(LibraryRequest::Load).unwrap(), text);
+    assert!(!db.conn.prepare("SELECT 1 FROM library_png").unwrap().exists([]).unwrap());
+    let mut saved = db.library(LibraryRequest::AppendMixed {
+        revision: text.revision.clone(),
+        collection_id: text.collections[0].id.clone(),
+        clip_ids: vec![dual.clone()], png_ids: vec![dual],
+    }).unwrap();
+    let item = saved.collections[0].items.last().unwrap().clone();
+    let mut oversized = saved.clone();
+    let image = oversized.collections[0].items.last_mut().unwrap();
+    image.png.as_mut().unwrap().bytes = MAX_PNG_BYTES;
+    let image = image.clone();
+    oversized.collections[0].items.push(Item { id: id(), ..image.clone() });
+    assert!(validate_contents(&oversized).is_ok());
+    oversized.collections[0].items.push(Item { id: id(), ..image });
+    assert_eq!(validate_contents(&oversized).unwrap_err().code, ErrorCode::CapacityExceeded);
+    assert!(item.png.is_some());
+    assert_eq!(db.material_png(&text.revision, &item.id).unwrap_err().code, ErrorCode::TargetChanged);
+    assert!(db.material_png(&saved.revision, &saved.collections[0].items[0].id).is_err());
+    for key in ["id", "bytes", "crc32"] {
+        let mut forged = saved.clone();
+        let reference = forged.collections[0].items.last_mut().unwrap().png.as_mut().unwrap();
+        match key {
+            "id" => reference.id = id(),
+            "bytes" => reference.bytes += 1,
+            _ => reference.crc32 ^= 1,
+        }
+        assert!(save(&mut db, forged).is_err());
+        assert_eq!(db.library(LibraryRequest::Load).unwrap(), saved);
+    }
+    let copy = Item { id: id(), ..item.clone() };
+    saved.collections.push(Collection { id: id(), name: "复制位置".into(), items: vec![copy.clone()] });
+    let mut saved = save(&mut db, saved).unwrap();
+    saved.collections.remove(0);
+    let mut one = save(&mut db, saved).unwrap();
+    assert!(db.material_png(&one.revision, &item.id).is_err());
+    assert_eq!(db.material_png(&one.revision, &copy.id).unwrap(), png);
+    one.collections.clear();
+    save(&mut db, one).unwrap();
+    assert!(!db.conn.prepare("SELECT 1 FROM library_png").unwrap().exists([]).unwrap());
+}
+
+#[test]
+fn mixed_materials_v4_upgrade_backup_restore_and_corrupt_rejection() {
+    let root = std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap()).join(id());
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("old.sqlite3");
+    let mut db = Store::open(&path).unwrap();
+    let old = save(&mut db, sample()).unwrap();
+    db.conn.execute_batch("DROP TABLE library_png; PRAGMA user_version=4;").unwrap();
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    let restored = root.join("restored-v4");
+    Store::restore_to_new_directory(&path, &restored).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let mut copy = Store::open(&restored.join("history.sqlite3")).unwrap();
+    assert_eq!(copy.library(LibraryRequest::Load).unwrap(), old);
+    let mut db = Store::open(&path).unwrap();
+    assert_eq!(db.library(LibraryRequest::Load).unwrap(), old);
+    let png = crate::png_clip::sample_png(3, 2);
+    let clip = image(&mut db, &png, false);
+    let mixed = append(&mut db, &old, vec![clip]).unwrap();
+    db.clear_history().unwrap();
+    drop(db);
+    let db = Store::open(&path).unwrap();
+    let backup = root.join("backup.sqlite3");
+    db.backup_to(&backup).unwrap();
+    let restored = root.join("restored");
+    Store::restore_to_new_directory(&backup, &restored).unwrap();
+    let mut restored = Store::open(&restored.join("history.sqlite3")).unwrap();
+    assert_eq!(restored.library(LibraryRequest::Load).unwrap(), mixed);
+    let id = &mixed.collections[0].items[1].id;
+    assert_eq!(restored.material_png(&mixed.revision, id).unwrap(), png);
+    for sql in [
+        "UPDATE library_png SET data=zeroblob(length(data))",
+        "DELETE FROM library_png",
+        "INSERT INTO library_png SELECT '00000000-0000-4000-8000-000000000001',crc32,data FROM library_png",
+    ] {
+        let corrupt = root.join(self::id());
+        std::fs::copy(&backup, &corrupt).unwrap();
+        Connection::open(&corrupt).unwrap().execute_batch(sql).unwrap();
+        let before = std::fs::read(&corrupt).unwrap();
+        let dest = root.join("denied");
+        assert!(Store::restore_to_new_directory(&corrupt, &dest).is_err());
+        assert!(!dest.exists());
+        assert!(Store::open(&corrupt).is_err());
+        assert_eq!(std::fs::read(&corrupt).unwrap(), before);
+    }
+    db.conn.execute_batch("UPDATE library_png SET data=zeroblob(length(data))").unwrap();
+    assert!(db.material_png(&mixed.revision, id).is_err());
+    assert!(db.backup_to(&root.join("denied.sqlite3")).is_err());
+    assert!(!root.join("denied.sqlite3").exists());
+}
+
 fn sample() -> Library {
     Library {
         revision: "0".into(),
@@ -39,6 +173,7 @@ fn sample() -> Library {
             id: id(),
             name: "链接".into(),
             items: vec![Item {
+                png: None,
                 id: id(),
                 text: "https://example.org".into(),
             }],
@@ -97,6 +232,9 @@ fn strict_wire_shape_and_round_trip() {
     for request in [
         LibraryRequest::Load,
         LibraryRequest::Save { library: sample() },
+        LibraryRequest::AppendMixed {
+            revision: "0".into(), collection_id: id(), clip_ids: vec!["1".into()], png_ids: vec!["1".into()],
+        },
         LibraryRequest::Append {
             revision: "0".into(),
             collection_id: id(),
@@ -109,6 +247,15 @@ fn strict_wire_shape_and_round_trip() {
             request
         );
         wire["extra"] = json!(false);
+        assert!(serde_json::from_value::<LibraryRequest>(wire).is_err());
+    }
+    for invalid_ref in [
+        json!(null),
+        json!([id(), 12, 34]),
+        json!({"id":id(),"bytes":12,"crc32":34,"data":"arbitrary"}),
+    ] {
+        let mut wire = json!({"op":"save","library":sample()});
+        wire["library"]["collections"][0]["items"][0]["png"] = invalid_ref;
         assert!(serde_json::from_value::<LibraryRequest>(wire).is_err());
     }
     for invalid in [
@@ -215,6 +362,7 @@ fn rejects_invalid_ids_names_templates_and_capacity_without_writing() {
         |l| {
             l.collections[0].items = (0..101)
                 .map(|_| Item {
+                    png: None,
                     id: id(),
                     text: "x".into(),
                 })
@@ -270,6 +418,7 @@ fn total_budget_counts_exact_utf8_json_including_escaping_and_new_revision() {
     let items = &mut library.collections[0].items;
     items[0].text = "\\".repeat(256 * 1024);
     items.extend((0..14).map(|_| Item {
+        png: None,
         id: id(),
         text: "a".repeat(256 * 1024),
     }));

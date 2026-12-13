@@ -64,6 +64,27 @@ it("reserves exactly three dynamic names while preserving all 64 ordinary names"
   }
 });
 
+it("validates UTF-16 image positions and consumes an HTML export ticket once", async () => {
+  const item = { id: crypto.randomUUID(), text: "", png: { id: crypto.randomUUID(), bytes: 99, crc32: 7 } };
+  invoke.mockResolvedValueOnce({ ...library, collections: [{ ...collection, items: [item] }] });
+  await mount(clock);
+  const mixed = { ...receipt, text: "😀[图片 1]", images: [{ item_id: item.id, offset: 2 }] };
+  invoke.mockResolvedValueOnce({ ...mixed, images: [{ item_id: item.id, offset: 1 }] });
+  click("预览结果");
+  await screen.findByRole("alert");
+  expect(requests().at(-1)).toEqual({ op: "discard", ticket: mixed.ticket });
+  expect(screen.queryByText("复制图文")).toBeNull();
+  invoke.mockResolvedValueOnce(mixed);
+  click("预览结果");
+  await screen.findByLabelText("图文预览");
+  expect(button("查看图片 1")).toBeTruthy();
+  invoke.mockResolvedValueOnce({ path: "D:\\synthetic.html" });
+  click("导出 HTML");
+  await screen.findByText(/synthetic\.html/);
+  expect(requests().at(-1)).toEqual({ op: "export", ticket: mixed.ticket });
+  expect(screen.queryByLabelText("图文预览")).toBeNull();
+});
+
 it("inserts a literal dynamic placeholder at the cursor without reading the clipboard", async () => {
   await mount();
   click("新建模板");

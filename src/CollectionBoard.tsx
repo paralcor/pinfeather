@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { Edit } from "./LibraryEditor";
-import type { Collection, Library } from "./lib/library";
+import { MaterialImage } from "./MaterialPreview";
+import { describeItem, type Collection, type Library } from "./lib/library";
 import "./styles/board.css";
 
 interface Props {
@@ -108,11 +109,11 @@ export function CollectionBoard({ library, collection, itemId, disabled, select,
             {entry.items.length ? <ol className="board-items">
               {entry.items.map((material, position) => <li key={material.id}>
                 <button aria-pressed={item === material} ref={item === material ? active : null} tabIndex={item === material ? 0 : -1}
-                  aria-label={`材料 ${position + 1} · ${material.text.slice(0, 80)}`}
+                  aria-label={`材料 ${position + 1} · ${describeItem(material).slice(0, 80)}`}
                   onClick={() => choose(entry, position)}
                   onKeyDown={event => shortcut(event, entry, position)}>
                   <span className="library-number">{position + 1}</span>
-                  <span className="preview">{material.text.slice(0, 180)}</span>
+                  <span className="preview">{describeItem(material).slice(0, 180)}</span>
                 </button>
               </li>)}
             </ol> : <p className="library-hint">还没有材料</p>}
@@ -124,9 +125,10 @@ export function CollectionBoard({ library, collection, itemId, disabled, select,
           <h3 className="library-grow"><bdi>{collection.name}</bdi> · 第 {row + 1} 条</h3>
           <button disabled={row === 0} onClick={() => reorder(collection, row, "row", -1)}>上移材料</button>
           <button disabled={row === collection.items.length - 1} onClick={() => reorder(collection, row, "row", 1)}>下移材料</button>
-          <button onClick={() => edit({ kind: "材料", collection, index: row })}>编辑材料</button>
+          <button onClick={() => edit({ kind: "材料", collection, index: row })}>{item.png ? "管理图片" : "编辑材料"}</button>
         </div>
-        <pre key={item.id} tabIndex={0} className="preview-body" aria-label="材料预览">{item.text}</pre>
+        {item.png ? <MaterialImage key={item.id} revision={library.revision} id={item.id} />
+          : <pre key={item.id} tabIndex={0} className="preview-body" aria-label="材料预览">{item.text}</pre>}
         {collections.length > 1 ? <div className="library-actions board-transfer">
           <label className="library-grow">目标集合
             <select value={target?.id ?? ""} onChange={e => setDestination(e.target.value)}>

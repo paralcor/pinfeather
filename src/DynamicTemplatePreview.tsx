@@ -1,7 +1,10 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { discardDynamic, libraryError, previewDynamic, type Output } from "./lib/library";
+import { discardDynamic, libraryError, previewDynamic, type Item, type Preview, type Output } from "./lib/library";
+
+import { MaterialPreview } from "./MaterialPreview";
 
 interface Props {
+  items: Item[];
   output: Output & { template_id: string };
   clipboard: boolean;
   disabled: boolean;
@@ -12,10 +15,11 @@ interface Props {
 }
 
 type Attempt = { timer: number; deadline: number; ticket?: string };
-type Display = { pending: true } | { text: string } | { error: string } | null;
+type Display = { pending: true } | Preview | { error: string } | null;
 const expired = "预览已过期，请重新预览。";
 
-export function DynamicTemplatePreview({ output, clipboard, disabled, canPreview, copyBusy, clearFeedback, finish }: Props) {
+export function DynamicTemplatePreview({ output, items, clipboard, disabled, canPreview, copyBusy, clearFeedback, finish }: Props) {
+  const mixed = items.some(i => i.png);
   const active = useRef<Attempt | null>(null);
   const [display, setDisplay] = useState<Display>(null);
 
@@ -55,7 +59,7 @@ export function DynamicTemplatePreview({ output, clipboard, disabled, canPreview
     };
     active.current = attempt;
     try {
-      const result = await previewDynamic(output, clipboard);
+      const result = await previewDynamic(output, clipboard, items);
       if (active.current !== attempt) {
         discardDynamic(result.ticket);
         return;
@@ -63,7 +67,7 @@ export function DynamicTemplatePreview({ output, clipboard, disabled, canPreview
       attempt.ticket = result.ticket;
       if (document.hidden) clear();
       else if (Date.now() >= attempt.deadline) clear(expired);
-      else setDisplay({ text: result.text });
+      else setDisplay({ text: result.text, images: result.images });
     } catch (error) {
       if (active.current === attempt) clear(libraryError(error));
     }
@@ -89,7 +93,7 @@ export function DynamicTemplatePreview({ output, clipboard, disabled, canPreview
       动态值按本次预览固定，120 秒内可复制或导出一次。切换视图或隐藏窗口会清除预览。
     </p>
     <div className="library-actions">
-      <h3 className="library-grow">Markdown</h3>
+      <h3 className="library-grow">{mixed ? "图文" : "Markdown"}</h3>
       <button className="library-primary" disabled={!canPreview || !!hasAttempt} onClick={preview}>
         {clipboard ? "读取当前剪贴板并预览" : "预览结果"}
       </button>
@@ -98,10 +102,10 @@ export function DynamicTemplatePreview({ output, clipboard, disabled, canPreview
     {display && "pending" in display && <p role="status">正在生成本地预览…</p>}
     {display && "error" in display && <p className="error" role="alert">{display.error}</p>}
     {display && "text" in display && <>
-      <pre className="preview-body" tabIndex={0} aria-label="Markdown 预览">{display.text}</pre>
+      <MaterialPreview revision={output.revision} preview={display} />
       <div className="library-actions">
-        <button className="library-primary" disabled={copyBusy} onClick={() => consume("copy")}>复制结果</button>
-        <button onClick={() => consume("export")}>导出 Markdown</button>
+        <button className="library-primary" disabled={copyBusy} onClick={() => consume("copy")}>{mixed ? "复制图文" : "复制结果"}</button>
+        <button onClick={() => consume("export")}>{mixed ? "导出 HTML" : "导出 Markdown"}</button>
       </div>
     </>}
   </>;

@@ -17,12 +17,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 pub(crate) enum Format {
     Markdown,
+    Html,
     Png,
 }
 
 pub(crate) fn export(root: &Path, format: Format, bytes: &[u8]) -> ContractResult<String> {
     let extension = match format {
         Format::Markdown => "md",
+        Format::Html => "html",
         Format::Png => {
             crate::png_clip::validate(bytes)?;
             "png"

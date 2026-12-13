@@ -2,6 +2,9 @@
 use crate::contracts::{ContractError, ContractResult, ErrorCode};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "rich_material.rs"]
+pub(crate) mod rich;
+
 pub(crate) type Params = BTreeMap<String, String>;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MATERIAL: &str = "材料";
@@ -97,6 +100,7 @@ fn checked_output(text: String) -> ContractResult<String> {
     Ok(text)
 }
 
+#[cfg(test)]
 pub(crate) fn render<'a>(
     items: impl IntoIterator<Item = &'a str>,
     template: Option<&str>,
@@ -105,11 +109,22 @@ pub(crate) fn render<'a>(
     render_snapshot(items, template, params, None)
 }
 
+#[cfg(test)]
 pub(crate) fn render_snapshot<'a>(
     items: impl IntoIterator<Item = &'a str>,
     template: Option<&str>,
     params: &Params,
     snapshot: Option<&Snapshot<'_>>,
+) -> ContractResult<String> {
+    render_at(items, template, params, snapshot, |_| Ok(()))
+}
+
+fn render_at<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+    template: Option<&str>,
+    params: &Params,
+    snapshot: Option<&Snapshot<'_>>,
+    mut inserted: impl FnMut(usize) -> ContractResult<()>,
 ) -> ContractResult<String> {
     if params.len() > 64
         || params
@@ -130,6 +145,7 @@ pub(crate) fn render_snapshot<'a>(
     }
     let Some(body) = template else {
         return if params.is_empty() {
+            inserted(0)?;
             checked_output(material)
         } else {
             Err(invalid())
@@ -141,7 +157,10 @@ pub(crate) fn render_snapshot<'a>(
         append(&mut out, literal)?;
         match slot {
             None => Ok(()),
-            Some(MATERIAL) => append(&mut out, &material),
+            Some(MATERIAL) => {
+                inserted(out.len())?;
+                append(&mut out, &material)
+            }
             Some("@date") => append(&mut out, snapshot.ok_or_else(invalid)?.date),
             Some("@time") => append(&mut out, snapshot.ok_or_else(invalid)?.time),
             Some("@clipboard") => append(

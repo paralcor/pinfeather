@@ -450,6 +450,11 @@ export function parsePngPreviewResult(value: unknown, request: CopyClipTextReque
   const bad = rejectUnknownFields(value, ["request_id", "clip_id", "source_width", "source_height", "width", "height", "rgba_base64"]);
   if (bad) return err(bad);
   if (value.request_id !== request.request_id || value.clip_id !== request.clip_id) return err(invalid("PNG preview correlation mismatch"));
+  return parseThumbnail(value);
+}
+
+export function parseThumbnail(value: unknown): ContractResult<PngPreview> {
+  if (!isPlainObject(value)) return err(invalid("PNG preview must be an object"));
   const { source_width: sourceWidth, source_height: sourceHeight, width, height, rgba_base64: encoded } = value;
   const dimension = (size: unknown, max: number): size is number =>
     typeof size === "number" && Number.isInteger(size) && size >= 1 && size <= max;
@@ -1174,7 +1179,7 @@ export function parseStatusResult(value: unknown): ContractResult<StatusResult> 
     const c = app.charCodeAt(i);
     if (c < 0x21 || c > 0x7e) return err(invalid("app version invalid"));
   }
-  if (value.versions.schema !== 4) return err(invalid("schema version mismatch"));
+  if (value.versions.schema !== 5) return err(invalid("schema version mismatch"));
   if (value.versions.worker_protocol !== WORKER_PROTOCOL_VERSION) {
     return err(invalid("worker protocol version mismatch"));
   }

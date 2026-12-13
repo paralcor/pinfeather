@@ -79,6 +79,29 @@ it.each(["移动", "复制"])("%s between columns commits one revision, focuses 
   expect(onAdded).not.toHaveBeenCalled();
 });
 
+it("copies a saved PNG reference, previews only the selection and deletes the copy independently", async () => {
+  const image = { id: crypto.randomUUID(), text: "", png: { id: crypto.randomUUID(), bytes: 104, crc32: 99 } };
+  const first = { ...source, items: [image] };
+  await mount({ ...initial, collections: [first, target] });
+  expect(invoke).toHaveBeenCalledTimes(2);
+  invoke.mockRejectedValueOnce({ code: "invalid_input" });
+  fireEvent.click(card(source.name, 1));
+  await screen.findByText("PNG 无效或已损坏。");
+  choose(target.id);
+  click("复制到集合");
+  await screen.findByText("已保存。");
+  const copy = saves()[0].collections[1].items[1];
+  expect(copy.png).toEqual(image.png);
+  expect(copy.id).not.toBe(image.id);
+  expect(invoke).toHaveBeenLastCalledWith("material_thumbnail_v1", { request: { revision: "9", item_id: copy.id } });
+  click("管理图片");
+  expect(screen.queryByLabelText("材料正文")).toBeNull();
+  click("删除材料");
+  click("确认删除材料");
+  await waitFor(() => expect(saves()).toHaveLength(2));
+  expect(saves()[1].collections).toEqual([first, target]);
+});
+
 it("reorders materials and columns by identity, including keyboard and focus after editing", async () => {
   await mount();
   fireEvent.click(card(source.name, 1));

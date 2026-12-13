@@ -1,14 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { LibraryEditor, replaceCollection, type Edit } from "./LibraryEditor";
 import { CollectionBoard } from "./CollectionBoard";
+import { ImageHint, MaterialPreview } from "./MaterialPreview";
 import { DynamicTemplatePreview } from "./DynamicTemplatePreview";
 import {
   chooseCollection, currentCollection, deliver, discardDynamic, exportPng, finishDynamic, libraryError, requestLibrary, revoke, shareStatus, templateFields, validText,
-  type Delivery, type Library, type LibraryWrite,
+  describeItem, type Delivery, type Library, type LibraryWrite, type Preview,
 } from "./lib/library";
 import "./styles/library.css";
 
-export type HistoryPick = { id: string; preview: string };
+export type HistoryPick = { id: string; preview: string; png?: boolean; text?: boolean };
 
 export function PngExport({ id, disabled }: { id: string; disabled: boolean }) {
   const [pending, setPending] = useState(false);
@@ -44,7 +45,9 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
   const [params, setParams] = useState<Record<string, string>>({});
   const [edit, setEdit] = useState<Edit | null>(null);
   const [discard, setDiscard] = useState(false);
-  const [preview, setPreview] = useState("");
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [usePng, setUsePng] = useState<Set<string>>(new Set());
+  const pngIds = picks.filter(p => p.png && (!p.text || usePng.has(p.id))).map(p => p.id);
   const [confirming, setConfirming] = useState(false);
   const [consent, setConsent] = useState(false);
   const [shared, setShared] = useState<string | null | undefined>(null);
@@ -55,6 +58,8 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
   const pending = useRef(false);
   const visibilityEpoch = useRef(0);
   const collection = library?.collections.find(c => c.id === collectionId);
+  const mixed = !!collection?.items.some(i => i.png);
+  const copied = mixed ? "已复制图文。若应用仅显示文字或图片编号，请导出 HTML。" : "已复制结果。";
   const template = library?.templates.find(t => t.id === templateId);
   const fields = template ? templateFields(template.body) : null;
   const inputs = fields?.inputs ?? [];
@@ -90,7 +95,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
   }, []);
 
   function resetOutput() {
-    setPreview("");
+    setPreview(null);
     setConfirming(false);
     setConsent(false);
     setMessage("");
@@ -141,8 +146,8 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
       }
       if (next?.template !== undefined) setTemplateId(next.template);
       setParams({});
-      if (request.op === "append") onAdded();
-      setMessage(request.op === "append" ? "已加入完整正文。" : "已保存。");
+      if (request.op !== "save") onAdded();
+      setMessage(request.op === "append_mixed" ? "已按选择顺序加入材料副本。" : request.op === "append" ? "已加入完整正文。" : "已保存。");
     });
   }
   function move(index: number, delta: number) {
@@ -155,7 +160,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
   }
   function output(op: Delivery) {
     if (!library || !collection || fields?.dynamic || edit || !canPreview || (op !== "preview" && !preview)) return;
-    if (op === "share" && (templateId || !confirming || !consent)) return;
+    if (op === "share" && (mixed || templateId || !confirming || !consent)) return;
     void run("正在处理…", async () => {
       if (op === "share") {
         setConfirming(false);
@@ -165,9 +170,9 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
       const visibleAtRequest = visibilityEpoch.current;
       const result = await deliver(op, {
         revision: library.revision, collection_id: collection.id, template_id: templateId || null, params,
-      });
-      if (op === "preview") setPreview(result.text);
-      if (op === "copy") setMessage("已复制结果。");
+      }, collection.items);
+      if (op === "preview") setPreview(result);
+      if (op === "copy") setMessage(copied);
       if (op === "export") setMessage("已导出至 " + result.path);
       if (op === "share") {
         if (!document.hidden && visibilityEpoch.current === visibleAtRequest) setToken(result.token);
@@ -178,8 +183,8 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
   function outputDynamic(op: "copy" | "export", ticket: string) {
     void run("正在处理…", async () => {
       try {
-        const path = await finishDynamic(op, ticket);
-        setMessage(op === "copy" ? "已复制结果。" : "已导出至 " + path);
+        const path = await finishDynamic(op, ticket, mixed);
+        setMessage(op === "copy" ? copied : "已导出至 " + path);
       } catch (error) {
         discardDynamic(ticket);
         throw error;
@@ -221,7 +226,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
         </label>
         <div className="library-actions"><button className="library-primary" onClick={() => setToken(null)}>隐藏令牌</button></div>
       </div> : library && (edit ? <>
-        <LibraryEditor edit={edit} library={library} cancel={() => setDiscard(true)}
+        <LibraryEditor edit={edit} library={library} cancel={() => edit.kind === "材料" && edit.index !== undefined && edit.collection.items[edit.index].png ? startEdit(null) : setDiscard(true)}
           save={(next, selection) => write({ op: "save", library: next }, selection)} />
         {discard && <div className="library-warning library-actions" role="group" aria-label="放弃编辑确认">
           <p>放弃未保存的修改？</p>
@@ -231,7 +236,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
       </> : confirming ? <div className="library-editor">
         <h3>授权读取「<bdi>{collection?.name}</bdi>」</h3>
         <p>持有令牌的本机客户端可读取集合名称和以下全部正文。新授权会替换旧授权，退出片羽后失效。</p>
-        <pre className="preview-body" tabIndex={0}>{preview}</pre>
+        <pre className="preview-body" tabIndex={0}>{preview?.text}</pre>
         <label className="library-consent">
           <input autoFocus type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} />
           我已检查正文，了解客户端可能发送给模型。
@@ -273,14 +278,26 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
             </div>
           </div>}
           {picks.length > 0 && <div className="library-append">
-            <details>
+            <details open={picks.some(p => p.png)}>
               <summary>从历史选中 {picks.length} 条 · 按顺序加入副本</summary>
-              <ol>{picks.map(p => <li key={p.id}>{p.preview || "（无摘要）"}</li>)}</ol>
+              <ol>{picks.map(p => <li key={p.id}>
+                {p.png && p.text && <select aria-label={`历史 ${p.id} 的材料格式`} value={usePng.has(p.id) ? "png" : "text"}
+                  onChange={e => {
+                    const next = new Set(usePng);
+                    if (e.target.value === "png") next.add(p.id);
+                    else next.delete(p.id);
+                    setUsePng(next);
+                  }}>
+                  <option value="text">正文</option><option value="png">PNG 图片</option>
+                </select>}
+                {pngIds.includes(p.id) ? "PNG 图片" : p.preview || "（无摘要）"}
+              </li>)}</ol>
             </details>
             {!collection ? <p>请先新建集合。</p>
               : picks.length + collection.items.length > 100 ? <p className="error">每个集合最多 100 条，请减少选择。</p>
               : <button className="library-primary" onClick={() => write({
-                op: "append", revision: library.revision, collection_id: collection.id, clip_ids: picks.map(p => p.id),
+                ...(pngIds.length ? { op: "append_mixed" as const, png_ids: pngIds } : { op: "append" as const }),
+                revision: library.revision, collection_id: collection.id, clip_ids: picks.map(p => p.id),
               })}>加入当前集合</button>}
           </div>}
           {collection && <div className="library-actions">
@@ -291,18 +308,18 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
           {collection?.items.length ? <ol className="library-items">
             {collection.items.map((item, index) => <li key={item.id}>
               <span className="library-number">{index + 1}</span>
-              <p className="preview">{item.text}</p>
+              <p className="preview">{describeItem(item)}</p>
               <div className="library-actions">
                 <button aria-label={`上移第 ${index + 1} 条材料`} disabled={!index} onClick={() => move(index, -1)}>↑</button>
                 <button aria-label={`下移第 ${index + 1} 条材料`} disabled={index === collection.items.length - 1}
                   onClick={() => move(index, 1)}>↓</button>
-                <button aria-label={`编辑第 ${index + 1} 条材料`}
-                  onClick={() => startEdit({ kind: "材料", collection, index })}>编辑</button>
+                <button aria-label={`${item.png ? "查看" : "编辑"}第 ${index + 1} 条材料`}
+                  onClick={() => startEdit({ kind: "材料", collection, index })}>{item.png ? "查看" : "编辑"}</button>
               </div>
             </li>)}
           </ol> : <div className="library-empty">
             <h3>{collection ? "还没有材料" : "把相关内容放在一起"}</h3>
-            <p>{collection ? "添加文本、链接或代码，也可以关闭窗口，从历史中勾选正文。" : "新建集合后，可从历史中勾选多条正文，或手动添加材料。"}</p>
+            <p>{collection ? "添加文本、链接或代码，也可以关闭窗口，从历史中勾选正文或图片。" : "新建集合后，可从历史中勾选正文或图片，或手动添加材料。"}</p>
           </div>}
           <p className="library-hint">集合保存在本机。清空历史后，已加入的副本仍会保留。</p>
         </section>
@@ -328,26 +345,27 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
                 <span className="error">请输入非空白内容，最多 32 KiB。</span>}
             </label>)}
           </> : <p className="library-hint">按材料顺序拼接，每两条之间留一个空行。</p>}
-          {template && fields?.dynamic ? <DynamicTemplatePreview
+          {mixed && <ImageHint />}
+          {template && collection && fields?.dynamic ? <DynamicTemplatePreview items={collection.items}
             output={{ revision: library.revision, collection_id: collectionId, template_id: template.id, params }}
             clipboard={fields.clipboard} canPreview={canPreview} copyBusy={copyBusy} disabled={closing || !!busy}
             clearFeedback={resetOutput} finish={outputDynamic} /> : <>
           <div className="library-actions">
-            <h3 className="library-grow">Markdown</h3>
+            <h3 className="library-grow">{mixed ? "图文" : "Markdown"}</h3>
             <button className="library-primary" disabled={!canPreview} onClick={() => output("preview")}>预览结果</button>
           </div>
           {preview ? <>
-            <pre className="preview-body" tabIndex={0} aria-label="Markdown 预览">{preview}</pre>
+            <MaterialPreview revision={library.revision} preview={preview} />
             <div className="library-actions">
-              <button className="library-primary" disabled={copyBusy} onClick={() => output("copy")}>复制结果</button>
-              <button onClick={() => output("export")}>导出 Markdown</button>
+              <button className="library-primary" disabled={copyBusy} onClick={() => output("copy")}>{mixed ? "复制图文" : "复制结果"}</button>
+              <button onClick={() => output("export")}>{mixed ? "导出 HTML" : "导出 Markdown"}</button>
             </div>
-            {!template && <div className="library-access">
+            {!template && !mixed && <div className="library-access">
               <p className="library-hint">允许本机 CLI 或 MCP 客户端读取这份快照。</p>
               <button onClick={() => { setMessage(""); setError(""); setConfirming(true); }}>授权只读访问</button>
             </div>}
           </> : <div className="library-empty">
-            <p>{!collection?.items.length ? "添加材料后即可预览、复制或导出。" : "预览后可复制或导出 Markdown 文件。"}</p>
+            <p>{!collection?.items.length ? "添加材料后即可预览、复制或导出。" : mixed ? "预览后可复制图文或导出 HTML 文件。" : "预览后可复制或导出 Markdown 文件。"}</p>
           </div>}
           </>}
         </section>

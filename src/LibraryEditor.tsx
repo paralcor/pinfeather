@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { MaterialImage } from "./MaterialPreview";
 import { parameters, validText, type Collection, type Library, type Template } from "./lib/library";
 
 export type Edit =
@@ -15,6 +16,7 @@ export function LibraryEditor({ edit, library, cancel, save }: {
   save(next: Library, selection?: { collection?: string; template?: string }): void;
 }) {
   const item = edit.kind === "材料";
+  const image = item && edit.index !== undefined && edit.collection.items[edit.index].png ? edit.collection.items[edit.index] : null;
   const template = edit.kind === "模板";
   const existing = item ? edit.index !== undefined : !!edit.target;
   const [name, setName] = useState(item ? "" : edit.target?.name ?? "");
@@ -65,14 +67,15 @@ export function LibraryEditor({ edit, library, cancel, save }: {
   }
 
   return <div className="library-editor">
-    <h3>{existing ? "编辑" : "新建"}{edit.kind}</h3>
+    <h3>{image ? "查看图片" : existing ? "编辑" : "新建"}{edit.kind}</h3>
     {!item && <>
       <label>{edit.kind}名称
         <input autoFocus value={name} autoComplete="off" onChange={e => setName(e.target.value)} />
       </label>
       <p className="library-hint">必填，最多 80 个字符。</p>
     </>}
-    {(item || template) && <>
+    {image && <MaterialImage revision={library.revision} id={image.id} />}
+    {!image && (item || template) && <>
       <label>{edit.kind}正文
         <textarea ref={editor} autoFocus={item} rows={8} value={body} autoComplete="off" spellCheck={false}
           onChange={e => setBody(e.target.value)} />
@@ -104,7 +107,7 @@ export function LibraryEditor({ edit, library, cancel, save }: {
     </div> : <div className="library-actions">
       {existing && <button className="library-danger" onClick={() => setConfirmDelete(true)}>删除{edit.kind}</button>}
       <button onClick={cancel}>取消编辑</button>
-      <button className="library-primary" disabled={invalidName || invalidBody} onClick={() => apply(false)}>保存{edit.kind}</button>
+      {!image && <button className="library-primary" disabled={invalidName || invalidBody} onClick={() => apply(false)}>保存{edit.kind}</button>}
     </div>}
   </div>;
 }

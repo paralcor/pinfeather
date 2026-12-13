@@ -36,11 +36,12 @@ fn offline_restore_executable_uses_new_directory_and_reports_exit_status() {
 
 fn assert_current_before_open(path: &std::path::Path) {
     let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 4);
+    assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 5);
     assert!(conn.table_exists(None, "clip_tags").unwrap());
     assert!(conn.table_exists(None, "retention").unwrap());
     assert!(conn.table_exists(None, "favorites").unwrap());
     assert!(conn.table_exists(None, "library").unwrap());
+    assert!(conn.table_exists(None, "library_png").unwrap());
 }
 
 #[test]
@@ -184,7 +185,7 @@ fn favorites_are_idempotent_protected_and_retained_on_clear() {
 #[test]
 fn restore_and_legacy_upgrade_reject_inconsistent_unicode_before_writing() {
     use pinfeather_lib::contracts::ErrorCode;
-    for version in 1..=4 {
+    for version in 1..=5 {
         for damage in [
             "UPDATE payloads SET data=x'42000000' WHERE clip_id=9",
             "UPDATE clips SET preview='B' WHERE id=9",
@@ -198,6 +199,7 @@ fn restore_and_legacy_upgrade_reject_inconsistent_unicode_before_writing() {
             let backup = p.join("inconsistent.sqlite3");
             Store::open_in_memory().unwrap().backup_to(&backup).unwrap();
             let conn = rusqlite::Connection::open(&backup).unwrap();
+            if version < 5 { conn.execute_batch("DROP TABLE library_png").unwrap(); }
             if version < 4 {
                 conn.execute_batch("DROP TABLE clip_tags; DROP TABLE retention").unwrap();
             }
@@ -219,7 +221,7 @@ fn restore_and_legacy_upgrade_reject_inconsistent_unicode_before_writing() {
             let error = Store::restore_to_new_directory(&backup, &dest).unwrap_err();
             assert_eq!(error.code, ErrorCode::StorageUnavailable, "v{version}: {damage}");
             assert!(!dest.exists());
-            if version < 4 {
+            if version < 5 {
                 assert!(Store::open(&backup).is_err(), "v{version}: {damage}");
             }
             assert_eq!(std::fs::read(&backup).unwrap(), before);
@@ -577,7 +579,7 @@ fn restore_enforces_individual_png_and_html_limits_even_when_under_the_total_lim
 
 #[test]
 fn preflight_rejects_unbrowsable_metadata_before_upgrade_or_restore() {
-    for version in 1..=4 {
+    for version in 1..=5 {
         for damage in [
             "UPDATE clips SET omitted_formats_json='{'",
             "UPDATE clips SET omitted_formats_json='[42]'",
@@ -592,6 +594,7 @@ fn preflight_rejects_unbrowsable_metadata_before_upgrade_or_restore() {
             let source = p.join("malformed.sqlite3");
             Store::open_in_memory().unwrap().backup_to(&source).unwrap();
             let conn = rusqlite::Connection::open(&source).unwrap();
+            if version < 5 { conn.execute_batch("DROP TABLE library_png").unwrap(); }
             if version < 4 {
                 conn.execute_batch("DROP TABLE clip_tags; DROP TABLE retention").unwrap();
             }
@@ -606,7 +609,7 @@ fn preflight_rejects_unbrowsable_metadata_before_upgrade_or_restore() {
             let target = p.join("restored");
             assert!(Store::restore_to_new_directory(&source, &target).is_err(), "v{version}: {damage}");
             assert!(!target.exists(), "v{version}: {damage}");
-            if version < 4 {
+            if version < 5 {
                 assert!(Store::open(&source).is_err(), "v{version}: {damage}");
             }
             assert_eq!(std::fs::read(&source).unwrap(), before);

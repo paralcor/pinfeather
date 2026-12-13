@@ -3,10 +3,12 @@
 use super::*;
 use crate::{
     export::Format,
-    render::{self, Params},
+    render::{rich::{self, Document, ImageSlot}, Params},
     store::library::{Library, LibraryRequest},
 };
 use serde::{Deserialize, Serialize};
+
+pub(super) type Images = std::collections::HashMap<String, Vec<u8>>;
 
 #[derive(Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +31,8 @@ pub(crate) struct Delivery {
 #[derive(Serialize)]
 pub(crate) struct Output {
     pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageSlot>,
     pub path: Option<String>,
     pub token: Option<String>,
 }
@@ -161,28 +165,29 @@ impl HostRuntime {
                     .ok_or_else(changed)
             })
             .transpose()?;
-        let text = render::render(
-            collection.items.iter().map(|i| i.text.as_str()),
-            template,
-            &request.params,
-        )?;
+        if request.op == Action::Share && collection.items.iter().any(|item| item.png.is_some()) {
+            return Err(ContractError::invalid_input("only text collections can be shared"));
+        }
+        let document = rich::document(&collection.items, template, &request.params, None)?;
+        let html = if matches!(request.op, Action::Copy | Action::Export) {
+            self.material_html(&request.revision, &document, request.op == Action::Copy)?
+        } else {
+            None
+        };
         if self.shared.closing.closing() {
             return Err(busy());
         }
         let mut result = Output {
-            text,
+            text: document.text,
+            images: document.images,
             path: None,
             token: None,
         };
         match request.op {
             Action::Preview => (),
-            Action::Copy => self.copy_before(&result.text, None, None)?,
+            Action::Copy => self.copy_material(&result.text, html, None, None)?,
             Action::Export => {
-                result.path = Some(crate::export::export(
-                    Path::new(&self.data_dir),
-                    Format::Markdown,
-                    result.text.as_bytes(),
-                )?)
+                result.path = Some(self.export_material(&result.text, html.as_deref())?)
             }
             Action::Share => {
                 result.token = Some(self.sharing.publish(
@@ -195,9 +200,64 @@ impl HostRuntime {
         Ok(result)
     }
 
+    fn material_images(&self, revision: &str, ids: Vec<String>) -> ContractResult<Images> {
+        if self.shared.closing.closing() {
+            return Err(busy());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let timeout = Duration::from_secs(5);
+        self.queries
+            .try_send(Query::MaterialImages(revision.into(), ids, Instant::now() + timeout, tx))
+            .map_err(|_| busy())?;
+        self.shared.wake.notify_all();
+        rx.recv_timeout(timeout)
+            .map_err(|_| ContractError::new(ErrorCode::Timeout, "image query timed out"))?
+    }
+
+    pub(crate) fn material_thumbnail(&self, revision: &str, id: &str) -> ContractResult<crate::png_clip::Thumbnail> {
+        let _guard = self.material_gate.try_lock().map_err(|_| busy())?;
+        let images = self.material_images(revision, vec![id.into()])?;
+        crate::png_clip::thumbnail(images.get(id).ok_or_else(unavailable)?)
+    }
+
+    pub(super) fn material_html(&self, revision: &str, doc: &Document, copy: bool) -> ContractResult<Option<Vec<u8>>> {
+        if doc.images.is_empty() {
+            return Ok(None);
+        }
+        let ids = doc.images.iter().map(|image| image.item_id.clone()).collect();
+        let data = self.material_images(revision, ids)?;
+        // Decode outside SQLite's owner thread. The output is built from host
+        // metadata only and cannot include renderer-provided HTML or URLs.
+        for image in data.values() {
+            if self.shared.closing.closing() {
+                return Err(busy());
+            }
+            crate::png_clip::validate(image)?;
+        }
+        doc.render_html(&data, copy).map(Some)
+    }
+
+    pub(super) fn export_material(&self, text: &str, html: Option<&[u8]>) -> ContractResult<String> {
+        let (format, bytes) = match html {
+            Some(bytes) => (Format::Html, bytes),
+            None => (Format::Markdown, text.as_bytes()),
+        };
+        crate::export::export(Path::new(&self.data_dir), format, bytes)
+    }
+
     pub(super) fn copy_before(
         &self,
         text: &str,
+        expires: Option<Instant>,
+        policy_epoch: Option<i64>,
+    ) -> ContractResult<()> {
+        self.copy_material(text, None, expires, policy_epoch)
+    }
+
+    pub(super) fn copy_material(
+        &self,
+        text: &str,
+        html: Option<Vec<u8>>,
         expires: Option<Instant>,
         policy_epoch: Option<i64>,
     ) -> ContractResult<()> {
@@ -218,6 +278,7 @@ impl HostRuntime {
             .queue_copy(
                 CopySource::Material {
                     data: bytes,
+                    html,
                     policy_epoch,
                 },
                 deadline,
@@ -278,6 +339,14 @@ pub(super) fn on_storage(
     request: LibraryRequest,
     deadline: Instant,
 ) -> ContractResult<Library> {
+    storage(shared, store, deadline)?.library(request)
+}
+
+pub(super) fn storage<'a>(
+    shared: &SharedRuntime,
+    store: &'a mut Option<Store>,
+    deadline: Instant,
+) -> ContractResult<&'a mut Store> {
     if Instant::now() >= deadline || shared.closing.closing() {
         return Err(busy());
     }
@@ -289,7 +358,7 @@ pub(super) fn on_storage(
     {
         return Err(unavailable());
     }
-    store.as_mut().ok_or_else(unavailable)?.library(request)
+    store.as_mut().ok_or_else(unavailable)
 }
 #[cfg(all(test, feature = "test-fixtures"))]
 mod tests {
@@ -303,6 +372,7 @@ mod tests {
             id: id.clone(),
             name: "示例".into(),
             items: vec![Item {
+                png: None,
                 id: make_id(),
                 text: "输入 {{主题}}".into(),
             }],
@@ -349,6 +419,70 @@ mod tests {
                     .unwrap();
             assert!(result.success());
         }
+        rt.shutdown(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn mixed_materials_saved_static_and_dynamic_html_export_without_exposing_bytes() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use crate::store::{Payload, Snapshot, SourceConfidence};
+        let path = PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap())
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&path).unwrap();
+        let history = path.join("history.sqlite3");
+        let mut db = Store::open(&history).unwrap();
+        let png = crate::png_clip::sample_png(4, 7);
+        let id = db.insert(&Snapshot {
+            capture_id: uuid::Uuid::new_v4().to_string(),
+            captured_at_ms: 1, source_process: None,
+            source_confidence: SourceConfidence::Unknown,
+            omitted_formats: vec![],
+            payloads: vec![Payload { format_name: "PNG".into(), data: png.clone() }],
+        }).unwrap().clip_id.to_string();
+        drop(db);
+        let rt = HostRuntime::for_test_file(history, Arc::new(|_, _| {})).unwrap();
+        let (mut request, mut library) = seed(&rt);
+        let dynamic = uuid::Uuid::new_v4().to_string();
+        library.templates.push(Template {
+            id: dynamic.clone(), name: "图文日期".into(), body: "{{@date}} {{材料}}".into(),
+        });
+        let library = rt.materials(LibraryRequest::Save { library }).unwrap();
+        let saved = rt.materials(LibraryRequest::Append {
+            revision: library.revision, collection_id: request.collection_id.clone(), clip_ids: vec![id],
+        }).unwrap();
+        let image = &saved.collections[0].items[1];
+        let thumbnail = rt.material_thumbnail(&saved.revision, &image.id).unwrap();
+        assert_eq!(serde_json::to_value(thumbnail).unwrap()["source_width"], 4);
+        assert!(rt.material_thumbnail(&request.revision, &image.id).is_err());
+        request.revision = saved.revision;
+        request.template_id = Some(saved.templates[0].id.clone());
+        request.params.insert("主题".into(), "😀<b> [图片 1]".into());
+        let preview = rt.deliver(request.clone()).unwrap();
+        let value = serde_json::to_value(&preview).unwrap();
+        let bytes = STANDARD.encode(&png);
+        assert!(!value.to_string().contains(&bytes));
+        assert_eq!(value["images"][0]["offset"], preview.text.trim_end_matches("[图片 1]").encode_utf16().count());
+        request.op = Action::Export;
+        let filename = rt.deliver(request.clone()).unwrap().path.unwrap();
+        assert!(filename.ends_with(".html"));
+        let html = std::fs::read_to_string(&filename).unwrap();
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("😀&lt;b&gt; [图片 1]"));
+        assert!(html.contains(&format!("data:image/png;base64,{bytes}")));
+        assert!(!html.contains("<b>"));
+        let preview = dynamic::Request::Preview {
+            revision: request.revision, collection_id: request.collection_id,
+            template_id: dynamic, params: Params::new(), read_clipboard: false,
+        };
+        let dynamic::Response::Preview { text, ticket, images } = rt.dynamic(preview).unwrap() else { panic!() };
+        assert_eq!(images.len(), 1);
+        let dynamic::Response::Finished { path: Some(file) } =
+            rt.dynamic(dynamic::Request::Export { ticket: ticket.clone() }).unwrap() else { panic!() };
+        assert!(file.ends_with(".html"));
+        let html = std::fs::read_to_string(file).unwrap();
+        assert!(html.contains(&text[..10]));
+        assert!(html.contains(&bytes));
+        assert!(rt.dynamic(dynamic::Request::Export { ticket }).is_err());
         rt.shutdown(Duration::from_secs(3)).unwrap();
     }
 

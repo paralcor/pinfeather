@@ -20,7 +20,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 pub const APPLICATION_ID: i64 = 0x504E4631;
 
 // The SQL is also the v1 schema fingerprint. Unknown tables, triggers, views or
@@ -132,6 +132,7 @@ enum SchemaState {
     V1,
     V2,
     V3,
+    V4,
     Current,
 }
 
@@ -155,6 +156,7 @@ fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<Sche
         1 => SchemaState::V1,
         2 => SchemaState::V2,
         3 => SchemaState::V3,
+        4 => SchemaState::V4,
         SCHEMA_VERSION => SchemaState::Current,
         _ => return Err(unavailable()),
     };
@@ -167,10 +169,13 @@ fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<Sche
     if state != SchemaState::V1 {
         expected.push(("favorites".to_string(), FAVORITES_SQL.to_string()));
     }
-    if matches!(state, SchemaState::V3 | SchemaState::Current) {
+    if matches!(state, SchemaState::V3 | SchemaState::V4 | SchemaState::Current) {
         expected.push(("library".to_string(), library::LIBRARY_SQL.to_string()));
     }
     if state == SchemaState::Current {
+        expected.push(("library_png".to_string(), library::PNG_SQL.to_string()));
+    }
+    if matches!(state, SchemaState::V4 | SchemaState::Current) {
         expected.push(("clip_tags".to_string(), tags::TAGS_SQL.to_string()));
         expected.push(("clip_tags_name".to_string(), tags::INDEX_SQL.to_string()));
         expected.push((
@@ -180,10 +185,10 @@ fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<Sche
     }
     expected.sort_unstable();
     if schema != expected { return Err(unavailable()); }
-    if matches!(state, SchemaState::V3 | SchemaState::Current) {
-        library::load(conn)?;
+    if matches!(state, SchemaState::V3 | SchemaState::V4 | SchemaState::Current) {
+        library::check_snapshot(conn, state == SchemaState::Current)?;
     }
-    let auto_cleanup = if state == SchemaState::Current {
+    let auto_cleanup = if matches!(state, SchemaState::V4 | SchemaState::Current) {
         tags::check(conn)?;
         retention::load(conn)?.0.enabled
     } else { false };
@@ -515,10 +520,13 @@ fn initialize_controlled(
     ) {
         library::initialize(&tx)?;
     }
-    if state != SchemaState::Current {
+    if !matches!(state, SchemaState::V4 | SchemaState::Current) {
         tx.execute_batch(tags::TAGS_SQL).map_err(sql_error)?;
         tx.execute_batch(tags::INDEX_SQL).map_err(sql_error)?;
         retention::initialize(&tx)?;
+    }
+    if state != SchemaState::Current {
+        tx.execute_batch(library::PNG_SQL).map_err(sql_error)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(sql_error)?;
         // An existing database may still be upgrading as the user exits.
         if state != SchemaState::Empty && !authorize() {

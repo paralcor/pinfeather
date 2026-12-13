@@ -1,12 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
-import { parseU64String } from "./ipc";
+import { parseThumbnail, parseU64String } from "./ipc";
 
-export type Item = { id: string; text: string };
+type PngRef = { id: string; bytes: number; crc32: number };
+export type Item = { id: string; text: string; png?: PngRef };
+export type ImageSlot = { item_id: string; offset: number };
+export type Preview = { text: string; images: ImageSlot[] };
+export const describeItem = (item: Item) => item.png ? `PNG 图片 · ${Math.ceil(item.png.bytes / 1024)} KiB` : item.text;
 export type Collection = { id: string; name: string; items: Item[] };
 export type Template = { id: string; name: string; body: string };
 export type Library = { revision: string; collections: Collection[]; templates: Template[] };
 export type LibraryWrite =
   | { op: "save"; library: Library }
+  | { op: "append_mixed"; revision: string; collection_id: string; clip_ids: string[]; png_ids: string[] }
   | { op: "append"; revision: string; collection_id: string; clip_ids: string[] };
 export type Output = {
   revision: string; collection_id: string; template_id: string | null; params: Record<string, string>;
@@ -52,6 +57,13 @@ function validName(value: unknown): value is string {
   return typeof value === "string" && /[^\p{White_Space}]/u.test(value) && !/\p{Cc}/u.test(value) && Array.from(value).length <= 80;
 }
 
+function validImage(value: unknown) {
+  return fields(value, "id,png,text") && value.text === "" &&
+    fields(value.png, "bytes,crc32,id") && typeof value.png.id === "string" && ticketFormat.test(value.png.id) &&
+    typeof value.png.bytes === "number" && Number.isInteger(value.png.bytes) && value.png.bytes > 0 && value.png.bytes <= 8388608 &&
+    typeof value.png.crc32 === "number" && Number.isInteger(value.png.crc32) && value.png.crc32 >= 0 && value.png.crc32 <= 0xffffffff;
+}
+
 function validLibrary(value: unknown): value is Library {
   const seen = new Set<string>();
   function unique(id: unknown) {
@@ -63,7 +75,7 @@ function validLibrary(value: unknown): value is Library {
     Array.isArray(value.collections) && value.collections.length <= 64 &&
     value.collections.every(c => fields(c, "id,items,name") && unique(c.id) && validName(c.name) &&
       Array.isArray(c.items) && c.items.length <= 100 && c.items.every(item =>
-        fields(item, "id,text") && unique(item.id) && validText(item.text, 256))) &&
+        ((fields(item, "id,text") && validText(item.text, 256)) || validImage(item)) && unique(item.id))) &&
     Array.isArray(value.templates) && value.templates.length <= 64 && value.templates.every(t =>
       fields(t, "body,id,name") && unique(t.id) && validName(t.name) && typeof t.body === "string" && !!parameters(t.body));
 }
@@ -72,7 +84,7 @@ export async function requestLibrary(request: { op: "load" } | LibraryWrite) {
   const raw = await invoke("library_v1", { request });
   if (!validLibrary(raw)) throw new Error("invalid library");
   if (request.op !== "load") {
-    const revision = request.op === "append" ? request.revision : request.library.revision;
+    const revision = request.op === "save" ? request.library.revision : request.revision;
     if (BigInt(raw.revision) !== BigInt(revision) + 1n) throw new Error("invalid revision");
   }
   return raw;
@@ -91,37 +103,70 @@ export async function chooseCollection(revision: string, id: string | null) {
 
 const tokenFormat = /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\.[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/;
 
-export async function deliver(op: Delivery, output: Output) {
-  if (op === "share" && (output.template_id !== null || Object.keys(output.params).length)) throw new Error("invalid share");
+// Offsets count UTF-16 code units. Literal user text may contain the same placeholders.
+function images(raw: unknown, text: string, items: Item[]): ImageSlot[] | null {
+  const ids = items.filter(i => i.png).map(i => i.id);
+  if (!ids.length) return raw === undefined ? [] : null;
+  if (!Array.isArray(raw) || raw.length < ids.length || raw.length > 100 || raw.length % ids.length) return null;
+  let end = 0;
+  for (const [i, slot] of raw.entries()) {
+    const label = `[图片 ${i % ids.length + 1}]`;
+    if (!fields(slot, "item_id,offset") || slot.item_id !== ids[i % ids.length] ||
+        typeof slot.offset !== "number" || !Number.isInteger(slot.offset) || slot.offset < end ||
+        !text.startsWith(label, slot.offset)) return null;
+    end = slot.offset + label.length;
+  }
+  return raw;
+}
+
+export async function materialThumbnail(revision: string, item_id: string) {
+  const raw = await invoke("material_thumbnail_v1", { request: { revision, item_id } });
+  if (!fields(raw, "height,rgba_base64,source_height,source_width,width")) throw new Error("invalid thumbnail");
+  const result = parseThumbnail(raw);
+  if (!result.ok) throw new Error("invalid thumbnail");
+  return result.value;
+}
+
+export async function deliver(op: Delivery, output: Output, items: Item[]) {
+  const mixed = items.some(item => item.png);
+  if (op === "share" && (mixed || output.template_id !== null || Object.keys(output.params).length)) throw new Error("invalid share");
   const raw = await invoke("deliver_v1", { request: { op, ...output } });
-  if (!fields(raw, "path,text,token") || !validText(raw.text, 1024) ||
-      (op === "export" ? typeof raw.path !== "string" || !raw.path.endsWith(".md") : raw.path !== null) ||
+  if (!fields(raw, mixed ? "images,path,text,token" : "path,text,token") || !validText(raw.text, 1024) ||
+      (op === "export" ? typeof raw.path !== "string" || !raw.path.endsWith(mixed ? ".html" : ".md") : raw.path !== null) ||
       (op === "share" ? typeof raw.token !== "string" || !tokenFormat.test(raw.token) : raw.token !== null)) {
     throw new Error("invalid delivery");
   }
-  return { text: raw.text, token: raw.token as string | null, path: raw.path as string | null };
+  const slots = images(raw.images, raw.text, items);
+  if (!slots) throw new Error("invalid material images");
+  return { text: raw.text, images: slots, token: raw.token as string | null, path: raw.path as string | null };
 }
 
 const ticketFormat = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-export async function previewDynamic(output: Output & { template_id: string }, readClipboard: boolean) {
+export async function previewDynamic(output: Output & { template_id: string }, readClipboard: boolean, items: Item[]) {
   const raw = await invoke("dynamic_template_v1", {
     request: { op: "preview", ...output, read_clipboard: readClipboard },
   });
   if (!raw || typeof raw !== "object" || !("ticket" in raw) || typeof raw.ticket !== "string"
       || !ticketFormat.test(raw.ticket)) throw new Error("invalid preview ticket");
   const ticket = raw.ticket;
-  if (!("text" in raw) || !fields(raw, "text,ticket") || !validText(raw.text, 1024)) {
+  const payload: unknown = raw;
+  if (!fields(payload, items.some(i => i.png) ? "images,text,ticket" : "text,ticket") || !validText(payload.text, 1024)) {
     discardDynamic(ticket);
     throw new Error("invalid dynamic preview");
   }
-  return { text: raw.text, ticket };
+  const slots = images(payload.images, payload.text, items);
+  if (!slots) {
+    discardDynamic(ticket);
+    throw new Error("invalid dynamic preview");
+  }
+  return { text: payload.text, images: slots, ticket };
 }
 
-export async function finishDynamic(op: "copy" | "export" | "discard", ticket: string) {
+export async function finishDynamic(op: "copy" | "export" | "discard", ticket: string, mixed = false) {
   const raw = await invoke("dynamic_template_v1", { request: { op, ticket } });
   if (!fields(raw, "path") || (op === "export"
-    ? typeof raw.path !== "string" || !raw.path.endsWith(".md")
+    ? typeof raw.path !== "string" || !raw.path.endsWith(mixed ? ".html" : ".md")
     : raw.path !== null)) throw new Error("invalid dynamic receipt");
   return raw.path as string | null;
 }
@@ -152,8 +197,8 @@ export function libraryError(error: unknown, png = false) {
   const code = typeof error === "object" && error && "code" in error ? error.code : null;
   switch (code) {
     case "target_changed": return "版本已变化。请保留需要的草稿，关闭后重新打开集合。";
-    case "capacity_exceeded": return png ? "PNG 超出导出大小限制。" : "已超出容量。每条材料最多 256 KiB，库共 4 MiB，输出最多 1 MiB。";
-    case "invalid_input": return png ? "PNG 无效或已损坏。" : "请检查名称、正文和模板参数，空白内容无法使用。";
+    case "capacity_exceeded": return png ? "PNG 超出导出大小限制。" : "已超出容量。文字每条 256 KiB，库 4 MiB，输出 1 MiB。图片每张 8 MiB，每集合 16 MiB，库 64 MiB。图文输出最多 100 张、24 MiB。";
+    case "invalid_input": return png ? "PNG 无效或已损坏。" : "请检查名称、正文、PNG 和模板参数，空白内容或损坏图片无法使用。";
     case "not_found": return "条目已不存在，请重新选择。";
     case "busy": return "操作繁忙，请稍后再试。";
     case "permission_unknown": return "当前内容不允许读取，或无法确认读取权限。";

@@ -22,7 +22,8 @@ import { useResidency, type ResidencyControl } from "./lib/residency";
 import { useManualPanel } from "./lib/manual-panel-state";
 import { ManualPanelInput, isImeKey, isMergeAction, panelChord, type PanelAction, type PanelIntent } from "./lib/manual-panel-input";
 import { canPauseWhileStarting, createHistoryModel, isDrainingCaptureQueue } from "./lib/history-store";
-import { normalizeQuery, type ClipSummary, type PngPreview } from "./lib/ipc";
+import { normalizeQuery, type ClipSummary } from "./lib/ipc";
+import { PngThumbnail } from "./MaterialPreview";
 import { appendSearchSample, interactiveInput, searchSampleLimit, searchTimingsTsv, type SearchSample } from "./lib/measurement";
 import { autoPasteMessage,type AutoPasteSnapshot } from "./lib/auto-paste";
 import type { NativeEditorControl, NativeEditorOpenResult, NativeEditorState, NativeEditorUnavailable } from "./lib/native-editor";
@@ -50,7 +51,7 @@ function HistoryItem({ item, selected, disabled, onSelect, merge, pick }: {
         <button type="button" data-merge-action="toggle-merge" data-clip-id={item.id} aria-pressed={merge.index >= 0} disabled={merge.disabled || !text}>
           {!text ? "仅支持文本" : merge.index < 0 ? "加入合并" : `已选 #${merge.index + 1} · 取消`}
         </button>
-      </div> : pick && text ? <div className="history-row-actions">
+      </div> : pick && (text || item.format_names.includes("PNG")) ? <div className="history-row-actions">
         {previewButton}
         <label className="library-pick">
           <input type="checkbox" aria-label={`选入集合 · 历史 ${item.id}`} checked={pick.index >= 0}
@@ -62,17 +63,8 @@ function HistoryItem({ item, selected, disabled, onSelect, merge, pick }: {
   );
 }
 
-function PngThumbnail({ image }: { image: PngPreview }) {
-  const canvas = useRef<HTMLCanvasElement>(null);
-  useLayoutEffect(() => {
-    canvas.current?.getContext("2d")?.putImageData(
-      new ImageData(new Uint8ClampedArray(image.rgba), image.width, image.height), 0, 0,
-    );
-  }, [image]);
-  return <figure className="png-preview">
-    <canvas ref={canvas} width={image.width} height={image.height} role="img" aria-label="PNG 缩略图" />
-    <figcaption>PNG · {image.sourceWidth} × {image.sourceHeight} 像素</figcaption>
-  </figure>;
+function historyPick(row: ClipSummary): HistoryPick {
+  return { id: row.id, preview: row.preview, png: row.format_names.includes("PNG"), text: row.format_names.includes("CF_UNICODETEXT") };
 }
 
 const editorUnavailable: Record<NativeEditorUnavailable, string> = {
@@ -237,7 +229,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     const favorites = new Map(view.summaries.filter(item => item.favorited).map(item => [item.id, item]));
     setPicks(selection.verifyFavorites.flatMap(id => {
       const row = favorites.get(id);
-      return row ? [{ id, preview: row.preview }] : [];
+      return row ? [historyPick(row)] : [];
     }));
   }, [selection, view.loading, view.error, view.summaries]);
   function togglePick({ id }: ClipSummary) {
@@ -247,7 +239,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     setPicks(previous => {
       if (!Array.isArray(previous)) return previous;
       if (previous.some(p => p.id === id)) return previous.filter(p => p.id !== id);
-      return previous.length < 100 ? [...previous, { id, preview: row.preview }] : previous;
+      return previous.length < 100 ? [...previous, historyPick(row)] : previous;
     });
   }
   const [autoState,setAutoState]=useState<AutoPasteSnapshot|null>(null);
@@ -802,7 +794,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
               style={{ width: "100%", maxWidth: "100%" }} aria-label="搜索耗时原始数据（毫秒）" value={timingsTsv} />
           </details>}
           {libraryEnabled && picks.length > 0 && <div className="library-batch">
-            <span>{picks.length === 100 ? "已选满 100 条" : "按勾选顺序加入完整正文"}</span>
+            <span>{picks.length === 100 ? "已选满 100 条" : "按勾选顺序加入正文或图片"}</span>
             <button type="button" disabled={mergeEditingDisabled} onClick={() => setPicks([])}>清除选择</button>
             <button type="button" className="library-primary" disabled={mergeEditingDisabled}
               onClick={() => setLibraryOpen(true)}>加入集合（{picks.length} 条）</button>

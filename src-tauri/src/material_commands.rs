@@ -156,6 +156,28 @@ pub(crate) async fn deliver_v1(
 }
 
 #[tauri::command]
+pub(crate) async fn material_thumbnail_v1(
+    window: WebviewWindow,
+    runtime: State<'_, Arc<HostRuntime>>,
+    request: Value,
+) -> ContractResult<crate::png_clip::Thumbnail> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Selection {
+        revision: String,
+        item_id: String,
+    }
+    authorize(&window)?;
+    let selection: Selection = parse(request)?;
+    let rt = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        rt.material_thumbnail(&selection.revision, &selection.item_id)
+    })
+        .await
+        .map_err(|_| join_failed())?
+}
+
+#[tauri::command]
 pub(crate) async fn export_png_v1(
     window: WebviewWindow,
     runtime: State<'_, Arc<HostRuntime>>,
