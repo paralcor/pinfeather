@@ -26,6 +26,16 @@ struct Mail {
     next_calls: AtomicUsize,
 }
 
+impl Mail {
+    fn check_active(&self, pair: &str) -> io::Result<()> {
+        // A concurrent suspend may already have closed admission. Keep a
+        // wrong live pair a hard failure, but never poison the shutdown lock.
+        let active = self.active.lock().unwrap().clone().ok_or(ErrorKind::Interrupted)?;
+        assert_eq!(active, pair);
+        Ok(())
+    }
+}
+
 impl Mailbox for Mail {
     fn paired(&self) -> io::Result<Option<String>> {
         if self.fail_paired.load(Ordering::Acquire) {
@@ -87,7 +97,7 @@ impl Mailbox for Mail {
     }
 
     fn next(&self, pair: &str) -> io::Result<Option<PendingSend>> {
-        assert_eq!(self.active.lock().unwrap().as_deref(), Some(pair));
+        self.check_active(pair)?;
         self.next_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(kind) = *self.fail_next.lock().unwrap() {
             return Err(kind.into());
@@ -103,17 +113,39 @@ impl Mailbox for Mail {
         if self.reject.load(Ordering::Acquire) {
             return Err(ErrorKind::StorageFull.into());
         }
-        assert_eq!(self.active.lock().unwrap().as_deref(), Some(pair));
+        self.check_active(pair)?;
         assert_eq!(msg.body, [7, 0, 21]);
         self.received.lock().unwrap().push(msg.seq);
         Ok(ImportOutcome::Committed)
     }
 
     fn ack(&self, pair: &str, seq: u64) -> io::Result<()> {
-        assert_eq!(self.active.lock().unwrap().as_deref(), Some(pair));
+        self.check_active(pair)?;
         assert_eq!(self.queued.lock().unwrap().take(), Some(seq));
         Ok(())
     }
+}
+
+#[test]
+fn in_flight_mail_after_suspend_is_interrupted_without_mutation() {
+    let mail = Mail::default();
+    mail.activate("pair", true).unwrap();
+    mail.publish("pair").unwrap();
+    *mail.queued.lock().unwrap() = Some(17);
+
+    // Session::mail checked the session, then shutdown won the race.
+    mail.suspend();
+    let msg = Envelope { seq: 17, body: vec![7, 0, 21] };
+    for result in [
+        mail.next("pair").map(|_| ()),
+        mail.accept("pair", msg).map(|_| ()),
+        mail.ack("pair", 17),
+    ] {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+    }
+    mail.suspend();
+    assert!(mail.received.lock().unwrap().is_empty());
+    assert_eq!(*mail.queued.lock().unwrap(), Some(17));
 }
 
 fn directory() -> PathBuf {
