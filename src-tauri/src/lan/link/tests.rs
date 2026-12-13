@@ -70,7 +70,7 @@ impl Endpoint for Probe {
         }.into()))
     }
 
-    fn accept(&self, msg: Envelope) -> io::Result<()> {
+    fn accept(&self, msg: Envelope) -> io::Result<ImportOutcome> {
         self.deliveries.fetch_add(1, SeqCst);
         let mut previous = self.previous.lock().unwrap();
         if !previous.iter().any(|(seq, _)| *seq == msg.seq) {
@@ -81,7 +81,7 @@ impl Endpoint for Probe {
             // error now has its own authenticated reply and is not ACK loss.
             self.stopped.store(true, SeqCst);
         }
-        Ok(())
+        Ok(ImportOutcome::Committed)
     }
 
     fn ack(&self, seq: u64) -> io::Result<()> {
@@ -272,14 +272,18 @@ fn missing_commit_or_open_never_releases_data_and_pinned_retry_completes() {
 
 #[test]
 fn rejection_must_match_head_and_cannot_serve_as_success() {
-    let a = Probe { queued: Some((9, vec![1])), ..Probe::default() };
-    let error = with_peer(&a, true, &RUN, |mut peer| {
-        approve(&mut peer);
-        assert_eq!(peer.recv(&RUN).unwrap()[0], DATA);
-        peer.send(&header(REJECTED, 10).unwrap(), &RUN).unwrap();
-    });
-    assert_eq!(error, ErrorKind::InvalidData);
-    assert!(a.acknowledgements.lock().unwrap().is_empty());
+    for (kind, seq) in [(REJECTED, 10), (EMPTY_LIBRARY_OVERFLOW, 10), (EMPTY_LIBRARY_OVERFLOW, 9)] {
+        // This test head is not a collection. Even a matching sequence must
+        // not let it acquire a collection-specific failure report.
+        let a = Probe { queued: Some((9, vec![1])), ..Probe::default() };
+        let error = with_peer(&a, true, &RUN, |mut peer| {
+            approve(&mut peer);
+            assert_eq!(peer.recv(&RUN).unwrap()[0], DATA);
+            peer.send(&header(kind, seq).unwrap(), &RUN).unwrap();
+        });
+        assert_eq!(error, ErrorKind::InvalidData);
+        assert!(a.acknowledgements.lock().unwrap().is_empty());
+    }
 }
 
 #[test]

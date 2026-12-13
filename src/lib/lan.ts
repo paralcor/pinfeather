@@ -123,13 +123,13 @@ export async function sendLanCollection(revision: string, collectionId: string, 
   if (reply !== null) throw new Error("invalid LAN queue acknowledgement");
 }
 
-export type BlockedCollection = { seq: string; fingerprint: string; reason: "invalid" | "too_large" };
+export type BlockedCollection = { seq: string; fingerprint: string; reason: "invalid" | "too_large" | "peer_limit" };
 
 function validIssue(value: unknown): value is BlockedCollection {
   return fields(value, "fingerprint,reason,seq") && typeof value.seq === "string"
     && parseU64String(value.seq).ok && value.seq !== "0" && BigInt(value.seq) <= 9223372036854775807n
     && typeof value.fingerprint === "string" && /^[0-9a-f]{64}$/.test(value.fingerprint)
-    && (value.reason === "invalid" || value.reason === "too_large");
+    && (value.reason === "invalid" || value.reason === "too_large" || value.reason === "peer_limit");
 }
 
 export async function inspectLanQueue(ticket: string): Promise<BlockedCollection | null> {

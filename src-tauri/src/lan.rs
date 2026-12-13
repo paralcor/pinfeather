@@ -6,7 +6,7 @@ mod transport;
 mod vault;
 mod worker;
 
-pub(crate) use link::{Envelope, PendingSend, MAX_BODY_BYTES};
+pub(crate) use link::{Envelope, ImportOutcome, PendingSend, MAX_BODY_BYTES};
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddrV4;
@@ -28,7 +28,7 @@ pub(crate) trait Mailbox: Send + Sync {
     fn publish(&self, pair: &str) -> io::Result<()>;
     fn revoke(&self, pair: &str) -> io::Result<()>;
     fn next(&self, pair: &str) -> io::Result<Option<PendingSend>>;
-    fn accept(&self, pair: &str, msg: Envelope) -> io::Result<()>;
+    fn accept(&self, pair: &str, msg: Envelope) -> io::Result<ImportOutcome>;
     fn ack(&self, pair: &str, seq: u64) -> io::Result<()>;
 }
 
@@ -86,7 +86,7 @@ impl Status {
             "unpaired" => vec!["listen", "connect"],
             "verifying" if !self.local_confirmed => vec!["confirm", "cancel"],
             "verifying" => vec!["cancel"],
-            "binding" if self.paired => vec!["relocate", "revoke"],
+            "binding" if self.paired => vec!["pause", "relocate", "revoke"],
             "listening" | "connecting" if !self.paired => vec!["cancel"],
             "listening" | "connecting" | "reconnecting" | "connected" =>
                 vec!["pause", "relocate", "revoke"],
@@ -387,6 +387,7 @@ impl Service {
         };
         let address = input.map(|s| network::parse(s, core.test)).transpose()?;
         let relocating_binding;
+        let paused_mode;
         {
             let mut state = core.state();
             if state.view.ticket != expected {
@@ -406,6 +407,9 @@ impl Service {
                 return Ok(());
             }
             relocating_binding = name == "relocate" && state.view.phase == "binding";
+            // Only an already active pair may regain offline admission on resume.
+            // Snapshot this before stopping, even if OPEN completes concurrently.
+            paused_mode = if state.active.is_some() { Mode::Paused } else { Mode::PausedPending };
             state.active = None;
             state.set("stopping", None);
         }
@@ -417,7 +421,7 @@ impl Service {
             // worker remains owned until a later successful join.
             if matches!(action, Action::Pause {} | Action::Revoke {}) {
                 if let Some(mut profile) = core.device() {
-                    profile.mode = if name == "pause" { Mode::Paused } else { Mode::Revoking };
+                    profile.mode = if name == "pause" { paused_mode } else { Mode::Revoking };
                     core.save(Some(profile))?;
                 }
             }
@@ -435,7 +439,7 @@ impl Service {
             Action::Pause {} | Action::Resume {} | Action::Relocate { .. } => {
                 let mut profile = core.device().ok_or(ErrorKind::NotConnected)?;
                 match action {
-                    Action::Pause {} => profile.mode = Mode::Paused,
+                    Action::Pause {} => profile.mode = paused_mode,
                     Action::Resume {} => profile.mode = match profile.mode {
                         Mode::Paused => Mode::Active,
                         Mode::PausedPending => Mode::Ready,

@@ -7,6 +7,7 @@ type Block = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 #[derive(Default)]
 struct Mail {
     block: Mutex<Option<Block>>,
+    binding: Mutex<Option<Block>>,
     preparing: Mutex<Option<Block>>,
     owner: Mutex<Option<String>>,
     reject: AtomicBool,
@@ -34,6 +35,10 @@ impl Mailbox for Mail {
     }
 
     fn bind(&self, pair: &str) -> io::Result<()> {
+        if let Some((entered, wait)) = self.binding.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(8)).unwrap();
+        }
         let mut owner = self.owner.lock().unwrap();
         if owner.as_deref().is_some_and(|previous| previous != pair) {
             return Err(ErrorKind::PermissionDenied.into());
@@ -94,14 +99,14 @@ impl Mailbox for Mail {
         Ok(self.queued.lock().unwrap().map(|seq| Envelope { seq, body: vec![7, 0, 21] }.into()))
     }
 
-    fn accept(&self, pair: &str, msg: Envelope) -> io::Result<()> {
+    fn accept(&self, pair: &str, msg: Envelope) -> io::Result<ImportOutcome> {
         if self.reject.load(Ordering::Acquire) {
             return Err(ErrorKind::StorageFull.into());
         }
         assert_eq!(self.active.lock().unwrap().as_deref(), Some(pair));
         assert_eq!(msg.body, [7, 0, 21]);
         self.received.lock().unwrap().push(msg.seq);
-        Ok(())
+        Ok(ImportOutcome::Committed)
     }
 
     fn ack(&self, pair: &str, seq: u64) -> io::Result<()> {
@@ -243,7 +248,7 @@ fn interrupted_first_pair(phase: u8, invalid_reply: bool) {
         assert_eq!(restarted.status().phase, "unpaired");
     } else {
         assert_eq!(restarted.status().phase, "binding");
-        assert_eq!(restarted.status().actions, ["relocate", "revoke"]);
+        assert_eq!(restarted.status().actions, ["pause", "relocate", "revoke"]);
     }
     assert!(mail.queued.lock().unwrap().is_none());
     assert_eq!(mail.publishes.load(Ordering::Acquire), 0);
@@ -714,6 +719,152 @@ fn review_channel_failed_first_stage_can_cancel_with_no_persistent_state() {
 }
 
 #[test]
+fn settlement_pause_requires_persisted_queue_and_rejects_stale_tickets() {
+    let dir = directory();
+    let mail = Arc::new(Mail::default());
+    let service = Service::open_loopback(dir.clone(), mail.clone());
+    let mut peer = before_confirmation(&service, 2);
+    let (entered, observed) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *mail.binding.lock().unwrap() = Some((entered, wait));
+    let run = AtomicBool::new(false);
+    peer.send(&[2], &run).unwrap();
+    observed.recv_timeout(Duration::from_secs(5)).unwrap();
+    let early = service.status();
+    assert_eq!(early.phase, "binding");
+    assert!(!early.paired && !early.actions.contains(&"pause"));
+    assert!(service.apply_checked(&early.ticket, Action::Pause {}).is_err());
+    release.send(()).unwrap();
+    assert_eq!(peer.recv(&run).unwrap(), [3]);
+    let bound = service.status();
+    assert_eq!(bound.phase, "binding");
+    assert!(bound.paired);
+    assert!(service.apply_checked(&early.ticket, Action::Pause {}).is_err());
+    assert!(service.with_active(&bound.ticket, |_| panic!()).is_err());
+    assert!(service.with_queue(&bound.ticket, |_| panic!()).is_err());
+    let paused = service.apply_checked(&bound.ticket, Action::Pause {}).unwrap();
+    assert_eq!(paused.phase, "paused");
+    assert!(service.apply_checked(&bound.ticket, Action::Resume {}).is_err());
+    assert!(Vault::load(dir, true).0.device.unwrap().mode == Mode::PausedPending);
+    assert_eq!(mail.publishes.load(Ordering::Acquire), 0);
+    close(&service);
+}
+
+#[test]
+fn settlement_pause_timeout_before_ready_cannot_reopen_offline() {
+    let dir = directory();
+    let mail = Arc::new(Mail::default());
+    let service = Service::open_loopback(dir.clone(), mail.clone());
+    let mut peer = before_confirmation(&service, 3);
+    let (entered, observed) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *mail.preparing.lock().unwrap() = Some((entered, wait));
+    peer.send(&[3], &AtomicBool::new(false)).unwrap();
+    observed.recv_timeout(Duration::from_secs(5)).unwrap();
+    *mail.queued.lock().unwrap() = Some(7);
+    let result = service.apply(Action::Pause {});
+    release.send(()).unwrap();
+    drop(peer);
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::TimedOut));
+    assert!(service.active_pair().is_none() && mail.active.lock().unwrap().is_none());
+    close(&service);
+    assert!(Vault::load(dir.clone(), true).0.device.unwrap().mode == Mode::PausedPending);
+    let reopened = Service::open_loopback(dir, mail.clone());
+    assert_eq!(reopened.status().phase, "paused");
+    assert!(reopened.worker.lock().unwrap().is_none());
+    let resumed = reopened.apply(Action::Resume {}).unwrap();
+    assert_eq!(resumed.phase, "binding");
+    assert!(reopened.active_pair().is_none());
+    assert_eq!(mail.publishes.load(Ordering::Acquire), 0);
+    assert_eq!(*mail.queued.lock().unwrap(), Some(7));
+    close(&reopened);
+}
+
+#[test]
+fn settlement_pause_during_failed_publication_requires_a_new_open() {
+    let dir = directory();
+    let mail = Arc::new(Mail::default());
+    let service = Service::open_loopback(dir.clone(), mail.clone());
+    let mut peer = before_confirmation(&service, 10);
+    mail.fail_publish.store(true, Ordering::Release);
+    peer.send(&[10], &AtomicBool::new(false)).unwrap();
+    until(|| service.status().error == Some("storage"));
+    // OPEN reached the vault, but admission never reached the mailbox.
+    assert!(Vault::load(dir.clone(), true).0.device.unwrap().mode == Mode::Active);
+    assert_eq!(service.status().phase, "binding");
+    assert!(service.active_pair().is_none());
+    service.apply(Action::Pause {}).unwrap();
+    assert!(Vault::load(dir, true).0.device.unwrap().mode == Mode::PausedPending);
+    mail.fail_publish.store(false, Ordering::Release);
+    let resumed = service.apply(Action::Resume {}).unwrap();
+    assert_eq!(resumed.phase, "binding");
+    assert!(service.active_pair().is_none() && mail.active.lock().unwrap().is_none());
+    close(&service);
+}
+
+#[test]
+fn settlement_pause_legacy_binding_keeps_queue_until_explicit_resume_and_open() {
+    for mode in [Mode::Paused, Mode::Active] {
+        let (da, db) = (directory(), directory());
+        let (ma, mb) = (Arc::new(Mail::default()), Arc::new(Mail::default()));
+        let a = Service::open_loopback(da.clone(), ma.clone());
+        let b = Service::open_loopback(db.clone(), mb.clone());
+        let code = prepare(&a, &b);
+        b.apply(Action::Confirm { code }).unwrap();
+        wait(&a, "connected");
+        wait(&b, "connected");
+        close(&a);
+        close(&b);
+        let mut profile = Vault::load(da.clone(), true).0.device.unwrap();
+        profile.mode = mode;
+        std::fs::write(da.join(vault::NAME), vault::legacy_record(&profile)).unwrap();
+        *ma.queued.lock().unwrap() = Some(11);
+        *mb.queued.lock().unwrap() = Some(22);
+        let polls = ma.next_calls.load(Ordering::Acquire);
+        let publishes = ma.publishes.load(Ordering::Acquire);
+        let a = Service::open_loopback(da.clone(), ma.clone());
+        if mode == Mode::Paused {
+            a.apply(Action::Resume {}).unwrap();
+        }
+        assert_eq!(a.status().phase, "binding");
+        let paused = a.apply(Action::Pause {}).unwrap();
+        assert_eq!(paused.phase, "paused");
+        assert!(a.worker.lock().unwrap().is_none());
+        assert!(a.with_active(&paused.ticket, |_| panic!()).is_err());
+        assert_eq!(a.with_queue(&paused.ticket, str::to_owned).unwrap(), profile.pair);
+        let moved = address();
+        a.apply(Action::Relocate { address: moved.clone() }).unwrap();
+        close(&a);
+        assert!(Vault::load(da.clone(), true).0.device.unwrap().mode == Mode::PausedPending);
+        let a = Service::open_loopback(da, ma.clone());
+        assert_eq!(a.status().phase, "paused");
+        assert_eq!(a.status().address.as_ref(), Some(&moved));
+        assert!(a.worker.lock().unwrap().is_none());
+        let b = Service::open_loopback(db, mb.clone());
+        b.apply(Action::Relocate { address: moved }).unwrap();
+        wait(&b, "reconnecting");
+        assert_eq!(ma.next_calls.load(Ordering::Acquire), polls);
+        assert_eq!(ma.publishes.load(Ordering::Acquire), publishes);
+        assert!(ma.received.lock().unwrap().is_empty() && mb.received.lock().unwrap().is_empty());
+        assert_eq!(*ma.queued.lock().unwrap(), Some(11));
+        assert_eq!(*mb.queued.lock().unwrap(), Some(22));
+        assert!(ma.revoked.lock().unwrap().is_empty());
+
+        b.apply(Action::Pause {}).unwrap();
+        let resumed = a.apply(Action::Resume {}).unwrap();
+        assert_eq!(resumed.phase, "binding");
+        assert!(a.active_pair().is_none());
+        b.apply(Action::Resume {}).unwrap();
+        wait(&a, "connected");
+        until(|| ma.queued.lock().unwrap().is_none() && mb.queued.lock().unwrap().is_none());
+        assert_eq!(*ma.received.lock().unwrap(), [22]);
+        assert_eq!(*mb.received.lock().unwrap(), [11]);
+        close(&a);
+        close(&b);
+    }
+}
+
+#[test]
 fn legacy_activation_relocate_requires_a_persisted_binding_and_never_publishes_it() {
     for phase in [2, 10] {
         let dir = directory();
@@ -899,7 +1050,7 @@ fn review_channel_failed_activation_does_not_open_either_direction() {
     until(|| a.status().error.is_some() && b.status().error.is_some());
     for service in [&a, &b] {
         assert!(service.active_pair().is_none());
-        assert_eq!(service.status().actions, ["relocate", "revoke"]);
+        assert_eq!(service.status().actions, ["pause", "relocate", "revoke"]);
     }
     assert!(ma.active.lock().unwrap().is_none() && mb.active.lock().unwrap().is_none());
     assert_eq!(ma.publishes.load(Ordering::Acquire), 0);
@@ -927,7 +1078,7 @@ fn review_channel_matching_pending_restart_needs_pinned_completion() {
     assert!(Vault::load(db.clone(), true).0.device.unwrap().mode == Mode::Pending);
     mb.fail_activate.store(false, Ordering::Release);
     let a = Service::open_loopback(da, ma.clone());
-    assert_eq!(a.status().actions, ["relocate", "revoke"]);
+    assert_eq!(a.status().actions, ["pause", "relocate", "revoke"]);
     assert!(a.with_active(&a.status().ticket, |_| panic!()).is_err());
     let b = Service::open_loopback(db, mb.clone());
     wait(&a, "connected");
@@ -965,6 +1116,6 @@ fn review_channel_peer_cannot_restart_active_if_final_storage_never_became_ready
     let reopened = Service::open_loopback(da, ma.clone());
     assert!(reopened.active_pair().is_none());
     assert!(ma.active.lock().unwrap().is_none());
-    assert_eq!(reopened.status().actions, ["relocate", "revoke"]);
+    assert_eq!(reopened.status().actions, ["pause", "relocate", "revoke"]);
     close(&reopened);
 }

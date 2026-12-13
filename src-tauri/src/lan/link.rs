@@ -9,16 +9,22 @@ pub(crate) struct Envelope {
     pub body: Vec<u8>,
 }
 
+pub(crate) enum ImportOutcome {
+    Committed,
+    EmptyLibraryOverflow,
+}
+
 // Local authorization travels with one selected head. It never crosses the wire.
 pub(crate) struct PendingSend {
     pub(crate) envelope: Envelope,
     pub(crate) write: Box<super::transport::WriteGate>,
+    pub(crate) collection_limit: Option<Box<dyn FnOnce(bool) + Send>>,
 }
 
 #[cfg(test)]
 impl From<Envelope> for PendingSend {
     fn from(envelope: Envelope) -> Self {
-        Self { envelope, write: Box::new(|attempt| attempt()) }
+        Self { envelope, write: Box::new(|attempt| attempt()), collection_limit: None }
     }
 }
 
@@ -32,7 +38,7 @@ pub(super) trait Endpoint {
     fn connected(&self) -> io::Result<()>;
     fn progress(&self, blocked: bool, advanced: bool) -> io::Result<()>;
     fn next(&self) -> io::Result<Option<PendingSend>>;
-    fn accept(&self, msg: Envelope) -> io::Result<()>;
+    fn accept(&self, msg: Envelope) -> io::Result<ImportOutcome>;
     fn ack(&self, seq: u64) -> io::Result<()>;
 }
 
@@ -47,6 +53,9 @@ const COMMITTED: u8 = 8;
 const REJECTED: u8 = 9;
 const OPEN: u8 = 10;
 const DEFERRED: u8 = 11;
+// A negative receipt scoped to this authenticated stream and sequence.
+// Carries neither the receiver's revision nor any library content.
+const EMPTY_LIBRARY_OVERFLOW: u8 = 12;
 const HEADER: usize = 9; // Record type and big-endian u64 sequence.
 pub(crate) const MAX_BODY_BYTES: usize = MAX_MESSAGE_BYTES - HEADER;
 pub(super) const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
@@ -191,13 +200,18 @@ fn send_one(
 
     // Leave the queue head intact on disconnect, failed ingestion or bogus ACK.
     let response = channel.recv_before(stopped, Instant::now() + Duration::from_secs(30), HEADER)?;
-    if response == header(REJECTED, seq)? {
-        return Ok(Turn::Rejected);
-    }
-    if response != header(ACK, seq)? {
+    let peer_limit = response == header(EMPTY_LIBRARY_OVERFLOW, seq)?;
+    let rejected = peer_limit || response == header(REJECTED, seq)?;
+    if !rejected && response != header(ACK, seq)? {
         return Err(ErrorKind::InvalidData.into());
     }
     active(stopped)?;
+    match pending.collection_limit {
+        Some(record) => record(peer_limit),
+        None if peer_limit => return Err(ErrorKind::InvalidData.into()),
+        None => {}
+    }
+    if rejected { return Ok(Turn::Rejected); }
     endpoint.ack(seq)?;
     Ok(Turn::Advanced)
 }
@@ -221,13 +235,14 @@ fn receive_one(
     let reply = header(ACK, seq)?;
     body.drain(..HEADER);
     active(stopped)?;
-    if endpoint.accept(Envelope { seq, body }).is_err() {
-        active(stopped)?;
-        channel.send(&header(REJECTED, seq)?, stopped)?;
-        return Ok(Turn::Rejected);
-    }
-    channel.send(&reply, stopped)?;
-    Ok(Turn::Advanced)
+    let (response, turn) = match endpoint.accept(Envelope { seq, body }) {
+        Ok(ImportOutcome::Committed) => (reply, Turn::Advanced),
+        Ok(ImportOutcome::EmptyLibraryOverflow) => (header(EMPTY_LIBRARY_OVERFLOW, seq)?, Turn::Rejected),
+        Err(_) => (header(REJECTED, seq)?, Turn::Rejected),
+    };
+    active(stopped)?;
+    channel.send(&response, stopped)?;
+    Ok(turn)
 }
 
 /// One TCP connection. Reconnection and the lifetime of endpoint storage

@@ -2,8 +2,8 @@
 //! socket operation on the storage thread or hold a service lock across IPC.
 use super::{finish_thread, materials, unavailable, HostRuntime, Query, SharedRuntime};
 use crate::contracts::{ContractError, ContractResult, ErrorCode, JS_SAFE_INTEGER_MAX};
-use crate::lan::{self, Action, Envelope, Mailbox, PendingSend, Service};
-use crate::store::{transfer::{is_collection, BlockedCollection, Queue, Received}, Store};
+use crate::lan::{self, Action, Envelope, ImportOutcome, Mailbox, PendingSend, Service};
+use crate::store::{transfer::{collection_fingerprint, is_collection, BlockedCollection, Queue, Received}, Store};
 use std::{
     io,
     path::PathBuf,
@@ -45,6 +45,7 @@ pub(super) enum Reply {
     Pair(Option<String>),
     Stats(Queue),
     Inspected(Option<BlockedCollection>),
+    EmptyLibraryOverflow,
     Outgoing(Option<PendingSend>),
 }
 
@@ -154,7 +155,7 @@ impl Mailbox for Local {
         }
     }
 
-    fn accept(&self, pair: &str, msg: Envelope) -> io::Result<()> {
+    fn accept(&self, pair: &str, msg: Envelope) -> io::Result<ImportOutcome> {
         let collection = is_collection(&msg.body);
         let guard = if collection {
             Some(self.material_gate.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?)
@@ -171,7 +172,11 @@ impl Mailbox for Local {
         if collection && uncertain {
             if let Some(emit) = self.shared.transfer_events.get() { emit(None); }
         }
-        result.map(|_| ()).map_err(storage_error)
+        match result.map_err(storage_error)? {
+            Reply::EmptyLibraryOverflow => Ok(ImportOutcome::EmptyLibraryOverflow),
+            Reply::Ok => Ok(ImportOutcome::Committed),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
     }
 
     fn ack(&self, pair: &str, seq: u64) -> io::Result<()> {
@@ -192,7 +197,10 @@ pub(super) fn on_storage(shared: &SharedRuntime, store: &mut Option<Store>, work
     match work {
         Work::Paired => return db.device_pair().map(Reply::Pair),
         Work::Bind(pair) => db.bind_device(&pair)?,
-        Work::Revoke(pair) => db.revoke_device(&pair)?,
+        Work::Revoke(pair) => {
+            db.revoke_device(&pair)?;
+            shared.rejected_collection.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
         Work::Activate(pair, epoch) => {
             if db.device_pair()?.as_deref() != Some(&pair) { return Err(changed()); }
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -202,12 +210,17 @@ pub(super) fn on_storage(shared: &SharedRuntime, store: &mut Option<Store>, work
             state.prepared_device = Some(pair);
         }
         Work::Stats(pair) => return db.device_queue(&pair).map(Reply::Stats),
-        Work::Inspect(pair) => return db.blocked_collection(&pair).map(Reply::Inspected),
+        Work::Inspect(pair) => {
+            let rejected = shared.rejected_collection.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            return db.blocked_collection(&pair, rejected.as_deref()).map(Reply::Inspected);
+        }
         Work::Discard { pair, seq, fingerprint } => {
-            db.discard_blocked_collection(&pair, seq, &fingerprint, || {
+            let mut rejected = shared.rejected_collection.lock().unwrap_or_else(|e| e.into_inner());
+            db.discard_blocked_collection(&pair, seq, &fingerprint, rejected.as_deref(), || {
                 if shared.closing.closing() || Instant::now() >= deadline { return Err(busy()); }
                 Ok(())
             })?;
+            rejected.take();
         }
         Work::Next(pair) => {
             active(&pair)?;
@@ -226,10 +239,21 @@ pub(super) fn on_storage(shared: &SharedRuntime, store: &mut Option<Store>, work
                 shared.state.lock().unwrap_or_else(|e| e.into_inner()).transfer_source_allowed(source)
             })?;
             active(&pair)?;
+            let Some(envelope) = next else { return Ok(Reply::Outgoing(None)) };
+            // Only the host can supply this proof. Bind it to exactly the bytes
+            // sent on the authenticated stream. A normal refusal removes it.
+            let collection_limit = if is_collection(&envelope.body) {
+                let fingerprint = collection_fingerprint(&pair, envelope.seq, &envelope.body)?;
+                let last = shared.rejected_collection.clone();
+                Some(Box::new(move |over: bool| {
+                    *last.lock().unwrap_or_else(|e| e.into_inner()) = over.then_some(fingerprint);
+                }) as Box<dyn FnOnce(bool) + Send>)
+            } else { None };
             let runtime = shared.state.clone();
             let closing = shared.closing.clone();
-            return Ok(Reply::Outgoing(next.map(|envelope| PendingSend {
+            return Ok(Reply::Outgoing(Some(PendingSend {
                 envelope,
+                collection_limit,
                 // Selecting the head isn't permission to write it later. Serialize
                 // each nonblocking write with policy publication and suspension.
                 // Abort this stream on a stale permit; no ACK or head removal.
@@ -286,6 +310,7 @@ pub(super) fn on_storage(shared: &SharedRuntime, store: &mut Option<Store>, work
                 Ok(())
             })? {
                 Received::Duplicate => {}
+                Received::EmptyLibraryOverflow => return Ok(Reply::EmptyLibraryOverflow),
                 Received::Collection(receipt) => {
                     // A timeout at the caller may revoke grants conservatively,
                     // but only a committed, non-duplicate import is an arrival.

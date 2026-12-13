@@ -10,7 +10,7 @@ use serde::Serialize;
 mod tests;
 
 mod queue;
-pub(crate) use queue::BlockedCollection;
+pub(crate) use queue::{collection_fingerprint, BlockedCollection};
 mod wire;
 pub(crate) use wire::is_collection;
 
@@ -35,6 +35,7 @@ pub(crate) struct CollectionReceipt {
 
 pub(crate) enum Received {
     Duplicate,
+    EmptyLibraryOverflow,
     History(InsertResult),
     Collection(CollectionReceipt),
 }
@@ -265,7 +266,22 @@ impl Store {
         let incoming = queue::collection(name, packet.parts, |png| library::insert_png(&tx, png))?;
         let collection_id = incoming.id.clone();
         current.collections.push(incoming);
-        let revision = library::replace(&tx, current)?.revision;
+        let next = current.revision.parse::<u64>().ok().and_then(|n| n.checked_add(1));
+        let revision = match library::replace(&tx, current) {
+            Ok(saved) => saved.revision,
+            Err(error) if error.code == ErrorCode::CapacityExceeded => {
+                // A full library, exhausted revision or image budget alone is
+                // never proof that this snapshot cannot fit on this peer.
+                if let Some(next) = next {
+                    if queue::projected_bytes(&msg.body, next)? > library::MAX_BYTES {
+                        tx.rollback().map_err(sql_error)?;
+                        return Ok(Received::EmptyLibraryOverflow);
+                    }
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         record_incoming(&tx, pair, seq)?;
         tx.commit().map_err(sql_error)?;
         Ok(Received::Collection(CollectionReceipt { collection_id, revision }))

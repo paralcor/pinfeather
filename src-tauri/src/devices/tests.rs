@@ -432,3 +432,47 @@ fn blocked_queue_copy_requires_the_current_pair_ticket_and_exact_confirmation_ev
     assert!(a.discard_device_copy(&ticket, 2, second.fingerprint).is_err());
     close(a);
 }
+
+#[test]
+fn revision_limit_needs_a_matching_peer_refusal_and_never_acks_a_blocked_copy() {
+    let (da, db) = (directory(), directory());
+    let a = open(&da);
+    let b = open(&db);
+    pair(&a, &b);
+    let paused = act(&a, Action::Pause {}).connection.ticket;
+    // This exact legacy packet fits an empty library at revision 1, but the
+    // original v1 sender didn't account for the receiving revision growing.
+    let mut data = b"PF1M\0\0\0\x01x\x10".to_vec();
+    for index in 0..16 {
+        let size = if index == 15 { 261_124u32 } else { 262_144u32 };
+        data.push(1);
+        data.extend_from_slice(&size.to_be_bytes());
+        data.resize(data.len() + size as usize, b'x');
+    }
+    let mut conn = rusqlite::Connection::open(da.join("history.sqlite3")).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute("UPDATE lan_peer SET next_seq=2 WHERE id=1", []).unwrap();
+    tx.execute("INSERT INTO lan_outbox(seq,body) VALUES(1,?1)", [&data]).unwrap();
+    tx.commit().unwrap();
+    drop(conn);
+    let conn = rusqlite::Connection::open(db.join("history.sqlite3")).unwrap();
+    assert_eq!(conn.execute("UPDATE library SET snapshot=json_set(snapshot,'$.revision','9')", []).unwrap(), 1);
+    drop(conn);
+    assert!(a.inspect_device_queue(&paused).unwrap().is_none());
+    act(&a, Action::Resume {});
+    until(|| status(&a).connection.error == Some("storage"));
+    let ticket = status(&a).connection.ticket;
+    let issue = a.inspect_device_queue(&ticket).unwrap().expect("missing the peer's empty-library refusal");
+    assert_eq!(issue.reason, "peer_limit");
+    assert_eq!(issue.seq, "1");
+    let stats = status(&a).queue.unwrap();
+    assert_eq!((stats.collections, stats.sent, stats.skipped), (1, 0, 0));
+    assert_eq!(status(&b).queue.unwrap().received, 0);
+    assert_eq!(b.materials(LibraryRequest::Load).unwrap().revision, "9");
+    capture(&a, 1, "queued after an old collection", true);
+    a.discard_device_copy(&ticket, 1, issue.fingerprint).unwrap();
+    until(|| status(&a).queue.is_some_and(|q| q.sent == 1 && q.skipped == 1 && q.collections == 0));
+    assert_eq!(history(&b)[0].preview, "queued after an old collection");
+    close(a);
+    close(b);
+}

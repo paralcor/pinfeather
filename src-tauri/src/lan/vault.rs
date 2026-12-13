@@ -25,7 +25,7 @@ pub(super) enum Mode {
     // The authenticated peer returned OPEN. Only this mode allows offline admission.
     Active,
     Paused,
-    // Preserves a v1 pause across address changes. Resume needs another OPEN.
+    // Paused before offline admission was granted. Resume needs another OPEN.
     PausedPending,
     Revoking,
 }

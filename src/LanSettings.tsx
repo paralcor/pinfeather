@@ -36,6 +36,17 @@ const connectionErrors: Record<string, string> = {
   thread: "同步服务暂不可用，请核对状态后重试。",
 };
 
+function activeDestination(connection: LanSnapshot["connection"]) {
+  return connection.paired && connection.actions.includes("pause") &&
+    ["connected", "reconnecting", "listening", "connecting"].includes(connection.phase);
+}
+
+const blockedReasons: Record<BlockedCollection["reason"], string> = {
+  invalid: "队首的集合副本已损坏，无法发送。",
+  too_large: "即使对方材料库为空，这份集合也超过容量上限。",
+  peer_limit: "对方已确认，即使清理到空库，这份旧版副本也超过该设备的容量上限。",
+};
+
 function AddressEntry({ label, value, setValue, addresses }: {
   label: string;
   value: string;
@@ -144,7 +155,8 @@ export function LanSettings({ closing }: { closing: boolean }) {
   const view = panel?.connection;
   const allowed = (type: LanAction["type"]) => !!view?.actions.includes(type);
 
-  const canInspect = !!view?.paired && !!panel?.queue?.collections && (allowed("pause") || allowed("resume"));
+  const canInspect = !!view?.paired && !!panel?.queue?.collections &&
+    (activeDestination(view) || (view.phase === "paused" && allowed("resume")));
   const checked = queueCheck?.ticket === view?.ticket ? queueCheck : null;
   const issue = canInspect && !revokePrompt ? checked?.issue : null;
   useEffect(() => {
@@ -286,7 +298,7 @@ export function LanSettings({ closing }: { closing: boolean }) {
         <button type="button" ref={inspectButton} disabled={pending || revokePrompt} aria-disabled={!!issue || pending || revokePrompt}
           onClick={() => { if (!issue) void perform({ type: "inspect" }); }}>检查待发队首</button>
         {issue && <div className="lan-confirmation" role="group" aria-label="处理无法发送的集合">
-          <p>{issue.reason === "too_large" ? "即使对方材料库为空，这份集合也超过容量上限。" : "队首的集合副本已损坏，无法发送。"}</p>
+          <p>{blockedReasons[issue.reason]}</p>
           <p>只移除本机序号为 {issue.seq} 的待发副本。此操作无法撤回，原集合和其他待发内容会保留。</p>
           <div className="lan-actions">
             <button type="button" ref={keepCopy} disabled={pending} onClick={() => {
@@ -366,7 +378,7 @@ export function SendCollection({ revision, collectionId, collectionName, disable
     try {
       const { connection, queue } = await getLanStatus();
       if (!live.current || active !== context.current) return;
-      if (!connection.paired || !queue || !connection.actions.includes("pause")) {
+      if (!queue || !activeDestination(connection)) {
         throw { code: "permission_unknown" };
       }
       setDestination(connection);

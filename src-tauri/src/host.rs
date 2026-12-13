@@ -109,6 +109,7 @@ pub struct SharedRuntime {
     favorite_events: OnceLock<FavoriteEvents>,
     pruned_events: OnceLock<PrunedEvents>,
     transfer_events: OnceLock<TransferEvents>,
+    rejected_collection: Arc<Mutex<Option<String>>>,
     _instance:Option<crate::host_activation::InstanceLease>,
     listener_failed:std::sync::atomic::AtomicBool,
     // A completed failed cleanup cannot be cleared by consuming its thread handle.
@@ -492,7 +493,7 @@ impl HostRuntime {
     ) -> ContractResult<Self> {
         if !RETAINED.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){return Err(cleanup());}
         let state=Arc::new(Mutex::new(CaptureState::new(&uuid::Uuid::new_v4().simple().to_string())));
-        let shared=Arc::new(SharedRuntime{state,gate:Mutex::new(()),dynamic:dynamic::State::default(),sharing:Default::default(),wake:Condvar::new(),events,favorite_events:OnceLock::new(),pruned_events:OnceLock::new(),transfer_events:OnceLock::new(),_instance:instance,listener_failed:std::sync::atomic::AtomicBool::new(false),cleanup_failed:std::sync::atomic::AtomicBool::new(false),native_writes:production,
+        let shared=Arc::new(SharedRuntime{state,gate:Mutex::new(()),dynamic:dynamic::State::default(),sharing:Default::default(),wake:Condvar::new(),events,favorite_events:OnceLock::new(),pruned_events:OnceLock::new(),transfer_events:OnceLock::new(),rejected_collection:Default::default(),_instance:instance,listener_failed:std::sync::atomic::AtomicBool::new(false),cleanup_failed:std::sync::atomic::AtomicBool::new(false),native_writes:production,
             copy_busy:Arc::new(AtomicBool::new(false)),copy_stopping:AtomicBool::new(false),
             copy_owner:Mutex::new(CopyOwner{owner:None,borrowers:0}),owner_idle:Condvar::new(),
             closing:Arc::new(crate::runtime::CloseControl::default()),

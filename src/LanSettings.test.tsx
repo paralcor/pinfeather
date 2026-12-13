@@ -297,12 +297,34 @@ it("keeps temporarily blocked or invalidly reported copies out of the discard pa
 
 it("offers a retained identity a way to reconnect without suggesting removal", async () => {
   invoke.mockResolvedValue(snapshot({
-    ...paired, phase: "binding", error: "binding", actions: ["relocate", "revoke"],
+    ...paired, phase: "binding", error: "binding", actions: ["pause", "relocate", "revoke"],
   }, stats));
   render(<LanSettings closing={false} />);
   setOpen(true);
   await screen.findByText(/等待已配对的设备重新核验身份/);
   expect(screen.queryByText(/请撤销配对/)).toBeNull();
   expect(screen.getByText("更改连接地址")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "暂停同步" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "检查待发队首" })).toBeNull();
   expect(screen.queryByRole("button", { name: "恢复同步" })).toBeNull();
+});
+
+it("can pause a binding without offering to send new collections", async () => {
+  invoke.mockResolvedValue(snapshot({ ...paired, phase: "binding", error: "binding" }, stats));
+  render(<SendCollection revision="17" collectionId={collectionId} collectionName="合成材料" disabled={false} />);
+  fireEvent.click(screen.getByRole("button", { name: "局域网发送集合" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("启用同步");
+  expect(screen.queryByRole("button", { name: "确认加入发送队列" })).toBeNull();
+});
+
+it("distinguishes a peer's empty-library limit from a corrupted local copy", async () => {
+  invoke.mockResolvedValueOnce(snapshot(paired, stats))
+    .mockResolvedValueOnce({ seq: "73", reason: "peer_limit", fingerprint: "9".repeat(64) });
+  render(<LanSettings closing={false} />);
+  setOpen(true);
+  fireEvent.click(await screen.findByRole("button", { name: "检查待发队首" }));
+  await screen.findByText(/对方已确认.*空库/);
+  expect(screen.queryByText(/已损坏/)).toBeNull();
+  expect(screen.getByRole("button", { name: "保留副本" })).toBe(document.activeElement);
+  expect(invoke).toHaveBeenCalledTimes(2);
 });

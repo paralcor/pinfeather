@@ -1,6 +1,6 @@
 //! Project saved wire bytes into the exact collection shape that import
-//! uses. Never infer a permanent failure from a remote rejection or local
-//! I/O failure: either side may just be busy or temporarily out of space.
+//! uses. Ordinary rejections and local I/O failures are always retryable.
+//! Only an authenticated empty-library overflow can narrow the revision range.
 use super::{capacity, check_pair, checked, denied, invalid, library, sql_error, unavailable,
     wire, Connection, ContractError, ContractResult, ErrorCode, OptionalExtension, Serialize,
     Store, TransactionBehavior};
@@ -48,7 +48,7 @@ impl io::Write for JsonSize {
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
-pub(super) fn check(body: &[u8], revision: u64) -> ContractResult<()> {
+pub(super) fn projected_bytes(body: &[u8], revision: u64) -> ContractResult<usize> {
     let packet = wire::decode(body).map_err(|err| {
         if err.code == ErrorCode::PermissionUnknown { invalid() } else { err }
     })?;
@@ -67,44 +67,62 @@ pub(super) fn check(body: &[u8], revision: u64) -> ContractResult<()> {
     library::validate_contents(&empty)?;
     let mut size = JsonSize(0);
     serde_json::to_writer(&mut size, &empty).map_err(|_| unavailable())?;
-    if size.0 > library::MAX_BYTES { return Err(capacity()); }
+    Ok(size.0)
+}
+
+pub(super) fn check(body: &[u8], revision: u64) -> ContractResult<()> {
+    if projected_bytes(body, revision)? > library::MAX_BYTES { return Err(capacity()); }
     Ok(())
 }
 
-fn inspect(db: &Connection, pair: &str) -> ContractResult<Option<BlockedCollection>> {
+pub(crate) fn collection_fingerprint(pair: &str, seq: u64, body: &[u8]) -> ContractResult<String> {
+    let seq = checked(seq)?;
+    crate::session_check::grant::sha256(
+        pair.as_bytes().chain(seq.to_be_bytes().as_slice()).chain(body),
+    ).map_err(|_| unavailable())
+}
+
+fn inspect(db: &Connection, pair: &str, rejected: Option<&str>) -> ContractResult<Option<BlockedCollection>> {
     check_pair(db, pair)?;
     let head: Option<(i64, Vec<u8>)> = db.query_row(
         "SELECT seq,body FROM lan_outbox WHERE seq=(SELECT min(seq) FROM lan_outbox)
          AND clip_id IS NULL", [], |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional().map_err(sql_error)?;
     let Some((seq, body)) = head else { return Ok(None) };
-    // A legacy entry might fit with a shorter revision. Only a failure even
-    // at the smallest post-import revision is certainly permanent.
-    let reason = match check(&body, 1) {
-        Ok(()) => return Ok(None),
-        Err(e) if e.code == ErrorCode::CapacityExceeded => "too_large",
-        Err(e) if e.code == ErrorCode::InvalidInput => "invalid",
+    let fingerprint = || collection_fingerprint(pair, seq as u64, &body);
+    let (reason, fingerprint) = match projected_bytes(&body, 1) {
+        Ok(bytes) if bytes > library::MAX_BYTES => ("too_large", fingerprint()?),
+        Ok(bytes) => {
+            let Some(rejected) = rejected else { return Ok(None) };
+            // Only decimal digits change. Reuse this single decode to test
+            // the widest revision without reprocessing untrusted images.
+            let extra = u64::MAX.ilog10() as usize;
+            if bytes + extra <= library::MAX_BYTES { return Ok(None); }
+            let current = fingerprint()?;
+            if current != rejected { return Ok(None); }
+            ("peer_limit", current)
+        }
+        Err(e) if e.code == ErrorCode::CapacityExceeded => ("too_large", fingerprint()?),
+        Err(e) if e.code == ErrorCode::InvalidInput => ("invalid", fingerprint()?),
         Err(e) => return Err(e),
     };
-    let fingerprint = crate::session_check::grant::sha256(
-        pair.as_bytes().chain(seq.to_be_bytes().as_slice()).chain(body.as_slice()),
-    ).map_err(|_| unavailable())?;
     Ok(Some(BlockedCollection { seq: seq.to_string(), reason, fingerprint }))
 }
 
 impl Store {
-    pub(crate) fn blocked_collection(&self, pair: &str) -> ContractResult<Option<BlockedCollection>> {
+    pub(crate) fn blocked_collection(&self, pair: &str, rejected: Option<&str>) -> ContractResult<Option<BlockedCollection>> {
         let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
-        inspect(&tx, pair)
+        inspect(&tx, pair, rejected)
     }
 
     pub(crate) fn discard_blocked_collection(
-        &mut self, pair: &str, seq: u64, fingerprint: &str, checkpoint: impl FnOnce() -> ContractResult<()>,
+        &mut self, pair: &str, seq: u64, fingerprint: &str, rejected: Option<&str>,
+        checkpoint: impl FnOnce() -> ContractResult<()>,
     ) -> ContractResult<()> {
         let seq = checked(seq)?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
         let changed = || ContractError::new(ErrorCode::TargetChanged, "blocked collection changed");
-        let head = inspect(&tx, pair)?.ok_or_else(changed)?;
+        let head = inspect(&tx, pair, rejected)?.ok_or_else(changed)?;
         if head.seq != seq.to_string() || head.fingerprint != fingerprint { return Err(changed()); }
         let deleted = tx.execute(
             "DELETE FROM lan_outbox WHERE seq=?1 AND clip_id IS NULL

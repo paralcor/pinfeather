@@ -47,12 +47,20 @@ impl Session {
     // Lost confirmation records can replay both steps on a pinned connection.
     // Never downgrade an already active device or promote a revoked device.
     fn promote(&self, to: Mode) -> io::Result<()> {
-        let mut profile = self.core.device().ok_or(ErrorKind::NotConnected)?;
         drop(self.live()?);
+        let mut vault = self.core.vault.lock().unwrap();
+        // Serialize the stop check with the write. A late worker cannot
+        // overwrite a pause persisted by the controller after a join timeout.
+        if self.stop.load(Ordering::Acquire) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let mut profile = vault.device.clone().ok_or(ErrorKind::NotConnected)?;
         match (profile.mode, to) {
             (Mode::Pending, Mode::Ready) | (Mode::Ready, Mode::Active) => {
                 profile.mode = to;
-                self.core.save(Some(profile))
+                let saved = vault.save(Some(profile));
+                drop(vault);
+                saved.inspect_err(|_| self.core.fail("config"))
             }
             (Mode::Ready, Mode::Ready) | (Mode::Active, _) => Ok(()),
             _ => Err(ErrorKind::PermissionDenied.into()),
@@ -160,7 +168,7 @@ impl Endpoint for Session {
         self.mail(|mailbox, pair| mailbox.next(pair))
     }
 
-    fn accept(&self, msg: Envelope) -> io::Result<()> {
+    fn accept(&self, msg: Envelope) -> io::Result<ImportOutcome> {
         self.mail(|mailbox, pair| mailbox.accept(pair, msg))
     }
 
