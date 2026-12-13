@@ -98,6 +98,14 @@ body {
 .history-shell .tagline { margin-inline-end: auto; font-size: 12px; }
 .history-shell[data-panel] .tagline { order: 1; width: 100%; }
 .history-shell[data-panel] h1 { margin-inline-end: auto; }
+.history-shell[data-panel] .history-list li { cursor: pointer; }
+.history-shell[data-panel] .history-list li:not([aria-current]):hover { background: var(--accent); }
+.panel-actions { font-size: 12px; }
+.panel-actions summary { width: fit-content; cursor: pointer; font-weight: 600; }
+.panel-actions :is(p, .toolbar) { margin: 6px 0 0; justify-content: start; }
+.panel-actions label { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; }
+.panel-actions input { accent-color: var(--primary); }
+.panel-actions summary:focus-visible, #preview-heading:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
 .history-shell > header p:not(.tagline) { margin: 0; order: 1; width: 100%; font-size: 12px; }
 .history-shell :where(button, select, input, details, h1, h2) { max-width: 100%; overflow-wrap: anywhere; }
 .history-shell > header button, .history-workspace button, .capture-bar button { padding: calc(var(--pad) - 4px) var(--pad); }

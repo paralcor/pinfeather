@@ -5,7 +5,15 @@ type MergeAction = typeof mergeActions[number];
 export function isMergeAction(value: string | null | undefined): value is MergeAction {
   return mergeActions.some(action => action === value);
 }
-export type PanelAction = "copy" | "copy-png" | "favorite" | "paste" | "hide" | MergeAction;
+type Chord = "number" | "plain-enter" | "star" | "append";
+export function panelChord(event: KeyIdentity): Chord | null {
+  if (event.altKey || event.metaKey || isImeKey(event)) return null;
+  if (!event.ctrlKey) return event.shiftKey && event.key === "Enter" ? "plain-enter" : null;
+  if (event.shiftKey) return event.key.toLowerCase() === "s" ? "append" : null;
+  if (event.key.toLowerCase() === "d") return "star";
+  return /^[1-9]$/.test(event.key) ? "number" : null;
+}
+export type PanelAction = Chord | "row" | "copy" | "copy-png" | "favorite" | "paste" | "hide" | MergeAction;
 export type PanelIntent = { action: PanelAction; target: EventTarget; context: string; clipId?: string };
 type Pointer = { button: number; pointerId: number; isPrimary?: boolean };
 type HeldKey = "key" | "ime-confirmation" | "ended-confirmation";
@@ -29,6 +37,7 @@ export class ManualPanelInput {
   private click: PanelIntent | null = null;
   get composingSearch() { return this.query !== null; }
   get hasKeyIntent() { return this.key !== null; }
+  get pointerBlocked() { return this.imeBlocksHide || this.held.size > 0 || this.overflow; }
   get imeBlocksHide() {
     if (this.composingSearch) return true;
     for (const press of this.held.values()) {
@@ -81,9 +90,12 @@ export class ManualPanelInput {
     // A fresh single-copy button press in browse can follow a released IME key
     // before the editor delivers compositionend.
     const freshBrowseCopy = browseCopy && intent?.action === "copy" && this.releasedImeConfirmation;
-    const independent = !ime && (this.query === null || freshBrowseCopy) && !event.repeat && !alreadyHeld && !otherHeld && !this.overflow && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
+    const fresh = !ime && (this.query === null || freshBrowseCopy) && !event.repeat && !alreadyHeld && !otherHeld && !this.overflow;
+    const independent = fresh && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
     const validKey = event.key === "Enter" || event.key === " " || (event.key === "Escape" && intent?.action === "hide");
-    if (intent && validKey && independent) this.key = { ...intent, key: event.key, identity: id };
+    if (intent && ((validKey && independent) || (fresh && panelChord(event) === intent.action))) {
+      this.key = { ...intent, key: event.key, identity: id };
+    }
     // Focus may move on ArrowDown. Keep tracking the press until keyUp reaches the panel.
     return event.key === "ArrowDown" && independent && this.query === null;
   }
@@ -97,7 +109,8 @@ export class ManualPanelInput {
       this.held.delete(anonymousConfirmation);
     }
     if (released === "ime-confirmation") this.releasedImeConfirmation = true;
-    if (!press || !same(press, intent) || press.key !== event.key || press.identity !== id || isImeKey(event) || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return null;
+    if (!press || !same(press, intent) || press.key !== event.key || press.identity !== id || isImeKey(event) || event.repeat) return null;
+    if ((event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) && panelChord(event) !== press.action) return null;
     return press.action;
   }
   pointerDown(event: Pointer, intent: PanelIntent | null) {

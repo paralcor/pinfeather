@@ -33,7 +33,7 @@ pub(crate) struct Output {
     pub token: Option<String>,
 }
 impl HostRuntime {
-    pub(super) fn read_materials(&self, request: LibraryRequest) -> ContractResult<Library> {
+    fn queue_materials(&self, request: LibraryRequest) -> ContractResult<Receiver<ContractResult<Library>>> {
         if self.shared.closing.closing() {
             return Err(busy());
         }
@@ -46,6 +46,9 @@ impl HostRuntime {
             ))
             .map_err(|_| busy())?;
         self.shared.wake.notify_all();
+        Ok(rx)
+    }
+    fn wait_materials(rx: Receiver<ContractResult<Library>>) -> ContractResult<Library> {
         rx.recv_timeout(Duration::from_secs(10)).map_err(|_| {
             ContractError::new(
                 ErrorCode::Timeout,
@@ -53,14 +56,66 @@ impl HostRuntime {
             )
         })?
     }
+    pub(super) fn read_materials(&self, request: LibraryRequest) -> ContractResult<Library> {
+        Self::wait_materials(self.queue_materials(request)?)
+    }
+
+    pub(crate) fn choose_collection(&self, revision: &str, id: Option<String>) -> ContractResult<()> {
+        let mut current = self.material_gate.try_lock().map_err(|_| busy())?;
+        let library = self.read_materials(LibraryRequest::Load)?;
+        if library.revision != revision || id.as_ref().is_some_and(|id| !library.collections.iter().any(|c| c.id == *id)) {
+            return Err(ContractError::new(ErrorCode::TargetChanged, "reload library before selecting"));
+        }
+        *current = id;
+        Ok(())
+    }
+
+    pub(crate) fn current_collection(&self) -> ContractResult<Option<String>> {
+        Ok(self.material_gate.try_lock().map_err(|_| busy())?.clone())
+    }
+
+    pub(crate) fn append_to_current(
+        &self,
+        panel: &crate::manual_panel::PanelSessions,
+        session: &str,
+        clip_id: String,
+    ) -> ContractResult<Option<String>> {
+        panel.admit(session, || ())?;
+        let mut current = self.material_gate.try_lock().map_err(|_| busy())?;
+        let Some(id) = current.as_ref() else { return Ok(None); };
+        let library = self.read_materials(LibraryRequest::Load)?;
+        let Some(collection) = library.collections.iter().find(|c| c.id == *id) else {
+            *current = None;
+            return Ok(None);
+        };
+        let request = LibraryRequest::Append {
+            revision: library.revision,
+            collection_id: id.clone(),
+            clip_ids: vec![clip_id],
+        };
+        // Session replacement and admission are atomic. Never hold the panel lock
+        // while waiting for SQLite, and never return the collection to the panel.
+        let reply = panel.admit(session, || {
+            self.shared.dynamic.clear();
+            self.sharing.revoke();
+            self.queue_materials(request)
+        })??;
+        Self::wait_materials(reply)?;
+        Ok(Some(collection.name.clone()))
+    }
+
     pub(crate) fn materials(&self, request: LibraryRequest) -> ContractResult<Library> {
-        let _guard = self.material_gate.try_lock().map_err(|_| busy())?;
+        let mut current = self.material_gate.try_lock().map_err(|_| busy())?;
         // Invalidate before enqueue, even if the commit receipt is lost.
         if !matches!(request, LibraryRequest::Load) {
             self.shared.dynamic.clear();
             self.sharing.revoke()
         }
-        self.read_materials(request)
+        let library = self.read_materials(request)?;
+        if current.as_ref().is_some_and(|id| !library.collections.iter().any(|c| c.id == *id)) {
+            *current = None;
+        }
+        Ok(library)
     }
     pub(crate) fn revoke_share(&self) {
         let _guard = self.material_gate.lock().unwrap_or_else(|e| e.into_inner());

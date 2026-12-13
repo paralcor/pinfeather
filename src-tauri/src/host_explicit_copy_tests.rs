@@ -170,6 +170,33 @@ mod editor_paste {
         fn publish(&self, _: &PanelSnapshot) -> Result<(), String> { Ok(()) }
     }
 
+    #[test]
+    fn quick_collection_requires_a_current_selection_and_live_panel() {
+        use crate::store::library::{Collection, LibraryRequest};
+        let data = fixture(vec![text("保留历史原文")]);
+        let rt = &data.runtime;
+        let mut library = rt.materials(LibraryRequest::Load).unwrap();
+        let uuid = uuid::Uuid::new_v4().to_string();
+        library.collections.push(Collection { id: uuid.clone(), name: "项目".into(), items: vec![] });
+        let before = rt.materials(LibraryRequest::Save { library }).unwrap();
+        let panel = PanelSessions::new(true);
+        let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+        panel.ready(&session, &TestWindow).unwrap();
+        assert_eq!(rt.append_to_current(&panel, &session, "1".into()).unwrap(), None);
+        assert!(rt.choose_collection("0", Some(uuid.clone())).is_err());
+        rt.choose_collection(&before.revision, Some(uuid.clone())).unwrap();
+        assert!(rt.append_to_current(&panel, "expired", "1".into()).is_err());
+        assert_eq!(rt.materials(LibraryRequest::Load).unwrap(), before);
+        assert_eq!(rt.append_to_current(&panel, &session, "1".into()).unwrap().as_deref(), Some("项目"));
+        let mut saved = rt.materials(LibraryRequest::Load).unwrap();
+        assert_eq!(saved.collections[0].items.len(), 1);
+        assert_eq!(saved.collections[0].items[0].text, "保留历史原文");
+        saved.collections.clear();
+        rt.materials(LibraryRequest::Save { library: saved }).unwrap();
+        assert_eq!(rt.append_to_current(&panel, &session, "1".into()).unwrap(), None);
+        assert_eq!(data.control.written.lock().unwrap().emptied, 0);
+    }
+
     struct Editor {
         commits: Mutex<Vec<(String, String, String)>>,
         reply: Option<EditorResult>,

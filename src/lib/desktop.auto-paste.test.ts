@@ -5,7 +5,22 @@ const mocks=vi.hoisted(()=>({invoke:vi.fn(),listen:vi.fn(async()=>()=>{})}));
 vi.mock("@tauri-apps/api/core",()=>({invoke:mocks.invoke,isTauri:()=>true}));
 vi.mock("@tauri-apps/api/event",()=>({listen:mocks.listen}));
 import {nativePanelControl} from "./desktop";
-beforeEach(()=>mocks.invoke.mockReset());
+beforeEach(() => { mocks.invoke.mockReset(); });
+it("sends only a history ID in the active session and verifies the collection receipt", async () => {
+  const session = "c".repeat(32);
+  const panel = nativePanelControl.history(session);
+  mocks.invoke.mockImplementation(async (_name, { request }) => ({
+    session_id: session, request_id: request.request.request_id, name: "项目",
+  }));
+  await expect(panel.appendToCurrent!("7")).resolves.toBe("项目");
+  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("append_panel_collection_v1", {
+    request: { session_id: session, request: { request_id: expect.any(String), clip_id: "7" } },
+  });
+  mocks.invoke.mockResolvedValue({ session_id: session, request_id: "stale", name: "项目" });
+  await expect(panel.appendToCurrent!("7")).rejects.toThrow();
+  await expect(panel.appendToCurrent!("bad")).rejects.toThrow();
+  expect(mocks.invoke).toHaveBeenCalledTimes(2);
+});
 it("uses the real V1 command with only session/request/clip IDs",async()=>{
   const terminal=fixture.states.find(c=>c.valid&&c.value.phase==="terminal")!.value;
   mocks.invoke.mockResolvedValue({...terminal,request_id:"r"});const session="a".repeat(32);

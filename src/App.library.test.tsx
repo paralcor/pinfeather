@@ -59,6 +59,23 @@ async function openLibrary() {
   await screen.findByLabelText("当前集合");
 }
 
+it("lets only the main library nominate or clear a destination for panel collection", async () => {
+  await openLibrary();
+  invoke.mockResolvedValueOnce(null);
+  click("面板快捷收集");
+  await screen.findByText("未指定快捷集合。");
+  invoke.mockResolvedValueOnce(null);
+  click("指定此集合");
+  await screen.findByText("快捷集合为「读书摘录」。");
+  expect(invoke).toHaveBeenLastCalledWith("choose_collection_v1", {
+    request: { op: "set", revision: "4", collection_id: collection.id },
+  });
+  invoke.mockResolvedValueOnce(null);
+  click("取消指定");
+  await screen.findByText("未指定快捷集合。");
+  expect(invoke).toHaveBeenLastCalledWith("choose_collection_v1", { request: { op: "clear", revision: "4" } });
+});
+
 it("ends a deferred search if the background history check fails", async () => {
   let state: StatusResult = {...status, state:"paused", services:{...status.services, storage:"starting"},
     capture:{...status.capture, user_enabled:false,admission_open:false}};

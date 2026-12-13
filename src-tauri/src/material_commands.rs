@@ -18,6 +18,10 @@ use tauri::{Manager, State, WebviewWindow};
 
 pub(super) fn authorize(window: &WebviewWindow) -> ContractResult<()> {
     authorize_main(window)?;
+    regular_mode(window)
+}
+
+fn regular_mode(window: &WebviewWindow) -> ContractResult<()> {
     if window
         .try_state::<Measurement>()
         .is_none_or(|m| m.0.is_some())
@@ -35,6 +39,68 @@ fn parse<T: serde::de::DeserializeOwned>(request: Value) -> ContractResult<T> {
         return Err(invalid());
     }
     serde_json::from_value(request).map_err(|_| invalid())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", deny_unknown_fields)]
+enum Destination {
+    #[serde(rename = "set")]
+    Set { revision: String, collection_id: String },
+    #[serde(rename = "clear")]
+    Clear { revision: String },
+}
+
+#[tauri::command]
+pub(crate) async fn choose_collection_v1(
+    window: WebviewWindow,
+    runtime: State<'_, Arc<HostRuntime>>,
+    request: Value,
+) -> ContractResult<()> {
+    authorize(&window)?;
+    let (revision, id) = match parse::<Destination>(request)? {
+        Destination::Set { revision, collection_id } => (revision, Some(collection_id)),
+        Destination::Clear { revision } => (revision, None),
+    };
+    let rt = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rt.choose_collection(&revision, id))
+        .await
+        .map_err(|_| join_failed())?
+}
+
+#[tauri::command]
+pub(crate) fn current_collection_v1(
+    window: WebviewWindow,
+    runtime: State<'_, Arc<HostRuntime>>,
+) -> ContractResult<Option<String>> {
+    authorize(&window)?;
+    runtime.current_collection()
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct PanelAppend {
+    session_id: String,
+    request_id: String,
+    name: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) async fn append_panel_collection_v1(
+    window: WebviewWindow,
+    panel: State<'_, Arc<crate::manual_panel::PanelHost>>,
+    runtime: State<'_, Arc<HostRuntime>>,
+    request: Value,
+) -> ContractResult<PanelAppend> {
+    super::authorize_panel(&window)?;
+    regular_mode(&window)?;
+    let (session_id, request) = crate::contracts::parse_panel_copy(&request)?;
+    let panel = panel.inner().clone();
+    let rt = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = rt.append_to_current(&panel.sessions, &session_id, request.clip_id)?;
+        Ok(PanelAppend { session_id, request_id: request.request_id, name })
+    })
+    .await
+    .map_err(|_| join_failed())?
 }
 
 #[tauri::command]

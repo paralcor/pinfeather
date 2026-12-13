@@ -78,6 +78,17 @@ export async function requestLibrary(request: { op: "load" } | LibraryWrite) {
   return raw;
 }
 
+export async function currentCollection(library: Library) {
+  const id = await invoke<unknown>("current_collection_v1");
+  if (id !== null && !library.collections.some(collection => collection.id === id)) throw new Error("unknown destination");
+  return id as string | null;
+}
+
+export async function chooseCollection(revision: string, id: string | null) {
+  const request = id === null ? { op: "clear", revision } : { op: "set", revision, collection_id: id };
+  if (await invoke("choose_collection_v1", { request }) !== null) throw new Error("invalid destination receipt");
+}
+
 const tokenFormat = /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\.[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/;
 
 export async function deliver(op: Delivery, output: Output) {

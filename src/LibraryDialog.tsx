@@ -3,7 +3,7 @@ import { LibraryEditor, replaceCollection, type Edit } from "./LibraryEditor";
 import { CollectionBoard } from "./CollectionBoard";
 import { DynamicTemplatePreview } from "./DynamicTemplatePreview";
 import {
-  deliver, discardDynamic, exportPng, finishDynamic, libraryError, requestLibrary, revoke, shareStatus, templateFields, validText,
+  chooseCollection, currentCollection, deliver, discardDynamic, exportPng, finishDynamic, libraryError, requestLibrary, revoke, shareStatus, templateFields, validText,
   type Delivery, type Library, type LibraryWrite,
 } from "./lib/library";
 import "./styles/library.css";
@@ -37,6 +37,8 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
   const [library, setLibrary] = useState<Library | null>(null);
   const [collectionId, setCollectionId] = useState("");
   const [board, setBoard] = useState(false);
+  const [destination, setDestination] = useState<string | null>();
+  const activeDestination = library?.collections.find(c => c.id === destination);
   const [boardItem, setBoardItem] = useState("");
   const [templateId, setTemplateId] = useState("");
   const [params, setParams] = useState<Record<string, string>>({});
@@ -251,7 +253,25 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy }: Pr
               </select>
             </label>
             <button disabled={library.collections.length >= 64} onClick={() => startEdit({ kind: "集合" })}>新建集合</button>
+            <button aria-expanded={destination !== undefined} onClick={() => {
+              if (destination !== undefined) setDestination(undefined);
+              else void run("正在读取快捷集合…", async () => setDestination(await currentCollection(library)));
+            }}>面板快捷收集</button>
           </div>
+          {destination !== undefined && <div className="library-append">
+            <p role="status">{activeDestination ? "快捷集合为「" + activeDestination.name + "」。" : "未指定快捷集合。"}</p>
+            <p>本次运行中，在快捷面板浏览时按 Ctrl+Shift+S 可加入原始材料。更改集合会撤销只读授权。</p>
+            <div className="library-actions">
+              {collection && collection.id !== destination && <button onClick={() => void run("正在指定…", async () => {
+                await chooseCollection(library.revision, collection.id);
+                setDestination(collection.id);
+              })}>指定此集合</button>}
+              {activeDestination && <button onClick={() => void run("正在取消…", async () => {
+                await chooseCollection(library.revision, null);
+                setDestination(null);
+              })}>取消指定</button>}
+            </div>
+          </div>}
           {picks.length > 0 && <div className="library-append">
             <details>
               <summary>从历史选中 {picks.length} 条 · 按顺序加入副本</summary>

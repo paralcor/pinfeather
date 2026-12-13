@@ -160,7 +160,8 @@ enum Query {
     Fault(bool,SyncSender<ContractResult<()>>),
 }
 pub struct HostRuntime {
-    material_gate: Mutex<()>,
+    // The main window alone can designate the quick-panel destination for this run.
+    material_gate: Mutex<Option<String>>,
     clean_preview: Mutex<Option<cleaning::Preview>>,
     sharing: crate::sharing::Sharing,
     pub shared:Arc<SharedRuntime>,
@@ -565,7 +566,7 @@ impl HostRuntime {
             drop(store);
             storage_shared.notify_status();
         });
-        let runtime=Self{clean_preview:Mutex::new(None),material_gate:Mutex::new(()),sharing:Default::default(),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
+        let runtime=Self{clean_preview:Mutex::new(None),material_gate:Mutex::new(None),sharing:Default::default(),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
         let receive = || ready_rx.recv_timeout(startup_deadline.saturating_duration_since(Instant::now()));
         let initial = match receive() {
             Ok(StorageStartup::Ready(Some(startup))) => Some((startup, false)),

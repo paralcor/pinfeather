@@ -5,6 +5,7 @@ import { ClipTagsEditor, HistoryPreferences } from "./HistoryTools";
 import { CleanText } from "./CleanText";
 import { HistoryList } from "./HistoryList";
 import { AppearanceSettings, useAppearance } from "./Appearance";
+import { PanelActions, usePanelActions } from "./PanelActions";
 import { nativeManagement, type ManagementRequest } from "./lib/history-management";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
@@ -17,7 +18,7 @@ import type { SettingsControl } from "./lib/settings";
 import type { StartupCaptureControl } from "./lib/startup-capture";
 import { useResidency, type ResidencyControl } from "./lib/residency";
 import { useManualPanel } from "./lib/manual-panel-state";
-import { ManualPanelInput, isImeKey, isMergeAction, type PanelAction, type PanelIntent } from "./lib/manual-panel-input";
+import { ManualPanelInput, isImeKey, isMergeAction, panelChord, type PanelAction, type PanelIntent } from "./lib/manual-panel-input";
 import { canPauseWhileStarting, createHistoryModel, isDrainingCaptureQueue } from "./lib/history-store";
 import { normalizeQuery, type ClipSummary, type PngPreview } from "./lib/ipc";
 import { appendSearchSample, interactiveInput, searchSampleLimit, searchTimingsTsv, type SearchSample } from "./lib/measurement";
@@ -194,6 +195,18 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const [samples, setSamples] = useState<SearchSample[]>([]);
   const timingsTsv = useMemo(() => samples.length ? searchTimingsTsv(samples) : "", [samples]);
   const display = useAppearance(!readOnlyView && bridge.available && !bridge.measurement);
+  const quick = usePanelActions(!!panel && !readOnlyView && bridge.available && !bridge.measurement);
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const pressPoint = useRef<{ x: number; y: number } | null>(null);
+  const lastPointer = useRef<{ x: number; y: number } | null>(null);
+  const hoverSelection = useRef<string | null>(null);
+  const [quickNote, setQuickNote] = useState("");
+  useEffect(() => {
+    const reset = () => { input.invalidate(); pressPoint.current = null; lastPointer.current = null; };
+    window.addEventListener("blur", reset);
+    return () => window.removeEventListener("blur", reset);
+  }, [input]);
+  const appending = useRef(false);
   useEffect(() => {
     if (!libraryEnabled || !bridge.onAutoFavorite) return;
     let active = true;
@@ -291,7 +304,10 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     if (item.height > viewport.clientHeight || item.top < top) viewport.scrollTop += item.top - top;
     else if (item.bottom > bottom) viewport.scrollTop += item.bottom - bottom;
   }
-  useLayoutEffect(() => { revealSelection(view.selectedId); }, [view.selectedId]);
+  useLayoutEffect(() => {
+    if (view.selectedId !== hoverSelection.current) revealSelection(view.selectedId);
+    hoverSelection.current = null;
+  }, [view.selectedId]);
   useEffect(() => { if (panel) searchRef.current?.focus({ preventScroll: true }); }, [panel !== undefined]);
   useEffect(() => {
     if (!panel) return;
@@ -364,9 +380,17 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
     if (!editor || target !== editor) return undefined;
     return { value: editor.value, start: editor.selectionStart ?? editor.value.length, end: editor.selectionEnd ?? editor.value.length };
   }
-  function intent(action: PanelAction | null, target: HTMLElement, clipId?: string): PanelIntent | null {
+  function intent(action: PanelAction | null, target: HTMLElement, clipId?: string, hover = false): PanelIntent | null {
     if (!action || closing || hidePending.current) return null;
     const state = model.store.getState();
+    if (action === "row" || action === "number" || action === "append") {
+      if (!panel || readOnlyView || bridge.measurement || state.loading || state.error || state.copyBusy ||
+          autoPending.current || appending.current || state.status?.services.storage !== "ready" || state.status.state === "stopping") return null;
+      if (action === "row" && !hover && input.pointerBlocked) return null;
+      if (action === "append") clipId = state.selectedId ?? undefined;
+      if (!clipId || !state.summaries.some(row => row.id === clipId)) return null;
+      return { action, target, clipId, context: [model.copyIdentity(), state.listRevision, autoState?.revision, quick.choices.click].join(":") };
+    }
     if (isMergeAction(action)) {
       if (state.status?.state === "stopping" || (target instanceof HTMLButtonElement && target.disabled)) return null;
       if (action === "copy-merged" && (autoPending.current || !model.canCopyMergedText())) return null;
@@ -376,22 +400,34 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       }
       return { action, target, clipId, context: model.mergeIdentity() };
     }
-    if (action === "copy" || action === "copy-png" || action === "paste") {
+    if (action === "copy" || action === "plain-enter" || action === "copy-png" || action === "paste") {
       if (!browsing || state.loading || state.error || state.copyBusy || autoPending.current || !state.status || state.status.state === "stopping" || state.status.services.storage !== "ready") return null;
       if (action === "copy-png" && (!bridge.copyPng || state.pngPreview?.phase !== "ready")) return null;
-      if (action === "copy" && target === listRef.current && bridge.autoPaste?.requestListEnter && autoState === null) return null;
+      if ((action === "copy" || action === "plain-enter") && target === listRef.current && bridge.autoPaste?.requestListEnter && autoState === null) return null;
       if (action === "paste" && (!autoState?.eligible || !bridge.autoPaste)) return null;
       const format = action === "copy-png" ? "PNG" : "CF_UNICODETEXT";
       if (!state.summaries.some(item => item.id === state.selectedId && item.format_names.includes(format))) return null;
     }
-    if (action === "favorite") {
+    if (action === "favorite" || action === "star") {
       const item = state.summaries.find(row => row.id === state.selectedId);
       if (!browsing || !item || !bridge.setFavorite || state.loading || state.error || state.favoriteBusy ||
           state.status?.services.storage !== "ready" || state.status.state === "stopping") return null;
       return { action, target, context: `${model.copyIdentity()}:${item.id}:${!item.favorited}` };
     }
     if (action === "hide" && input.imeBlocksHide) return null;
-    return { action, target, context: model.copyIdentity()+(action==="paste"?`:${autoState?.revision}`:"") };
+    const bound = action === "paste" || ((action === "copy" || action === "plain-enter") && target === listRef.current);
+    return { action, target, context: model.copyIdentity() + (bound ? ":" + autoState?.revision : "") };
+  }
+  function rowAt(target: EventTarget) {
+    if (!(target instanceof HTMLElement) || target.closest("button, input, a, select, label, textarea, [contenteditable]")) return null;
+    const row = target.closest<HTMLElement>("[data-history-id]");
+    return row && row.closest("ol") === listRef.current ? row : null;
+  }
+  function pointerIntent(target: EventTarget, modified: boolean) {
+    const ctrl = control(target);
+    if (ctrl) return intent(ctrl.action, ctrl.target, ctrl.clipId);
+    const row = modified ? null : rowAt(target);
+    return row ? intent("row", row, row.dataset.historyId) : null;
   }
   function control(target: EventTarget): { action: PanelAction; target: HTMLButtonElement; clipId?: string } | null {
     const element = (target as HTMLElement).closest<HTMLButtonElement>("button");
@@ -408,7 +444,10 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   function panelShortcut(target: HTMLElement, event: KeyboardEvent): PanelAction | null {
     const { key, code } = event;
     if (key === "Escape" || (code === "Escape" && isImeKey(event))) return "hide";
+    const chord = panelChord(event);
+    if (chord === "number" && (target === listRef.current || target === searchRef.current)) return chord;
     if (!browsing) return null;
+    if (chord && target === listRef.current) return chord;
     if (key === "Enter" && target === listRef.current) return "copy";
     if (key === " " && target === listRef.current) return "toggle-merge";
     return null;
@@ -448,11 +487,34 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       "回贴或复制结果不确定，请先核对剪贴板或原应用；不会自动重试。",
     );
   }
+  function useRow(action: "number" | "row", id: string) {
+    const item = model.store.getState().summaries.find(row => row.id === id);
+    if (!item || !enterBrowse(id) || !item.format_names.includes("CF_UNICODETEXT")) return;
+    if (action === "number" && listRef.current) void activateFromList(listRef.current);
+    // An explicit click only authorizes paste. It cannot fall back to a silent copy.
+    if (action === "row" && quick.choices.click && autoState?.eligible) void pasteText();
+  }
+  async function addCurrent(clipId: string) {
+    if (!bridge.appendToCurrent) {
+      setQuickNote("请先在主窗口的集合页指定当前集合。");
+      return;
+    }
+    appending.current = true;
+    setQuickNote("正在加入集合…");
+    try {
+      const name = await bridge.appendToCurrent(clipId);
+      setQuickNote(name ? "已加入「" + name + "」。" : "请先在主窗口的集合页指定当前集合。");
+    } catch {
+      setQuickNote("无法确认是否已加入，请在集合中核对后再试。");
+    } finally { appending.current = false; }
+  }
   function perform(action: PanelAction, clipId?: string) {
     if (action === "copy") void model.copyText();
     else if (action === "copy-png") void model.copyPng();
     else if (action === "paste") void pasteText();
-    else if (action === "favorite") void model.setFavorite();
+    else if (action === "favorite" || action === "star") void model.setFavorite();
+    else if ((action === "row" || action === "number") && clipId) useRow(action, clipId);
+    else if (action === "append" && clipId) void addCurrent(clipId);
     else if (action === "hide") void hidePanel();
     else if (action === "copy-merged") void model.copyMergedText();
     else if (action === "merge-clear") model.clearMergeItems();
@@ -542,7 +604,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       const shortcut = panelShortcut(target, event.nativeEvent);
       const ctrl = shortcut === "hide" ? null : control(target);
       const action = ctrl?.action ?? shortcut;
-      const candidate = intent(action, ctrl?.target ?? target, ctrl?.clipId);
+      const candidate = intent(action, ctrl?.target ?? target, action === "number" ? view.summaries[Number(event.key) - 1]?.id : ctrl?.clipId);
       const accepted = input.keyUp(event.nativeEvent, candidate);
       setImeBlocksHide(input.imeBlocksHide);
       const handled = shortcut === "hide" ? accepted === "hide" :
@@ -550,7 +612,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       if (handled) {
         event.preventDefault(); event.stopPropagation();
       }
-      if (accepted === "copy" && !ctrl) void activateFromList(target);
+      if ((accepted === "copy" || accepted === "plain-enter") && !ctrl) void activateFromList(target);
       else if (accepted) perform(accepted, candidate?.clipId);
     }} onKeyDownCapture={event => {
       if (!panel) return;
@@ -560,11 +622,20 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
       const shortcut = panelShortcut(target, event.nativeEvent);
       const ctrl = shortcut === "hide" ? null : control(target);
       const action = ctrl?.action ?? shortcut;
-      const candidate = intent(action, ctrl?.target ?? target, ctrl?.clipId);
+      const candidate = intent(action, ctrl?.target ?? target, action === "number" ? view.summaries[Number(event.key) - 1]?.id : ctrl?.clipId);
       const independentArrowDown = input.keyDown(
         event.nativeEvent, candidate, compositionQuery(event.target), browsing && ctrl?.action === "copy",
       );
       setImeBlocksHide(input.imeBlocksHide);
+      if (target === listRef.current && key === "Tab" && browsing && view.selectedId && display.appearance.panel === "single" &&
+          !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && !ime && !input.imeBlocksHide) {
+        event.preventDefault();
+        previewHeading.current?.focus();
+        return;
+      }
+      if (shortcut && panelChord(event) === shortcut) {
+        event.preventDefault(); event.stopPropagation(); return;
+      }
       if (shortcut === "hide") {
         if (input.hasKeyIntent) { event.preventDefault(); event.stopPropagation(); }
         return;
@@ -599,21 +670,43 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           if (id === view.selectedId) revealSelection(id);
         }
       }
+    }} onPointerMoveCapture={event => {
+      if (!panel) return;
+      const { clientX: x, clientY: y } = event;
+      if (pressPoint.current) {
+        if (Math.hypot(x - pressPoint.current.x, y - pressPoint.current.y) > 6) input.invalidate();
+        return;
+      }
+      if (!quick.choices.hover || event.pointerType !== "mouse" || event.buttons || input.imeBlocksHide ||
+          (lastPointer.current?.x === x && lastPointer.current.y === y)) return;
+      lastPointer.current = { x, y };
+      const row = rowAt(event.target);
+      const id = row?.dataset.historyId;
+      if (!id || !row || id === view.selectedId || !intent("row", row, id, true)) return;
+      input.invalidate();
+      hoverSelection.current = id;
+      model.selectClip(id);
+    }} onScrollCapture={() => {
+      if (pressPoint.current) input.invalidate();
     }} onPointerDownCapture={event => {
       if (!panel) return;
-      const ctrl = control(event.target);
-      input.pointerDown(event.nativeEvent, ctrl ? intent(ctrl.action, ctrl.target, ctrl.clipId) : null);
+      pressPoint.current = { x: event.clientX, y: event.clientY };
+      input.pointerDown(event.nativeEvent, pointerIntent(event.target, event.ctrlKey || event.altKey || event.metaKey || event.shiftKey));
     }} onPointerUpCapture={event => {
       if (!panel) return;
-      const ctrl = control(event.target);
-      input.pointerUp(event.nativeEvent, ctrl ? intent(ctrl.action, ctrl.target, ctrl.clipId) : null);
-    }} onBlurCapture={event => { input.focusLeft(event.target); focusVersion.current++; }} onPointerCancelCapture={() => input.invalidate()} onClickCapture={event => {
+      pressPoint.current = null;
+      input.pointerUp(event.nativeEvent, pointerIntent(event.target, event.ctrlKey || event.altKey || event.metaKey || event.shiftKey));
+    }} onBlurCapture={event => { input.focusLeft(event.target); focusVersion.current++; }} onPointerCancelCapture={() => {
+      pressPoint.current = null;
+      input.invalidate();
+    }} onClickCapture={event => {
       if (!panel) return;
-      const ctrl = control(event.target);
-      if (!ctrl) return;
+      const candidate = pointerIntent(event.target, event.ctrlKey || event.altKey || event.metaKey || event.shiftKey);
+      if (!control(event.target) && !rowAt(event.target)) { input.invalidate(); return; }
       event.preventDefault(); event.stopPropagation();
-      const candidate = intent(ctrl.action, ctrl.target, ctrl.clipId);
-      if (input.takeClick(event.detail, candidate)) perform(ctrl.action, candidate?.clipId);
+      if (input.takeClick(event.detail, candidate) && candidate && (candidate.action !== "row" || event.detail === 1)) {
+        perform(candidate.action, candidate.clipId);
+      }
     }}>
       <header><h1 ref={titleRef} tabIndex={-1}>{panel ? "片羽 · 快捷面板" : "片羽"}</h1><p className="tagline">{readOnlyView ? "只读合成条目；浏览和选择不会复制或回贴。" : panel ? browsing ? (bridge.autoPaste?.requestListEnter && !autoState ? (autoError ? "回贴状态暂不可用，可使用「复制纯文本」手动复制。Esc 收起。" : "正在确认回贴状态… Esc 收起。") : bridge.autoPaste?.requestListEnter && autoState?.eligible ? "上下键选择，空格加入或取消合并，Enter 回贴当前条目，Esc 收起。" : "上下键选择，空格加入或取消合并，Enter 复制当前条目并收起。Esc 收起。") : "输入搜索词，按 ↓ 浏览结果。Esc 收起。" : "本地剪贴板历史"}</p>
         {panel ? <button type="button" data-hide-action="true" disabled={!actionsAllowed || imeBlocksHide}>隐藏快捷面板</button> : <>
@@ -669,6 +762,8 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
             <button disabled={!actionsAllowed || view.loading} onClick={() => { if (actionsAllowed) void model.refresh(); }}>刷新</button>
             {libraryEnabled && <AppearanceSettings {...display} />}
           </div>
+          {panel && !readOnlyView && <PanelActions {...quick} eligible={!!autoState?.eligible} />}
+          {panel && quickNote && <p role="status">{quickNote}</p>}
           {display.unsaved && <p role="status">外观更改仅在当前窗口生效。</p>}
           <div className="search-bar">
             <label className="search-label" htmlFor="history-search">搜索历史正文</label>
@@ -770,7 +865,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
         </div>
         <section className="preview-card" aria-labelledby="preview-heading">
           <div className="toolbar">
-            <h2 id="preview-heading">{hasPng ? "内容预览" : "正文预览"}</h2>
+            <h2 id="preview-heading" ref={previewHeading} tabIndex={-1}>{hasPng ? "内容预览" : "正文预览"}</h2>
             {!imageOnly && <button type="button" data-copy-action="true" disabled={copyDisabled || !view.copyAvailable || !copyHasText} onClick={copyText}>{view.copyBusy === "text" ? "复制中…" : "复制纯文本"}</button>}
             {hasPng && bridge.copyPng && <button type="button" data-copy-action="png" disabled={copyDisabled || view.pngPreview?.phase !== "ready"} onClick={copyPng}>{view.copyBusy === "png" ? "复制中…" : "复制图片"}</button>}
             {panel && <button type="button" data-paste-action="true" disabled={copyDisabled || !bridge.autoPaste || !autoState?.eligible || !!view.error || !copyHasText}>回贴原应用</button>}

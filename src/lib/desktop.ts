@@ -83,6 +83,7 @@ export interface DesktopBridge {
   onPruned?(callback: (ids: Set<string>) => void): Promise<() => void>;
   onAutoFavorite?(callback: (clipId: string) => void): Promise<() => void>;
   autoPaste?:AutoPasteControl;
+  appendToCurrent?(clipId: string): Promise<string | null>;
   available: boolean;
   measurement?: MeasurementTransport;
   status(): Promise<StatusResult>;
@@ -140,6 +141,16 @@ export const nativePanelControl: ManualPanelControl = {
       },
       getPngPreview: (requestId, clipId) => getPngPreview(requestId, clipId, session),
       setFavorite: (requestId, clipId, favorited) => setFavorite(requestId, clipId, favorited, session),
+      async appendToCurrent(clipId) {
+        const request = checked(parseCopyClipTextRequest({ request_id: "append-" + crypto.randomUUID(), clip_id: clipId }));
+        const envelope = checked(parseManualPanelCopyRequest({ session_id: session, request }));
+        const reply = await invoke<Record<string, unknown>>("append_panel_collection_v1", { request: envelope });
+        if (!reply || Object.keys(reply).sort().join(",") !== "name,request_id,session_id" ||
+            reply.session_id !== session || reply.request_id !== request.request_id ||
+            (reply.name !== null && (typeof reply.name !== "string" || !reply.name.trim() ||
+              /\p{Cc}/u.test(reply.name) || Array.from(reply.name).length > 80))) throw new Error("invalid append receipt");
+        return reply.name;
+      },
       copyText: (requestId, clipId) => copyFromPanel("copy_manual_panel_text", session, requestId, clipId),
       copyPng: (requestId, clipId) => copyFromPanel("copy_manual_panel_png", session, requestId, clipId),
       copyMergedText: (requestId, clipIds) => copyMergedFromPanel(session, requestId, clipIds),

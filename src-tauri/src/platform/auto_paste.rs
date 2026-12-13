@@ -642,7 +642,11 @@ fn keys_released(trigger:u32)->bool {
     relevant_keys_released(trigger, |key| unsafe { GetAsyncKeyState(key) } < 0)
 }
 pub(crate) fn relevant_keys_released(trigger:u32, held:impl Fn(i32)->bool)->bool {
-    [0x10,0x11,0x12,0x5b,0x5c,0x56,trigger as i32,0x0d,0x20,0x01].into_iter().all(|key| !held(key))
+    [0x10,0x11,0x12,0x5b,0x5c,0x56,trigger as i32,0x0d,0x20,0x01]
+        .into_iter()
+        .chain(0x31..=0x39)
+        .chain(0x61..=0x69)
+        .all(|key| !held(key))
 }
 pub fn released(cancel:&Cancellation)->bool {released_trigger(cancel,0x56)}
 fn released_trigger(cancel:&Cancellation,trigger:u32)->bool {
@@ -686,6 +690,9 @@ pub fn send()->u32 {
         assert!(!relevant_keys_released(trigger, held));
         assert!(!relevant_keys_released(trigger, |key| key == i32::from(b'V')));
         assert!(relevant_keys_released(u32::from(b'V'), held));
+        for digit in (0x31..=0x39).chain(0x61..=0x69) {
+            assert!(!relevant_keys_released(trigger, |key| key == digit));
+        }
     }
     #[cfg(feature="test-fixtures")]
     unsafe extern "C" {fn pf_test_ime_from_ranges(active:bool,conversion:bool)->u32;}
