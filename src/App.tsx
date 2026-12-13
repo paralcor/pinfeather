@@ -588,8 +588,9 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
   const captureChanging = (!!view.changing && !pauseWhileStarting) || isDrainingCaptureQueue(status);
   const exitFailed = residency.snapshot?.phase === "failed";
   const queuedWithoutCapture = !!status && status.queue.items > 0 && !status.capture.admission_open;
+  const capacityMisses = status?.counters.overloaded ?? "0";
   const diagnosticReasons = (exitFailed ? 1 : 0) | (status?.state === "overloaded" ? 2 : 0)
-    | (status?.state === "failed" ? 4 : 0) | (queuedWithoutCapture ? 8 : 0);
+    | (status?.state === "failed" ? 4 : 0) | (queuedWithoutCapture ? 8 : 0) | (capacityMisses !== "0" ? 16 : 0);
   useLayoutEffect(() => {
     const details = diagnosticsRef.current;
     const previous = previousDiagnosticReasons.current;
@@ -792,6 +793,7 @@ export default function App({ bridge = nativeBridge, panel, panelControl = nativ
           </> : <details ref={diagnosticsRef} className="capture-diagnostics">
             <summary>收录诊断</summary>
             <div className="capture-diagnostics-body">
+              {capacityMisses !== "0" && <p className="notice" role="status">本次运行有 {capacityMisses} 次复制因容量不足未保存。队列或历史已满、同步收件临时占用空间时，都可能出现这种情况。</p>}
               {status?.state === "overloaded" && <p className="notice">队列处理完后，可暂停再开始收录。历史容量用完时，可暂停收录后在历史管理中释放空间。</p>}
               {status?.state === "failed" && <p className="error" role="alert">{retryCapture ? "仍有未保存内容，可重试保存。" : "服务暂不可用，请检查数据目录或重启程序。"}</p>}
               {queuedWithoutCapture && status.state !== "failed" && !exitFailed && <p className="notice">还有 {status.queue.items} 条内容待处理，待队列归零后可管理历史。</p>}

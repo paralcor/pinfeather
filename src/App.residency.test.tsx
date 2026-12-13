@@ -121,3 +121,20 @@ it("m2 late capability response cannot undo a newer stopping event", async () =>
 it("m2 unavailable old-host capability never reports exit success", async () => {
   const f=fixture();f.control.snapshot=vi.fn(async()=>{throw new Error("unknown command");});render(<App bridge={f.bridge} panelControl={f.panel} residencyControl={f.control}/>);await screen.findByText(/当前宿主不支持驻留与退出控制/);expect((screen.getByRole("button",{name:"退出片羽"}) as HTMLButtonElement).disabled).toBe(true);expect(f.control.exit).not.toHaveBeenCalled();
 });
+
+it("shows a capacity loss even when capture has already resumed and the queue is empty", async () => {
+  const f = fixture();
+  const initial = status();
+  f.bridge.status = vi.fn(async (): Promise<StatusResult> => ({
+    ...initial, state: "listening",
+    services: { ...initial.services, storage: "ready" },
+    capture: { ...initial.capture, user_enabled: true, admission_open: true },
+    counters: { ...initial.counters, failed: "0", overloaded: "2" },
+    queue: { items: 0, bytes: 0 },
+  }));
+  render(<App bridge={f.bridge} panelControl={f.panel} residencyControl={f.control} />);
+  const loss = await screen.findByText(/本次运行有 2 次复制因容量不足未保存/);
+  expect(loss.closest("details")?.open).toBe(true);
+  expect(loss.textContent).toContain("同步");
+  expect(screen.getByText("正在收录")).toBeTruthy();
+});

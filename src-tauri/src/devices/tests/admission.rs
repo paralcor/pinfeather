@@ -3,13 +3,13 @@ use crate::{
     contracts::{ContractResult, ErrorCode, MAX_HISTORY_ITEMS, MAX_HISTORY_PAYLOAD_BYTES, MAX_TEXT_FORMAT_BYTES},
     host::{devices::{submit, Reply, Work}, HostRuntime, Query, SharedRuntime},
     lan::{Envelope, Mailbox},
-    store::Store,
+    store::{retention::RetentionPolicy, Store},
 };
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::{
     path::Path,
-    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 struct Barrier {
@@ -137,23 +137,35 @@ fn queue_import(rt: &HostRuntime, msg: Envelope) -> mpsc::Receiver<ContractResul
     rx
 }
 
+fn pause_local_commits(runtime: &HostRuntime, count: usize) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let pending = Mutex::new((count, release_rx));
+    *runtime.shared.before_commit.lock().unwrap() = Some(Arc::new(move || {
+        let (remaining, release) = &mut *pending.lock().unwrap();
+        if *remaining != 0 {
+            *remaining -= 1;
+            entered_tx.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }));
+    (entered_rx, release_tx)
+}
+
+fn enable_one_item_retention(path: &Path) {
+    let mut store = Store::open(path).unwrap();
+    let policy = RetentionPolicy { enabled: true, max_items: 1, ..RetentionPolicy::default() };
+    let preview = store.preview_retention(policy).unwrap();
+    store.apply_retention(&preview.token).unwrap();
+}
+
 #[test]
 fn history_admission_keeps_the_last_item_for_already_admitted_capture_and_replays_at_capacity() {
     let dir = directory();
     let path = dir.join("history.sqlite3");
     seed_rows(&path, MAX_HISTORY_ITEMS - 2);
     let (runtime, _) = host(&path);
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let once = AtomicBool::new(true);
-    let release_rx = Mutex::new(release_rx);
-    *runtime.shared.before_commit.lock().unwrap() = Some(Arc::new(move || {
-        if once.swap(false, Ordering::AcqRel) {
-            entered_tx.send(()).unwrap();
-            release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
-        }
-    }));
-
+    let (entered_rx, release_tx) = pause_local_commits(&runtime, 1);
     runtime.inject_response(1, response(1, "previous local", false)).unwrap();
     entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     // The preceding local write owns the storage thread. The second local
@@ -184,6 +196,86 @@ fn history_admission_keeps_the_last_item_for_already_admitted_capture_and_replay
     local.accept(PEER, clip(1, "ignored duplicate body")).unwrap();
     assert!(matches!(submit(&runtime.shared, &runtime.queries, Work::Stats(PEER.to_owned())).unwrap(),
         Reply::Stats(stats) if stats.received == 1));
+    runtime.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+#[test]
+fn history_admission_retention_drains_earlier_captures_before_a_fresh_import_but_accepts_replay() {
+    let dir = directory();
+    let path = dir.join("history.sqlite3");
+    enable_one_item_retention(&path);
+    let (runtime, local) = host(&path);
+    local.accept(PEER, clip(1, "previous import")).unwrap();
+    let (entered_rx, release_tx) = pause_local_commits(&runtime, 2);
+    runtime.inject_response(1, response(1, "previous local", false)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    runtime.inject_response(2, response(2, "queued local", false)).unwrap();
+    let local_ms = runtime.shared.state.lock().unwrap().queue.front().unwrap().captured_at_ms;
+    // Equal timestamps allow the later insert to win by id. Make the review's
+    // competing import strictly newer before releasing the storage owner.
+    until(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() > local_ms as u128);
+    let replay = queue_import(&runtime, clip(1, "replayed import"));
+    let fresh = queue_import(&runtime, clip(2, "new import"));
+    release_tx.send(()).unwrap();
+    assert!(matches!(replay.recv_timeout(Duration::from_secs(3)).unwrap(), Ok(Reply::Ok)));
+    let first_attempt = fresh.recv_timeout(Duration::from_secs(3)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(runtime.status().queue.items, 1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    runtime.begin_shutdown(deadline);
+    release_tx.send(()).unwrap();
+    runtime.shutdown_until(deadline).unwrap();
+    let counts = runtime.status().counters;
+    assert_eq!(counts.captured, "2");
+    assert_eq!(counts.persisted, "2", "normal close must save the already accepted local capture");
+    assert_eq!(counts.overloaded, "0");
+    assert!(matches!(first_attempt, Err(error) if error.code == ErrorCode::Busy));
+    drop(runtime);
+
+    let (runtime, local) = host(&path);
+    assert_eq!(history(&runtime)[0].preview, "queued local");
+    assert!(matches!(submit(&runtime.shared, &runtime.queries, Work::Stats(PEER.to_owned())).unwrap(),
+        Reply::Stats(stats) if stats.received == 1));
+    local.accept(PEER, clip(2, "new import")).unwrap();
+    assert_eq!(history(&runtime).iter().map(|clip| clip.preview.as_str()).collect::<Vec<_>>(), ["new import"]);
+    local.accept(PEER, clip(2, "replayed again")).unwrap();
+    assert!(matches!(submit(&runtime.shared, &runtime.queries, Work::Stats(PEER.to_owned())).unwrap(),
+        Reply::Stats(stats) if stats.received == 2));
+    runtime.shutdown(Duration::from_secs(3)).unwrap();
+}
+
+#[test]
+fn history_admission_retention_preserves_a_local_capture_during_inbound_rollback() {
+    let dir = directory();
+    let path = dir.join("history.sqlite3");
+    enable_one_item_retention(&path);
+    let (runtime, _) = host(&path);
+    let mut blocker = Connection::open(&path).unwrap();
+    let transaction = blocker.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+    let mut gate = PausedImport::install(&runtime);
+    let fresh = queue_import(&runtime, clip(1, "new import"));
+    gate.wait();
+    let (entered_rx, release_tx) = pause_local_commits(&runtime, 1);
+    runtime.inject_response(1, response(1, "local after reservation", false)).unwrap();
+    assert_eq!(runtime.status().queue.items, 1);
+    gate.release();
+    let first_attempt = fresh.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(first_attempt, Err(error) if error.code == ErrorCode::Busy));
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop(transaction);
+    drop(blocker);
+    release_tx.send(()).unwrap();
+    runtime.shutdown(Duration::from_secs(3)).unwrap();
+    assert_eq!(runtime.status().counters.persisted, "1");
+    assert_eq!(runtime.status().counters.overloaded, "0");
+    drop(runtime);
+
+    let (runtime, local) = host(&path);
+    assert_eq!(history(&runtime)[0].preview, "local after reservation");
+    assert!(matches!(submit(&runtime.shared, &runtime.queries, Work::Stats(PEER.to_owned())).unwrap(),
+        Reply::Stats(stats) if stats.received == 0));
+    local.accept(PEER, clip(1, "new import")).unwrap();
+    assert_eq!(history(&runtime)[0].preview, "new import");
     runtime.shutdown(Duration::from_secs(3)).unwrap();
 }
 
@@ -236,7 +328,12 @@ fn history_admission_releases_the_reservation_after_sqlite_busy_without_retiring
     drop(transaction);
     assert_eq!(admitted, 0);
     assert_eq!(code, ErrorCode::Busy);
-    assert_eq!(runtime.status().history.items, MAX_HISTORY_ITEMS as i64 - 1);
+    let status = runtime.status();
+    assert_eq!(status.history.items, MAX_HISTORY_ITEMS as i64 - 1);
+    assert_eq!(status.counters.captured, "1");
+    assert_eq!(status.counters.persisted, "0");
+    assert_eq!(status.counters.overloaded, "1");
+    assert!(status.capture.admission_open);
     assert!(matches!(submit(&runtime.shared, &runtime.queries, Work::Stats(PEER.to_owned())).unwrap(),
         Reply::Stats(stats) if stats.received == 0));
 

@@ -175,6 +175,11 @@ impl CaptureState {
         if self.incoming_history_bytes.is_some() {
             return Err(ContractError::new(ErrorCode::Busy, "incoming history is already being stored"));
         }
+        if self.retention_enabled && self.queue_usage().0 != 0 {
+            // A newer import could fill the quota before an accepted local
+            // snapshot can commit. Let local storage drain before retrying.
+            return Err(ContractError::new(ErrorCode::Busy, "local captures are waiting to be stored"));
+        }
         if !self.retention_enabled && !self.history_fits(1, bytes) {
             return Err(ContractError::new(ErrorCode::CapacityExceeded, "history capacity reserved for local captures"));
         }
