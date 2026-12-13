@@ -1,0 +1,171 @@
+{
+  "command": "request_list_enter_v1",
+  "payload": {
+    "request": {
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "enter-1",
+      "clip_id": "1"
+    }
+  },
+  "rejected": [
+    {
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "paste-1",
+      "clip_id": "1",
+      "hwnd": 1
+    },
+    {
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "paste-1",
+      "clip_id": "1",
+      "text": "not allowed"
+    },
+    {
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "paste-1",
+      "clip_id": "1",
+      "keys": [
+        "V"
+      ]
+    },
+    {
+      "session_id": "old",
+      "request_id": "paste-1",
+      "clip_id": "1"
+    },
+    {
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "paste-1",
+      "clip_id": "0"
+    },
+    {
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "",
+      "clip_id": "1"
+    },
+    {},
+    null
+  ],
+  "terminal": {
+    "sent": {
+      "revision": "3",
+      "enabled": true,
+      "eligible": false,
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "enter-1",
+      "clip_id": "1",
+      "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "terminal",
+      "clipboard": "written",
+      "input": "complete",
+      "reason": null
+    },
+    "copied": {
+      "revision": "3",
+      "enabled": true,
+      "eligible": false,
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "enter-1",
+      "clip_id": "1",
+      "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "terminal",
+      "clipboard": "written",
+      "input": "not_sent",
+      "reason": "copied"
+    },
+    "not_written": {
+      "revision": "3",
+      "enabled": true,
+      "eligible": false,
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "enter-1",
+      "clip_id": "1",
+      "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "terminal",
+      "clipboard": "not_written",
+      "input": "not_sent",
+      "reason": "write_not_executed"
+    },
+    "unknown_write": {
+      "revision": "3",
+      "enabled": true,
+      "eligible": false,
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "enter-1",
+      "clip_id": "1",
+      "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "terminal",
+      "clipboard": "unknown",
+      "input": "not_sent",
+      "reason": "write_result_unknown"
+    },
+    "external_change": {
+      "revision": "3",
+      "enabled": true,
+      "eligible": false,
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "enter-1",
+      "clip_id": "1",
+      "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "terminal",
+      "clipboard": "changed",
+      "input": "not_sent",
+      "reason": "clipboard_changed"
+    },
+    "lost_after_write": {
+      "revision": "3",
+      "enabled": true,
+      "eligible": false,
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "enter-1",
+      "clip_id": "1",
+      "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "terminal",
+      "clipboard": "written",
+      "input": "not_sent",
+      "reason": "target_changed"
+    },
+    "editor_committed": {
+      "revision": "3",
+      "enabled": true,
+      "eligible": false,
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "enter-1",
+      "clip_id": "1",
+      "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "terminal",
+      "clipboard": "not_written",
+      "input": "not_sent",
+      "reason": null,
+      "editor_result": "committed"
+    },
+    "editor_refused": {
+      "revision": "3",
+      "enabled": true,
+      "eligible": false,
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "enter-1",
+      "clip_id": "1",
+      "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "terminal",
+      "clipboard": "not_written",
+      "input": "not_sent",
+      "reason": null,
+      "editor_result": "refused"
+    },
+    "editor_unknown": {
+      "revision": "3",
+      "enabled": true,
+      "eligible": false,
+      "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "enter-1",
+      "clip_id": "1",
+      "operation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "terminal",
+      "clipboard": "not_written",
+      "input": "not_sent",
+      "reason": null,
+      "editor_result": "unknown"
+    }
+  }
+}

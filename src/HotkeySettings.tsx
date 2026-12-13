@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  formatHotkey, hotkeyLetters, hotkeyModifiers, parseHotkeyBinding, sameHotkey,
+  formatHotkey, hotkeyLetters, hotkeyModifiers, parseHotkeyBinding, sameHotkey, usesQuickCollectionShortcut,
   type HotkeyBinding, type HotkeySettingsControl, type HotkeySettingsSnapshot,
 } from "./lib/hotkey-settings";
 
@@ -103,6 +103,8 @@ export function HotkeySettings({ control, closing }: { control: HotkeySettingsCo
     {snapshot?.configured && !sameHotkey(snapshot.active, snapshot.configured) && <p className="notice">
       已配置：{formatHotkey(snapshot.configured)}
     </p>}
+    {(usesQuickCollectionShortcut(snapshot?.configured) || usesQuickCollectionShortcut(snapshot?.active)) &&
+      <p className="notice">Ctrl+Shift+S 与全局快捷面板热键冲突。要收集历史条目，请在面板点击「加入快捷集合」。</p>}
     <div className="toolbar hotkey-controls">
       <label>修饰键 <select value={selection?.modifiers ?? ""} disabled={disabled}
         onChange={event => select({ ...selection, modifiers: event.target.value })}>

@@ -25,6 +25,26 @@ async function selected() {
   await screen.findByText("仅首段"); return { ...h, ...mounted };
 }
 describe("explicit copy", () => {
+  it("keeps copying the original an explicit action for the same selected ID", async () => {
+    const h = fixture();
+    const original = vi.fn(async (requestId: string, clipId: string) => ({
+      request_id: requestId, clip_id: clipId, outcome: "copied" as const, reason: null,
+    }));
+    render(<App bridge={Object.assign(h.bridge, { copyOriginalText: original })} />);
+    await screen.findByText("摘要1");
+    fireEvent.click(screen.getAllByRole("button", { name: "查看正文" })[0]);
+    await screen.findByText("仅首段");
+    fireEvent.click(screen.getByRole("button", { name: "复制纯文本" }));
+    await act(async () => h.calls[0].resolve({
+      request_id: h.calls[0].requestId, clip_id: "1", outcome: "not_written", reason: "cleaning_failed",
+    }));
+    await screen.findByText("自动清洗失败，剪贴板未写入。可复制原文。");
+    expect(original).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "复制原文" }));
+    expect(original).toHaveBeenCalledExactlyOnceWith("copy-2", "1");
+    await screen.findByText("原文已复制，可手动粘贴。");
+    expect(h.calls).toHaveLength(1);
+  });
   it("copies only on an explicit native button activation, by ID despite a partial preview", async () => {
     const h = await selected(); expect(h.calls).toHaveLength(0);
     const button = screen.getByRole("button", { name: "复制纯文本" });

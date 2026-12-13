@@ -41,6 +41,10 @@ fn watch_diagnostic_line(raw:&RawWatchDiagnostic,cancel_requested:bool,deadline_
     diagnostic_line(&serde_json::json!({"schema":1,"kind":"auto_paste_watch_check","reason":reason,"flags":raw.flags,"policy":raw.policy,"invalid_source":source,"event":event,"relation":relation,"object":object,"child":child,"previous_policy":raw.previous,"next_policy":raw.next,"cancel_requested":cancel_requested,"deadline_elapsed":deadline_elapsed}))
 }
 unsafe extern "C" {
+    fn pf_desktop_watch_origin(panel:u64, out:*mut Raw)->*mut std::ffi::c_void;
+    fn pf_desktop_target(out:*mut Raw)->bool;
+    fn pf_desktop_origin(out:*mut Raw)->bool;
+    fn pf_desktop_observe(out:*mut Raw)->bool;
     fn pf_target(out:*mut Raw)->bool;
     fn pf_uia(out:*mut Raw,rejection:*mut RawRejection)->bool;
     fn pf_watch_start(top:u64,focus:u64,panel:u64,pid:u32,timing:bool)->*mut std::ffi::c_void;
@@ -48,6 +52,7 @@ unsafe extern "C" {
     fn pf_watch_valid_ex(watch:*mut std::ffi::c_void,out:*mut RawWatchDiagnostic)->bool;
     fn pf_watch_diagnostic(watch:*mut std::ffi::c_void,out:*mut RawWatchDiagnostic);
     fn pf_watch_current(watch:*mut std::ffi::c_void)->bool;
+    fn pf_desktop_ime_epoch(watch:*mut std::ffi::c_void)->u32;
     fn pf_watch_current_reason(watch:*mut std::ffi::c_void,reason:*mut u32)->bool;
     #[cfg(all(test,feature="test-fixtures"))]fn pf_watch_test_cached_current(flags:u32,policy:u32,reason:*mut u32,ordinary:*mut bool)->bool;
     #[cfg(all(test,feature="test-fixtures"))]fn pf_watch_test_cached_snapshot(out:*mut RawWatchDiagnostic)->bool;
@@ -284,12 +289,21 @@ mod event_identity {
 }
 fn observation(raw:Raw)->Option<Observation> {
     if raw.count==0||raw.count>64{return None;}
+    decode_raw(raw)
+}
+fn decode_raw(raw: Raw) -> Option<Observation> {
+    if raw.count > 64 { return None; }
     Some(Observation{target:Target{window:raw.window as usize,focus:raw.focus as usize,pid:raw.pid,tid:raw.tid,created:raw.created,control:raw.control[..raw.count as usize].to_vec()},normal:raw.normal==1,same_desktop:raw.desktop==1,editable_edge:raw.editable==1,ime:match raw.ime{1=>Ime::Idle,2=>Ime::Composing,_=>Ime::Unknown},watch_valid:true})
 }
 #[cfg(all(test,feature="test-fixtures"))]
 #[test]fn auto_paste_native_watch_does_not_acknowledge_new_work_after_drain(){assert!(unsafe{pf_watch_test_drain_gap()});}
 #[cfg(all(test,feature="test-fixtures"))]
 #[test]fn auto_paste_native_watch_request_path_is_serial_and_fails_closed(){assert!(unsafe{pf_watch_test_request_path()});}
+pub fn desktop_observer_entry() -> Result<(), &'static str> {
+    let mut raw = Raw::default();
+    let observation = unsafe { pf_desktop_observe(&mut raw) }.then(|| decode_raw(raw)).flatten();
+    serde_json::to_writer(std::io::stdout().lock(), &observation).map_err(|_| "desktop observer response")
+}
 pub fn observer_entry()->Result<(), &'static str> {
     use std::io::Write;
     let mut raw=Raw::default();let mut failure=RawRejection::default();
@@ -381,9 +395,9 @@ pub fn cleanup(deadline:Instant)->crate::contracts::ContractResult<()> {
 }
 struct NativeProcess {child:std::process::Child,_job:std::os::windows::io::OwnedHandle,valid:bool}
 impl NativeProcess {
-    fn spawn()->Option<Box<dyn ObservationProcess>> {
+    fn spawn(desktop:bool)->Option<Box<dyn ObservationProcess>> {
         let mut command=std::process::Command::new(std::env::current_exe().ok()?);
-        command.arg("--auto-paste-observer-v1").stdin(std::process::Stdio::null());
+        command.arg(if desktop {"--desktop-paste-observer-v1"} else {"--auto-paste-observer-v1"}).stdin(std::process::Stdio::null());
         Self::spawn_command(&mut command).map(|process|Box::new(process) as Box<dyn ObservationProcess>)
     }
     fn spawn_command(command:&mut std::process::Command)->Option<Self>{
@@ -419,14 +433,15 @@ impl ObservationProcess for NativeProcess {
         let(observed,rejection)=self.read_response();if let Some(bytes)=rejection{write_diagnostic(&bytes);}observed
     }
 }
-fn sample(deadline:Instant)->Option<Observation>{
+fn sample(deadline:Instant)->Option<Observation>{sample_mode(deadline,false)}
+fn sample_mode(deadline:Instant,desktop:bool)->Option<Observation>{
     // Take ownership before waiting: no state lock remains held across UIA.
     struct Active(Option<ObserverSupervisor>);
     impl Drop for Active{fn drop(&mut self){*OBSERVER.lock().unwrap_or_else(|e|e.into_inner())=self.0.take();}}
     let supervisor=OBSERVER.try_lock().ok().and_then(|mut slot|slot.take());
     let Some(supervisor)=supervisor else{observer_attempt_diagnostic("unavailable");return None;};
     let mut active=Active(Some(supervisor));let supervisor=active.0.as_mut()?;
-    let result=supervisor.observe(NativeProcess::spawn,deadline);observer_attempt_diagnostic(supervisor.last_outcome());result
+    let result=supervisor.observe(||NativeProcess::spawn(desktop),deadline);observer_attempt_diagnostic(supervisor.last_outcome());result
 }
 fn checked_observation(target:&Target,bound:&Observation,mut cancel:impl FnMut()->bool,mut watch:impl FnMut()->bool,returning:impl FnOnce()->bool,sample:impl FnOnce()->Option<Observation>)->(Option<Observation>,&'static str){
     if !cancel(){return (None,"entry_cancel");}
@@ -465,7 +480,7 @@ fn activate_for_restore(
     Some(RestoreAction::ExplicitActivation)
 }
 pub struct NativeSession {
-    watch:usize,pub bound:Observation,returning:AtomicBool,
+    trigger:Option<u32>,watch:usize,pub bound:Observation,returning:AtomicBool,
     win_event_timing: Option<Arc<OnceLock<WinEventTiming>>>,
 }
 // The queued writer may hold locks: read only already-processed sticky state.
@@ -476,6 +491,9 @@ fn cached_watch_result(valid:bool,code:u32)->TargetValidityResult{
 }
 impl TargetValidity for NativeSession {
     fn valid(&self)->bool{unsafe{pf_watch_current(self.watch as _)}}
+    fn desktop_ime_epoch(&self) -> Option<u32> {
+        self.trigger.map(|_| unsafe { pf_desktop_ime_epoch(self.watch as _) })
+    }
     fn cached_validity(&self)->TargetValidityResult{
         let mut reason=0;let valid=unsafe{pf_watch_current_reason(self.watch as _,&mut reason)};cached_watch_result(valid,reason)
     }
@@ -483,6 +501,41 @@ impl TargetValidity for NativeSession {
 unsafe impl Send for NativeSession {}
 unsafe impl Sync for NativeSession {}
 impl NativeSession {
+    pub(crate) fn desktop_origin(panel: usize, trigger: u32) -> Option<Self> {
+        if WATCH_FAILED.load(Ordering::Acquire) { return None; }
+        let mut raw = Raw::default();
+        let watch = unsafe { pf_desktop_watch_origin(panel as u64, &mut raw) } as usize;
+        if raw.window == 0 || raw.window as usize == panel || raw.count != 0 {
+            stop_watch(watch, 100, None);
+            return None;
+        }
+        let bound = decode_raw(raw)?;
+        let session = Self { trigger: Some(trigger), watch, bound, returning: AtomicBool::new(false), win_event_timing: None };
+        session.origin_valid().then_some(session)
+    }
+    pub(crate) fn origin_valid(&self) -> bool {
+        let mut raw = Raw::default();
+        self.valid() && unsafe { pf_desktop_origin(&mut raw) } && self.same_identity(&raw)
+            && (raw.normal == 1) == self.bound.normal && (raw.desktop == 1) == self.bound.same_desktop
+    }
+    fn same_identity(&self, raw: &Raw) -> bool {
+        let target = &self.bound.target;
+        raw.window as usize == target.window && raw.focus as usize == target.focus && raw.pid == target.pid &&
+            raw.tid == target.tid && raw.created == target.created
+    }
+    pub(crate) fn qualify_desktop(&mut self, deadline: Instant) -> bool {
+        if self.bound.target.pid == std::process::id() || !self.bound.desktop_origin_candidate() || !self.origin_valid() { return false; }
+        let Some(observed) = sample_mode(deadline,true) else { return false; };
+        let mut identity = observed.target.clone();
+        identity.control.clear();
+        if !observed.desktop_eligible() || identity != self.bound.target || !self.origin_valid()
+            || self.desktop_ime_epoch() != Some(1) { return false; }
+        self.bound = observed;
+        true
+    }
+    pub(crate) fn released(&self, cancel: &Cancellation) -> bool {
+        released_trigger(cancel,self.trigger.unwrap_or(0x56))
+    }
     pub fn capture(panel:usize)->Option<Arc<Self>> {
         Self::capture_with(panel,None,false,None)
     }
@@ -497,7 +550,7 @@ impl NativeSession {
         if !unsafe{pf_watch_valid(watch as _)}{stop_watch(watch,1000,None);return None;}
         let observed=sample(deadline.unwrap_or_else(||Instant::now()+Duration::from_secs(2)));
         if let Some(bound)=observed.filter(|o|o.target.window==raw.window as usize&&o.target.focus==raw.focus as usize&&o.target.created==raw.created&&o.target.pid==raw.pid&&o.target.tid==raw.tid&&(if target_only{o.target_eligible()}else{o.eligible()})&&unsafe{pf_watch_valid(watch as _)}) {
-            Some(Arc::new(Self{watch,bound,returning:AtomicBool::new(false),win_event_timing}))
+            Some(Arc::new(Self{trigger:None,watch,bound,returning:AtomicBool::new(false),win_event_timing}))
         }else{stop_watch(watch,1000,None);None}
     }
     pub fn valid(&self)->bool {unsafe{pf_watch_valid(self.watch as _)}}
@@ -519,7 +572,7 @@ impl NativeSession {
         observation_check_diagnostic(stage,result.is_some());result
     }
     pub(crate) fn observe_target(&self,target:&Target,cancel:&Cancellation)->Option<Observation>{
-        checked_observation(target,&self.bound,||cancel.valid(),||self.valid(),||self.returning(),||sample(cancel.deadline())).0
+        checked_observation(target,&self.bound,||cancel.valid(),||self.valid(),||self.returning(),||sample_mode(cancel.deadline(),self.trigger.is_some())).0
     }
     pub fn restore(&self,target:&Target,cancel:&Cancellation)->bool {
         self.restore_with_timing(target, cancel, None)
@@ -574,7 +627,7 @@ impl NativeSession {
     }
     pub fn ready_to_send(&self,target:&Target,cancel:&Cancellation)->bool {
         let mut raw=Raw::default();
-        cancel.valid()&&self.valid()&&unsafe{pf_target(&mut raw)}&&raw.window as usize==target.window&&raw.focus as usize==target.focus&&raw.pid==target.pid&&raw.tid==target.tid&&raw.created==target.created&&raw.normal==1&&raw.desktop==1&&keys_released()
+        cancel.valid()&&self.valid()&&(if self.trigger.is_some(){unsafe{pf_desktop_target(&mut raw)}}else{unsafe{pf_target(&mut raw)}})&&raw.window as usize==target.window&&raw.focus as usize==target.focus&&raw.pid==target.pid&&raw.tid==target.tid&&raw.created==target.created&&raw.normal==1&&raw.desktop==1&&keys_released(self.trigger.unwrap_or(0x56))
     }
 }
 impl Drop for NativeSession {
@@ -589,16 +642,28 @@ impl Drop for NativeSession {
         }
     }
 }
-fn keys_released()->bool {
+fn keys_released(trigger:u32)->bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    [0x10,0x11,0x12,0x5b,0x5c,0x56,0x0d,0x20,0x01].iter().all(|k|unsafe{GetAsyncKeyState(*k)}>=0)
+    relevant_keys_released(trigger, |key| unsafe { GetAsyncKeyState(key) } < 0)
 }
-pub fn released(cancel:&Cancellation)->bool {
-    let deadline=cancel.deadline().min(Instant::now()+Duration::from_millis(500));
-    while cancel.valid()&&Instant::now()<deadline {
-        if keys_released(){return true;}
-        std::thread::sleep(Duration::from_millis(1));
-    }false
+pub(crate) fn relevant_keys_released(trigger:u32, held:impl Fn(i32)->bool)->bool {
+    [0x10,0x11,0x12,0x5b,0x5c,0x56,trigger as i32,0x0d,0x20,0x01]
+        .into_iter()
+        .chain(0x31..=0x39)
+        .chain(0x61..=0x69)
+        .all(|key| !held(key))
+}
+pub fn released(cancel:&Cancellation)->bool {released_trigger(cancel,0x56)}
+fn released_trigger(cancel:&Cancellation,trigger:u32)->bool {
+    wait_release(cancel, Instant::now, || keys_released(trigger), || std::thread::sleep(Duration::from_millis(1)))
+}
+pub(crate) fn wait_release(cancel:&Cancellation, now:impl Fn()->Instant, released:impl Fn()->bool, pause:impl Fn())->bool {
+    let deadline = cancel.deadline().min(now() + Duration::from_millis(500));
+    while cancel.valid() && now() < deadline {
+        if released() { return true; }
+        pause();
+    }
+    false
 }
 pub fn send()->u32 {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -608,8 +673,101 @@ pub fn send()->u32 {
 }
 #[cfg(test)]mod tests {
     use super::*;
+    #[test]
+    fn product_watch_foreground_change_is_sticky_across_capture_and_dispatch() {
+        // A different foreground arrives before the queued capture is installed.
+        let away = unsafe { pf_policy_step(0,1,3) };
+        let back = unsafe { pf_policy_step(away,1,2) };
+        assert_ne!(away & 4, 0);
+        assert_eq!(back, away);
+        assert_eq!(unsafe { pf_policy_step(back,1,1) }, away);
+    }
+    #[test]
+    fn rebound_trigger_is_required_through_release_and_final_check() {
+        let start = Instant::now();
+        let elapsed = std::cell::Cell::new(0);
+        let cancel = Cancellation::new(start + Duration::from_secs(3));
+        let held = |key| key == i32::from(b'K');
+        let trigger = u32::from(b'K');
+        assert!(!wait_release(&cancel, || start + Duration::from_millis(elapsed.get()),
+            || relevant_keys_released(trigger, held), || elapsed.set(elapsed.get()+1)));
+        assert_eq!(elapsed.get(), 500);
+        assert!(!relevant_keys_released(trigger, held));
+        assert!(!relevant_keys_released(trigger, |key| key == i32::from(b'V')));
+        assert!(relevant_keys_released(u32::from(b'V'), held));
+        for digit in (0x31..=0x39).chain(0x61..=0x69) {
+            assert!(!relevant_keys_released(trigger, |key| key == digit));
+        }
+    }
     #[cfg(feature="test-fixtures")]
     unsafe extern "C" {fn pf_test_ime_from_ranges(active:bool,conversion:bool)->u32;}
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn panel_revision_observed_composition_cycle_revokes_initial_permission() {
+        unsafe extern "C" { fn pf_test_desktop_ime_revocation(kind: u32) -> bool; }
+        for event in [0x8027, 0x8028, 0x8029, 0x8030] {
+            assert!(unsafe { pf_test_desktop_ime_revocation(event) });
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn panel_revision_control_needs_positive_writable_evidence() {
+        unsafe extern "C" { fn pf_test_desktop_writable(kind: i32, value: i32, text: i32) -> bool; }
+        // 0 absent, 1 explicitly writable, 2 explicitly read-only, 3 query failed.
+        for kind in [50004, 50030, 50025] {
+            for value in 0..=3 {
+                for text in 0..=3 {
+                    let writable = (value == 1 || text == 1) && value < 2 && text < 2;
+                    assert_eq!(unsafe { pf_test_desktop_writable(kind, value, text) }, writable);
+                }
+            }
+        }
+        assert!(!unsafe { pf_test_desktop_writable(50000, 1, 1) });
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn review_desktop_ime_requires_two_successful_empty_ranges_for_idle() {
+        unsafe extern "C" { fn pf_test_desktop_ime(active_hr:i32, active:bool, conversion_hr:i32, conversion:bool) -> u32; }
+        for (active_hr, conversion_hr) in [(0,0), (-1,0), (0,-1), (-1,-1), (1,0), (0,1)] {
+            for (active, conversion) in [(false,false), (false,true), (true,false), (true,true)] {
+                let ime = unsafe { pf_test_desktop_ime(active_hr, active, conversion_hr, conversion) };
+                assert_eq!(ime, u32::from(active_hr == 0 && conversion_hr == 0 && !active && !conversion));
+            }
+        }
+    }
+
+    #[cfg(feature="test-fixtures")]
+    #[test]
+    fn review_desktop_control_type_requires_text_input_evidence() {
+        use windows_sys::Win32::UI::Accessibility::*;
+        unsafe extern "C" { fn pf_test_desktop_text_input(kind:i32, native:bool, text:bool, value:bool, edit:bool) -> bool; }
+        let allows = |kind, native, text, value, edit| unsafe { pf_test_desktop_text_input(kind, native, text, value, edit) };
+        for kind in [
+            UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_RadioButtonControlTypeId,
+            UIA_MenuItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_TreeItemControlTypeId,
+            UIA_ListItemControlTypeId, UIA_TabItemControlTypeId, UIA_DataItemControlTypeId,
+            UIA_HeaderItemControlTypeId, UIA_ImageControlTypeId, UIA_ScrollBarControlTypeId,
+            UIA_SliderControlTypeId, UIA_ToolBarControlTypeId, UIA_MenuBarControlTypeId,
+            UIA_TitleBarControlTypeId, UIA_StatusBarControlTypeId, UIA_SplitButtonControlTypeId,
+            UIA_ThumbControlTypeId, UIA_TreeControlTypeId, UIA_ListControlTypeId,
+            UIA_TabControlTypeId, UIA_DataGridControlTypeId, UIA_TableControlTypeId,
+            UIA_MenuControlTypeId,
+        ] {
+            assert!(!allows(kind, true, true, true, true));
+        }
+        for kind in [UIA_EditControlTypeId, UIA_DocumentControlTypeId, UIA_ComboBoxControlTypeId] {
+            assert!(allows(kind, false, false, false, false));
+        }
+        assert!(!allows(UIA_TextControlTypeId, true, true, false, false));
+        assert!(allows(UIA_TextControlTypeId, false, false, true, false));
+        assert!(allows(UIA_TextControlTypeId, false, false, false, true));
+        assert!(!allows(UIA_CustomControlTypeId, false, false, false, false));
+        assert!(allows(UIA_CustomControlTypeId, false, true, false, false));
+        assert!(allows(UIA_CustomControlTypeId, true, false, false, false));
+    }
+
     #[cfg(feature="test-fixtures")]
     fn range_observation(active:bool,conversion:bool)->Observation {
         let raw=Raw{window:1,focus:2,created:3,pid:4,tid:5,normal:1,desktop:1,editable:1,

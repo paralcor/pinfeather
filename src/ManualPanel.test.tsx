@@ -31,6 +31,22 @@ function selectedRows() { return screen.getAllByRole("button", { name: "查看�
 function keyGesture(target: HTMLElement,key:string){target.focus();fireEvent.keyDown(target,{key,code:key===" "?"Space":key});fireEvent.keyUp(target,{key,code:key===" "?"Space":key});}
 const arrowDown = { key: "ArrowDown", code: "ArrowDown" };
 
+it("copies panel originals only after its normal independent activation", async () => {
+  const f = fixture();
+  f.bridge.copyOriginalText = vi.fn(async (request_id: string, clip_id: string) => ({
+    request_id, clip_id, outcome: "copied" as const, reason: null,
+  }));
+  await panel(f);
+  browse();
+  const original = screen.getByRole("button", { name: /^复制原文$/ });
+  fireEvent.click(original, { detail: 1 });
+  expect(f.bridge.copyOriginalText).not.toHaveBeenCalled();
+  keyGesture(original, "Enter");
+  expect(f.bridge.copyOriginalText).toHaveBeenCalledExactlyOnceWith("copy-1", "1");
+  await screen.findByText("原文已复制，可手动粘贴。");
+  expect(f.writes).toHaveLength(0);
+});
+
 describe("quick panel Escape", () => {
   it.each(["search", "heading", "completed composition"])("hides from %s on Escape release", async target => {
     const f = await panel();

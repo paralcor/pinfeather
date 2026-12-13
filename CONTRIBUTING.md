@@ -30,6 +30,7 @@ $pinfeatherRunId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid(
 $pinfeatherTestRun = Join-Path $pinfeatherTestRoot "runs\$pinfeatherRunId"
 New-Item -ItemType Directory -Path $pinfeatherTestRun -Force | Out-Null
 $env:PINFEATHER_TEST_DATA_ROOT = $pinfeatherTestRun
+$env:PINFEATHER_TEST_NODE = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $env:TEMP = Join-Path $pinfeatherTestRun 'npm-temp'
 $env:TMP = $env:TEMP
 New-Item -ItemType Directory -Path $env:TEMP | Out-Null

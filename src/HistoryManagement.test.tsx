@@ -13,6 +13,14 @@ it("failures never claim successful deletion",async()=>{const f=setup();vi.mocke
 it("selection change invalidates an old confirmation",()=>{const control:ManagementControl={available:true,run:vi.fn()};const props={control,ready:true,items:2,favorites:1,historyRevision:"4",selectedFavorited:false,onChanged:vi.fn()};const v=render(<HistoryManagement {...props} selectedId="12"/>);fireEvent.click(screen.getByRole("button",{name:"删除选中条目"}));v.rerender(<HistoryManagement {...props} selectedId="13"/>);v.rerender(<HistoryManagement {...props} selectedId="12"/>);expect(screen.queryByRole("button",{name:"确认删除"})).toBeNull();expect(control.run).not.toHaveBeenCalled();});
 it("duplicate clicks dispatch once while result is pending",()=>{const control:ManagementControl={available:true,run:vi.fn(()=>new Promise<never>(()=>{}))};render(<HistoryManagement control={control} ready items={2} favorites={1} historyRevision="4" selectedFavorited={false} selectedId="12" onChanged={vi.fn()}/>);const button=screen.getByRole("button",{name:"备份历史"});fireEvent.click(button);fireEvent.click(button);expect(control.run).toHaveBeenCalledTimes(1);});
 
+it("discloses library content before backup and retained copies before deleting history", () => {
+  const f = setup();
+  expect(screen.getByText(/备份包含.*集合和模板/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "清空未收藏历史" }));
+  expect(screen.getByRole("group", { name: "删除确认" }).textContent).toContain("集合中的副本");
+  expect(f.control.run).not.toHaveBeenCalled();
+});
+
 it("protects a selected favorite and shows the same notice for a cross-window race", async () => {
   const control: ManagementControl = { available: true, run: vi.fn() };
   const props = { control, ready: true, items: 2, favorites: 1, historyRevision: "4", selectedId: "12", onChanged: vi.fn() };

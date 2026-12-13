@@ -379,6 +379,17 @@ describe("F1-F4 fix boundaries", () => {
 });
 
 describe("7.2 response DTOs", () => {
+  it("accepts history schema 6 and refuses older or unknown host versions", () => {
+    const status = responseDtosFixture.status_cases.find(test => test.id === "st_ok")!.value;
+    const parse = (schema: number) => parseStatusResult({ ...status, versions: { ...status.versions, schema } });
+    expect(parse(6)).toMatchObject({ ok: true, value: { versions: { schema: 6 } } });
+    expect(parse(2).ok).toBe(false);
+    expect(parse(3).ok).toBe(false);
+    expect(parse(4).ok).toBe(false);
+    expect(parse(5).ok).toBe(false);
+    expect(parse(7).ok).toBe(false);
+  });
+
   it("status result fixtures", () => {
     const cases = (responseDtosFixture as { status_cases: Array<Record<string, unknown>> }).status_cases;
     for (const c of cases) {
@@ -517,4 +528,14 @@ it("validates merged copy requests and ordered receipts against shared fixtures"
   for (const { value, valid } of mergedCopyFixture.results) {
     expect(parseCopyMergedTextResult(value, request.value).ok, JSON.stringify(value)).toBe(valid);
   }
+});
+
+it("accepts a paired history label without importing the remote process name", () => {
+  const entry = {
+    id: "12", captured_at_ms: 1000, kind: "text", preview: "hi",
+    format_names: ["CF_UNICODETEXT"], omitted_format_count: 0, payload_bytes: 6,
+    source_process: null, source_confidence: "remote", favorited: false,
+  };
+  expect(parseClipSummary(entry).ok).toBe(true);
+  expect(parseClipSummary({ ...entry, source_process: "private.exe" }).ok).toBe(false);
 });

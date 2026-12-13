@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::clipboard::protocol::{
     check_correlation, encode_request_message, parse_hello_json, parse_worker_message_json,
-    WorkerMessage,
+    TemplateRequest, WorkerMessage,
 };
 use crate::contracts::{ContractError, ContractResult, ErrorCode};
 
@@ -23,6 +23,29 @@ pub const CLEANUP_TIMEOUT: Duration = Duration::from_millis(2000);
 /// reader 最多缓存2帧；测试ACK限4KiB，产品快照限18MiB，hello始终限4KiB。
 const READER_QUEUE_FRAMES: usize = 2;
 const SETTLED_ID_MEMORY: usize = 8;
+
+// The wire deadline is shortened by 1 ms for QPC tick ambiguity. Stop
+// writes earlier to allow for flooring the sample and a final worker check.
+const TEMPLATE_WRITE_MARGIN: Duration = Duration::from_millis(3);
+
+fn template_timeout() -> ContractError {
+    ContractError::new(ErrorCode::Timeout, "template deadline exceeded")
+}
+
+fn template_window(deadline: Instant) -> ContractResult<(u64, Instant)> {
+    // Bracket the counter sample. A scheduling delay can shorten the grant
+    // but can never extend it past the host deadline.
+    let before = Instant::now();
+    let sample = super::capture::template::shared_now_ms().ok_or_else(template_timeout)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let ms = remaining.min(CAPTURE_TIMEOUT).as_millis() as u64;
+    if ms <= TEMPLATE_WRITE_MARGIN.as_millis() as u64 {
+        return Err(template_timeout());
+    }
+    let wire_deadline = sample.checked_add(ms - 1).ok_or_else(template_timeout)?;
+    let write_deadline = before + Duration::from_millis(ms) - TEMPLATE_WRITE_MARGIN;
+    Ok((wire_deadline, write_deadline))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerState {
@@ -326,15 +349,40 @@ impl WorkerSupervisor {
     #[cfg(feature = "test-fixtures")]
     pub fn capture(&mut self, request: &WorkerMessage) -> ContractResult<WorkerMessage> {
         if self.config.snapshot {return Err(ContractError::protocol_error("snapshot worker requires snapshot API"));}
-        match self.exchange(request)? {WorkerReply::Ack(ack)=>Ok(ack),_=>Err(ContractError::protocol_error("expected control ACK"))}
+        match self.exchange(request, None)? {WorkerReply::Ack(ack)=>Ok(ack),_=>Err(ContractError::protocol_error("expected control ACK"))}
     }
 
     pub fn capture_snapshot(&mut self, request: &WorkerMessage) -> ContractResult<super::protocol::ValidatedSnapshot> {
         if !self.config.snapshot {return Err(ContractError::protocol_error("control fixture cannot capture"));}
-        match self.exchange(request)? {WorkerReply::Snapshot(snapshot)=>Ok(snapshot),_=>Err(ContractError::protocol_error("expected snapshot"))}
+        match self.exchange(request, None)? {WorkerReply::Snapshot(snapshot)=>Ok(snapshot),_=>Err(ContractError::protocol_error("expected snapshot"))}
     }
 
-    fn exchange(&mut self, request: &WorkerMessage) -> ContractResult<WorkerReply> {
+    pub(crate) fn capture_template(
+        &mut self,
+        request: &WorkerMessage,
+        expected_sequence: u32,
+        expected_owner: &super::capture::Owner,
+        deadline: Instant,
+    ) -> ContractResult<super::protocol::ValidatedSnapshot> {
+        if !self.config.snapshot {
+            return Err(ContractError::protocol_error(
+                "control fixture cannot capture",
+            ));
+        }
+        // Check maximum encoded width before a spawn. The actual deadline
+        // replaces this placeholder after hello and any necessary rebuild.
+        let template = TemplateRequest::new(request, expected_sequence, expected_owner, u64::MAX)?;
+        match self.exchange(request, Some((template, deadline)))? {
+            WorkerReply::Snapshot(snapshot) => Ok(snapshot),
+            _ => Err(ContractError::protocol_error("expected snapshot")),
+        }
+    }
+
+    fn exchange(
+        &mut self,
+        request: &WorkerMessage,
+        mut template: Option<(TemplateRequest, Instant)>,
+    ) -> ContractResult<WorkerReply> {
         if self.closed || self.is_closing() {
             return Err(ContractError::new(ErrorCode::Busy, "supervisor closed"));
         }
@@ -346,9 +394,14 @@ impl WorkerSupervisor {
         }
 
         // F3：在任何副作用（建 worker/改状态/写管道）之前，用权威规则校验请求。
-        let frame = encode_request_message(request)?;
+        let outer = template.as_ref().map(|(_, deadline)| *deadline);
+        let ordinary = template.is_none();
+        let mut frame = match &template {
+            Some((template, _)) => template.encode()?,
+            None => encode_request_message(request)?,
+        };
 
-        self.ensure_worker()?;
+        self.ensure_worker_until(outer)?;
 
         // 发送前排空迟到帧（有界）；不得吞掉已停止事实。
         let mut stale = self.drain_stale();
@@ -358,19 +411,31 @@ impl WorkerSupervisor {
             self.state = WorkerState::Reaping;
             self.reap();
             self.state = self.state_after_reap();
-            self.ensure_worker()?;
+            self.ensure_worker_until(outer)?;
             stale = self.drain_stale();
         }
         if let Some(status) = stale {
             return Err(self.fail_request(request, stopped_error(status), false));
         }
 
-        let deadline = Instant::now() + CAPTURE_TIMEOUT;
+        let capture_limit = Instant::now() + CAPTURE_TIMEOUT;
+        let deadline = outer.map_or(capture_limit, |limit| limit.min(capture_limit));
+        let write_deadline = if let Some((template, _)) = &mut template {
+            let (wire_deadline, write_limit) = template_window(deadline)?;
+            template.deadline_ms = wire_deadline;
+            frame = template.encode()?;
+            if Instant::now() >= write_limit {
+                return Err(template_timeout());
+            }
+            write_limit
+        } else {
+            deadline
+        };
         self.state = WorkerState::InFlight;
 
         // F3：发送同样受同一 deadline 控制，可取消并回收实际写操作。
-        if let Err(e) = self.write_request_cancellable(&frame, deadline) {
-            let timed_out = e.code == ErrorCode::Timeout;
+        if let Err(e) = self.write_request_cancellable(&frame, write_deadline) {
+            let timed_out = ordinary && e.code == ErrorCode::Timeout;
             return Err(self.fail_request(request, e, timed_out));
         }
 
@@ -380,15 +445,15 @@ impl WorkerSupervisor {
                 return Err(self.fail_request(
                     request,
                     ContractError::new(ErrorCode::Timeout, "capture deadline exceeded"),
-                    true,
+                    ordinary,
                 ));
             }
-            match self.pump_next(deadline - now) {
+            match self.pump_until(deadline) {
                 None => {
                     return Err(self.fail_request(
                         request,
                         ContractError::new(ErrorCode::Timeout, "capture deadline exceeded"),
-                        true,
+                        ordinary,
                     ));
                 }
                 Some(PumpEvent::Stopped(status)) => {
@@ -404,8 +469,15 @@ impl WorkerSupervisor {
                     if let Some(delay) = self.test_processing_delay {
                         std::thread::sleep(delay);
                     }
-                    match self.evaluate_frame(request, &bytes) {
+                    match self.evaluate_frame(request, &bytes, deadline) {
                         FrameOutcome::Accepted(ack) => {
+                            if let (Some((template, _)), WorkerReply::Snapshot(snapshot)) =
+                                (&template, &ack)
+                            {
+                                if let Err(err) = template.check_reply(snapshot) {
+                                    return Err(self.fail_request(request, err, false));
+                                }
+                            }
                             if let Some(err) = self.reader_status().flatten() {
                                 return Err(self.fail_request(request, err, false));
                             }
@@ -417,7 +489,7 @@ impl WorkerSupervisor {
                                         ErrorCode::Timeout,
                                         "capture deadline exceeded",
                                     ),
-                                    true,
+                                    ordinary,
                                 ));
                             }
                             self.state = WorkerState::Ready;
@@ -426,7 +498,12 @@ impl WorkerSupervisor {
                                 self.reap();
                                 self.state=self.state_after_reap();
                             }
-                            if matches!(&ack,WorkerReply::Ack(_)) || matches!(&ack,WorkerReply::Snapshot(s) if s.response.result==super::capture::CaptureResult::Captured) {
+                            // A template preview neither trips nor clears the ordinary capture pause.
+                            if ordinary
+                                && (matches!(&ack, WorkerReply::Ack(_))
+                                    || matches!(&ack, WorkerReply::Snapshot(s)
+                                    if s.response.result == super::capture::CaptureResult::Captured))
+                            {
                                 self.consecutive_timeouts = 0;
                             }
                             self.settle_id(&request.capture_id);
@@ -434,7 +511,8 @@ impl WorkerSupervisor {
                         }
                         FrameOutcome::DiscardedLate => continue,
                         FrameOutcome::Failed(err) => {
-                            return Err(self.fail_request(request, err, false));
+                            let timed_out = ordinary && err.code == ErrorCode::Timeout;
+                            return Err(self.fail_request(request, err, timed_out));
                         }
                     }
                 }
@@ -472,8 +550,7 @@ impl WorkerSupervisor {
         wp.reader_status.clone()
     }
 
-    fn pump_next(&mut self, timeout: Duration) -> Option<PumpEvent> {
-        let deadline=Instant::now()+timeout;
+    fn pump_until(&mut self, deadline: Instant) -> Option<PumpEvent> {
         loop {
         if self.is_closing(){return Some(PumpEvent::Stopped(Some(ContractError::new(ErrorCode::Busy,"capture closing"))));}
         if let Some(err) = self.reader_status().flatten() {
@@ -497,6 +574,11 @@ impl WorkerSupervisor {
     }
 
     fn write_request_cancellable(&mut self, frame: &[u8], deadline: Instant) -> ContractResult<()> {
+        #[cfg(all(test, feature = "test-fixtures"))]
+        if let Some(effects) = &self.config.mock_spawn {
+            effects.writes.lock().unwrap().push(frame.to_vec());
+            return Ok(());
+        }
         let handle = match self.worker.as_ref() {
             Some(wp) => wp.stdin_write.as_raw_handle(),
             None => return Err(ContractError::protocol_error("worker unavailable")),
@@ -512,7 +594,7 @@ impl WorkerSupervisor {
         result
     }
 
-    fn evaluate_frame(&mut self, request: &WorkerMessage, bytes: &[u8]) -> FrameOutcome {
+    fn evaluate_frame(&mut self, request: &WorkerMessage, bytes: &[u8], deadline: Instant) -> FrameOutcome {
         if self.is_closing(){return FrameOutcome::Failed(ContractError::new(ErrorCode::Busy,"capture closing"));}
         let body = match std::str::from_utf8(bytes) {
             Ok(body) => body,
@@ -521,7 +603,7 @@ impl WorkerSupervisor {
             }
         };
         let reply = if self.config.snapshot {
-            match super::protocol::parse_snapshot(bytes) {Ok(s)=>WorkerReply::Snapshot(s),Err(e)=>return FrameOutcome::Failed(e)}
+            match super::protocol::parse_snapshot(bytes, deadline) {Ok(s)=>WorkerReply::Snapshot(s),Err(e)=>return FrameOutcome::Failed(e)}
         } else {
             match parse_worker_message_json(body) {Ok(m)=>WorkerReply::Ack(m),Err(e)=>return FrameOutcome::Failed(e)}
         };
@@ -602,7 +684,15 @@ impl WorkerSupervisor {
         }
     }
 
+    #[cfg(feature = "test-fixtures")]
     fn ensure_worker(&mut self) -> ContractResult<()> {
+        self.ensure_worker_until(None)
+    }
+
+    fn ensure_worker_until(&mut self, outer: Option<Instant>) -> ContractResult<()> {
+        if outer.is_some_and(|limit| limit.saturating_duration_since(Instant::now()) <= TEMPLATE_WRITE_MARGIN) {
+            return Err(template_timeout());
+        }
         if self.closed || self.is_closing() || self.state == WorkerState::FailedPaused || self.config.cleanup_pending() {
             self.state = WorkerState::FailedPaused;
             return Err(ContractError::new(ErrorCode::Busy, "supervisor paused"));
@@ -616,7 +706,8 @@ impl WorkerSupervisor {
         }
         self.state = WorkerState::Starting;
         // 握手截止从创建前起算：包含创建、Job 绑定与 hello 读取。
-        let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let hello_limit = Instant::now() + HANDSHAKE_TIMEOUT;
+        let handshake_deadline = outer.map_or(hello_limit, |limit| limit.min(hello_limit));
         match win::spawn_worker(&self.config) {
             Ok(process) => {
                 self.spawn_count += 1;
@@ -644,7 +735,7 @@ impl WorkerSupervisor {
                     "handshake deadline exceeded",
                 )));
             }
-            match self.pump_next(handshake_deadline - now) {
+            match self.pump_until(handshake_deadline) {
                 None => {
                     return Err(self.fail_handshake(ContractError::new(
                         ErrorCode::Timeout,
@@ -838,6 +929,7 @@ mod r3_spawn_tests {
         reader_done: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
         borrowing: std::sync::atomic::AtomicBool,
         hello_frame:std::sync::atomic::AtomicBool,
+        pub writes: Mutex<Vec<Vec<u8>>>,
         held_frames:Mutex<Vec<std::sync::mpsc::Sender<Vec<u8>>>>,
     }
     pub(super) struct MockHandle {
@@ -853,6 +945,7 @@ mod r3_spawn_tests {
                 spawns: AtomicUsize::new(0), pending: AtomicUsize::new(0), retained: Mutex::new(vec![]),
                 terminations: Mutex::new(vec![]), budgets: Mutex::new(vec![]), released: Mutex::new(vec![]),
                 io_fail_at: AtomicUsize::new(if io_starts { usize::MAX } else { 1 }), io_attempts: AtomicUsize::new(0),
+                writes: Mutex::new(vec![]),
                 reader_gate: Mutex::new(None), reader_entered: Mutex::new(None), reader_started: Mutex::new(None),
                 reader_done: Mutex::new(None), borrowing: std::sync::atomic::AtomicBool::new(false),hello_frame:std::sync::atomic::AtomicBool::new(true),held_frames:Mutex::new(vec![]) })
         }
@@ -901,6 +994,109 @@ mod r3_spawn_tests {
         }
     }
 
+    fn template_input() -> (WorkerMessage, crate::clipboard::capture::Owner) {
+        let request = WorkerMessage {
+            version: 1,
+            capture_id: "deadline".into(),
+            policy_epoch: 7,
+        };
+        let source = crate::clipboard::capture::Owner {
+            hwnd: Some("11".into()),
+            pid: Some(22),
+            process: Some(r"C:\Tools\copy.exe".into()),
+        };
+        (request, source)
+    }
+
+    #[test]
+    fn template_deadline_before_start_or_write_has_no_side_effects() {
+        let (request, source) = template_input();
+        for warm in [false, true] {
+            let effects = Effects::new(true, true, true, &[0, 0]);
+            let mut owner = effects.supervisor();
+            let (_tx, frames) = std::sync::mpsc::channel();
+            if warm {
+                owner.ensure_worker().unwrap();
+                owner.worker.as_mut().unwrap().frames = frames;
+            }
+            for left in [Duration::ZERO, Duration::from_micros(500)] {
+                let err = owner
+                    .capture_template(&request, 9, &source, Instant::now() + left)
+                    .unwrap_err();
+                assert!(effects.writes.lock().unwrap().is_empty());
+                assert_eq!(effects.spawns.load(Ordering::SeqCst), usize::from(warm));
+                assert_eq!(err.code, ErrorCode::Timeout);
+                assert_eq!(owner.consecutive_timeouts, 0);
+                assert!(owner.settled_ids.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn template_deadline_never_extends_the_normal_capture_window() {
+        let start = Instant::now();
+        let (wire, write) = template_window(start + HANDSHAKE_TIMEOUT).unwrap();
+        let now = crate::clipboard::capture::template::shared_now_ms().unwrap();
+        assert!(wire <= now + crate::clipboard::capture::DEADLINE_MS);
+        assert!(write <= Instant::now() + CAPTURE_TIMEOUT - TEMPLATE_WRITE_MARGIN);
+        assert!(template_window(start).is_err());
+    }
+
+    #[test]
+    fn template_deadline_caps_cold_and_replacement_handshake() {
+        let (request, source) = template_input();
+        for replacing in [false, true] {
+            let effects = Effects::new(true, true, true, &[0, 0]);
+            let mut owner = effects.supervisor();
+            // The synthetic channel disconnects after hello and forces one rebuild.
+            if replacing {
+                owner.ensure_worker().unwrap();
+            }
+            effects.hello_frame.store(false, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let err = owner
+                .capture_template(&request, 9, &source, deadline)
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Timeout);
+            assert!(Instant::now() < deadline + Duration::from_millis(500));
+            assert!(effects.writes.lock().unwrap().is_empty());
+            assert_eq!(
+                effects.spawns.load(Ordering::SeqCst),
+                1 + usize::from(replacing)
+            );
+            assert_eq!(owner.consecutive_timeouts, 0);
+            assert_eq!(owner.state(), WorkerState::Ready);
+        }
+    }
+
+    #[test]
+    fn template_deadline_caps_reply_without_pausing_ordinary_capture() {
+        let (request, source) = template_input();
+        let effects = Effects::new(true, true, true, &[0, 0]);
+        let mut owner = effects.supervisor();
+        owner.ensure_worker().unwrap();
+        owner.consecutive_timeouts = 1;
+        let (_tx, frames) = std::sync::mpsc::channel();
+        owner.worker.as_mut().unwrap().frames = frames;
+        use crate::clipboard::{capture::template::shared_now_ms, protocol::split_request_frame};
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let started_ms = shared_now_ms().unwrap();
+        let err = owner
+            .capture_template(&request, 9, &source, deadline)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        let writes = effects.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        let frame = std::str::from_utf8(split_request_frame(&writes[0]).unwrap()).unwrap();
+        let grant = TemplateRequest::parse(frame).unwrap();
+        assert!((started_ms..started_ms + 100).contains(&grant.deadline_ms));
+        assert!(grant.deadline_ms <= shared_now_ms().unwrap());
+        assert_eq!(owner.consecutive_timeouts, 1);
+        assert_eq!(owner.state(), WorkerState::Ready);
+        assert!(Instant::now() < deadline + Duration::from_millis(500));
+        owner.ensure_worker().unwrap();
+    }
+
     #[test]
     fn m2_cancellation_during_read_wait_rejects_late_frame_and_new_spawn(){
         let effects=Effects::new(true,true,true,&[0]);let mut owner=effects.supervisor();owner.ensure_worker().unwrap();
@@ -908,11 +1104,11 @@ mod r3_spawn_tests {
         let(frame_tx,frames)=std::sync::mpsc::channel();let(_status_tx,status)=std::sync::mpsc::channel();
         owner.worker.as_mut().unwrap().frames=frames;owner.worker.as_mut().unwrap().status=status;
         let(tx,rx)=std::sync::mpsc::sync_channel(0);owner.test_wait_started=Some(tx);
-        let thread=std::thread::spawn(move||{let event=owner.pump_next(Duration::from_secs(30));assert!(matches!(event,Some(PumpEvent::Stopped(Some(ref e))) if e.code==ErrorCode::Busy));owner});
+        let thread=std::thread::spawn(move||{let event=owner.pump_until(Instant::now()+Duration::from_secs(30));assert!(matches!(event,Some(PumpEvent::Stopped(Some(ref e))) if e.code==ErrorCode::Busy));owner});
         rx.recv_timeout(Duration::from_secs(1)).unwrap();let deadline=Instant::now()+Duration::from_millis(200);control.publish(deadline);
         let mut owner=thread.join().unwrap();let request=WorkerMessage{version:1,capture_id:"m2-late".into(),policy_epoch:0};
         let late=serde_json::to_vec(&serde_json::json!({"version":1,"capture_id":"m2-late","policy_epoch":0})).unwrap();let _=frame_tx.send(late.clone());
-        assert!(matches!(owner.evaluate_frame(&request,&late),FrameOutcome::Failed(e) if e.code==ErrorCode::Busy));
+        assert!(matches!(owner.evaluate_frame(&request,&late,Instant::now()+CAPTURE_TIMEOUT),FrameOutcome::Failed(e) if e.code==ErrorCode::Busy));
         assert_eq!(owner.capture_snapshot(&request).unwrap_err().code,ErrorCode::Busy);
         assert_eq!(effects.spawns.load(Ordering::SeqCst),1);owner.close_until(deadline).unwrap();effects.assert_released_once();
     }

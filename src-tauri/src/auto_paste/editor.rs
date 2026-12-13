@@ -63,8 +63,40 @@ impl Coordinator {
         if state.uncertain_editor_receipt.is_some() || !matches!(state.target, Some(BoundTarget::Editor)) {
             return None;
         }
-        let (cancel, id) = self.begin_attempt(&mut state, session, request, clip)?;
+        let (cancel, id) = self.begin_attempt(&mut state, session, request, clip, false)?;
         Some(EditorOperation { id, session: session.into(), clip: clip.into(), cancel, admitted: state.snapshot.clone() })
+    }
+
+    pub(crate) fn run_native_editor(
+        &self,
+        operation: EditorOperation,
+        editor: &dyn EditorTarget,
+        read: impl FnOnce(&str, &Arc<Cancellation>) -> Option<String>,
+        hide: impl FnOnce(&Arc<Cancellation>) -> bool,
+        list_ports: Option<&dyn super::Ports>,
+    ) -> Snapshot {
+        // Only a known payload mismatch before hiding or dispatch permits a
+        // separate Enter copy. No fallback on read failure or unknown replies.
+        let baseline = list_ports.and_then(|ports| ports.sequence());
+        let text = catch_unwind(AssertUnwindSafe(|| {
+            if !operation.cancel.valid() { return None; }
+            read(&operation.clip, &operation.cancel)
+        })).ok().flatten();
+        if text.as_deref().is_some_and(|text| !native::valid_payload(text)) && operation.cancel.valid() {
+            // Retire only this operation's editor route. A later independent
+            // Enter may copy while the panel is still ready; never redispatch.
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.snapshot.operation_id == operation.admitted.operation_id
+                    && matches!(state.target, Some(BoundTarget::Editor)) {
+                    state.target = Some(BoundTarget::Copy);
+                }
+            }
+            if let Some(ports) = list_ports {
+                return self.editor_list_copy(operation.cancel, operation.admitted, baseline, ports);
+            }
+        }
+        self.run_editor(operation, editor, |_, _| text.filter(|text| native::valid_payload(text)), hide)
     }
 
     pub(crate) fn run_editor(
@@ -97,7 +129,11 @@ impl Coordinator {
         })).unwrap_or(if dispatched { EditorResult::Unknown } else { EditorResult::Refused });
 
         admitted.phase = "terminal".into();
-        admitted.editor_result = Some(result);
+        if !dispatched && cancel.cleaning_failed() {
+            admitted.reason = Some("cleaning_failed".into());
+        } else {
+            admitted.editor_result = Some(result);
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let current = state.snapshot.operation_id.as_deref() == Some(id.as_str());
         let lock_editor = result == EditorResult::Unknown && state.uncertain_editor_receipt.is_none();
@@ -112,6 +148,7 @@ impl Coordinator {
             state.bump();
         }
         admitted.revision = state.snapshot.revision.clone();
+        if current || lock_editor { state.last_terminal = Some(admitted.clone()); }
         if lock_editor {
             state.uncertain_editor_receipt = Some(admitted.clone());
         }

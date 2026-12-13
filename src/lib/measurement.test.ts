@@ -1,8 +1,17 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import fixture from "../../tests/fixtures/contracts/measurement.json";
-import { interactiveInput, measurementEnabled, parseIdentity, parseReceipt } from "./measurement";
+import { appendSearchSample, interactiveInput, measurementEnabled, parseIdentity, parseReceipt, searchTimingsTsv, type SearchSample } from "./measurement";
 afterEach(() => { document.body.replaceChildren(); vi.restoreAllMocks(); delete (globalThis as Record<string, unknown>).__PINFEATHER_MEASUREMENT__; });
+it("retains only the latest 256 timing rows in chronological order", () => {
+  let rows: SearchSample[] = [];
+  for (let ms = 0; ms < 260; ms++) rows = appendSearchSample(rows, [50, 0, ms, 0, ms + 50]);
+  const lines = searchTimingsTsv(rows).split("\n");
+  expect(lines).toHaveLength(257);
+  expect(lines[1]).toBe("50\t0\t4\t0\t54");
+  expect(lines.at(-1)).toBe("50\t0\t259\t0\t309");
+});
+
 it("shares strict schema1 identities and receipts with Rust", () => {
   expect(parseIdentity(fixture.identity)).toEqual(fixture.identity);
   expect(parseReceipt(fixture.receipt)).toEqual(fixture.receipt);

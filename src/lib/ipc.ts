@@ -39,7 +39,8 @@ export type ErrorCode =
   | "injection_failed"
   | "timeout"
   | "protocol_error"
-  | "cleanup_failed";
+  | "cleanup_failed"
+  | "cleaning_failed";
 
 export const ERROR_CODES: readonly ErrorCode[] = [
   "invalid_input",
@@ -56,6 +57,7 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   "timeout",
   "protocol_error",
   "cleanup_failed",
+  "cleaning_failed",
 ];
 
 const RETRYABLE: ReadonlySet<ErrorCode> = new Set(["busy", "timeout", "storage_unavailable"]);
@@ -448,6 +450,11 @@ export function parsePngPreviewResult(value: unknown, request: CopyClipTextReque
   const bad = rejectUnknownFields(value, ["request_id", "clip_id", "source_width", "source_height", "width", "height", "rgba_base64"]);
   if (bad) return err(bad);
   if (value.request_id !== request.request_id || value.clip_id !== request.clip_id) return err(invalid("PNG preview correlation mismatch"));
+  return parseThumbnail(value);
+}
+
+export function parseThumbnail(value: unknown): ContractResult<PngPreview> {
+  if (!isPlainObject(value)) return err(invalid("PNG preview must be an object"));
   const { source_width: sourceWidth, source_height: sourceHeight, width, height, rgba_base64: encoded } = value;
   const dimension = (size: unknown, max: number): size is number =>
     typeof size === "number" && Number.isInteger(size) && size >= 1 && size <= max;
@@ -699,7 +706,7 @@ export function parseDismissPanelRequest(value: unknown): ContractResult<string>
 }
 
 export type ClipKind = "text" | "link" | "png";
-export type SourceConfidence = "owner" | "unknown";
+export type SourceConfidence = "owner" | "unknown" | "remote";
 export type StatusState = "startup" | "listening" | "paused" | "overloaded" | "failed" | "stopping";
 export type ClipboardState = "not_written" | "written" | "failed" | "replaced";
 export type InputState = "not_sent" | "sent" | "cancelled" | "failed";
@@ -715,7 +722,7 @@ export function parseClipKind(value: unknown): ContractResult<ClipKind> {
 }
 
 export function parseSourceConfidence(value: unknown): ContractResult<SourceConfidence> {
-  return parseEnum(value, ["owner", "unknown"], "unknown source_confidence") as ContractResult<SourceConfidence>;
+  return parseEnum(value, ["owner", "unknown", "remote"], "unknown source_confidence") as ContractResult<SourceConfidence>;
 }
 
 export function parseStatusState(value: unknown): ContractResult<StatusState> {
@@ -799,6 +806,7 @@ export function parseClipSummary(value: unknown): ContractResult<ClipSummary> {
   }
   const confidence = parseSourceConfidence(value.source_confidence);
   if (!confidence.ok) return confidence;
+  if (confidence.value === "remote" && sp !== null) return err(invalid("remote item has a process"));
   if (typeof value.favorited !== "boolean") return err(invalid("favorited must be a boolean"));
   return ok({
     favorited: value.favorited,
@@ -1172,7 +1180,7 @@ export function parseStatusResult(value: unknown): ContractResult<StatusResult> 
     const c = app.charCodeAt(i);
     if (c < 0x21 || c > 0x7e) return err(invalid("app version invalid"));
   }
-  if (value.versions.schema !== 2) return err(invalid("schema version mismatch"));
+  if (value.versions.schema !== 6) return err(invalid("schema version mismatch"));
   if (value.versions.worker_protocol !== WORKER_PROTOCOL_VERSION) {
     return err(invalid("worker protocol version mismatch"));
   }
@@ -1197,7 +1205,7 @@ export function parseStatusResult(value: unknown): ContractResult<StatusResult> 
     queue: { items: qItems.value, bytes: qBytes.value },
     history: { items: hItems.value, payload_bytes: hBytes.value, favorites: favorites.value, revision: historyRevision.value },
     data_dir: dataDir.value,
-    versions: { app, schema: 2, worker_protocol: WORKER_PROTOCOL_VERSION },
+    versions: { app, schema: value.versions.schema, worker_protocol: WORKER_PROTOCOL_VERSION },
     last_paste: lastPaste,
   });
 }

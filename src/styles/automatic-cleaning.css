@@ -1,0 +1,44 @@
+.automatic-cleaning .cleaning-rules {
+  display: grid;
+  gap: var(--gap);
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.automatic-cleaning .cleaning-rules:empty { display: none; }
+.automatic-cleaning fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: var(--gap);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.automatic-cleaning legend { padding-inline: 4px; }
+.automatic-cleaning .cleaning-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: var(--gap);
+  margin-block-end: var(--gap);
+}
+.automatic-cleaning label { display: grid; gap: 4px; align-content: start; }
+.automatic-cleaning .cleaning-checkbox { display: flex; align-items: center; gap: var(--gap); }
+.automatic-cleaning :is(input:not([type="checkbox"]), select, textarea) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 6px;
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.automatic-cleaning .cleaning-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--gap);
+}
+.automatic-cleaning input[type="checkbox"] { flex: none; }
+.automatic-cleaning summary { width: fit-content; cursor: pointer; }
+.automatic-cleaning details[open] summary { margin-bottom: var(--gap); }
+.automatic-cleaning textarea { resize: vertical; }
+.automatic-cleaning .preview-body { max-height: 220px; }
