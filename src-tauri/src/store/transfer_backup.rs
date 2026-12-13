@@ -27,11 +27,10 @@ fn pin_output_directory(path: &Path) -> ContractResult<std::fs::File> {
     Ok(directory)
 }
 
-pub(super) fn copy_snapshot(source: &Connection, path: &Path) -> ContractResult<()> {
+pub(super) fn copy_snapshot(source: &Connection, path: &Path, file: &std::fs::File) -> ContractResult<()> {
     #[cfg(windows)]
     let _parent = pin_output_directory(path)?;
-    let file = create(path)?;
-    copy_rows(source, path, &file, &|| Ok(()))
+    copy_rows(source, path, file, &|| Ok(()))
 }
 
 #[cfg(not(windows))]
@@ -42,25 +41,25 @@ pub(super) fn backup(
 }
 
 #[cfg(windows)]
-pub(super) fn backup(
-    source: &Connection, path: &Path, checkpoint: &dyn Fn() -> ContractResult<()>,
-) -> ContractResult<()> {
+mod publication {
+    use super::{unavailable, ContractResult, Path};
+    use super::super::{ContractError, ErrorCode};
     use std::{fs::File, mem::{offset_of, size_of}, os::windows::{
-        ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle,
+        ffi::OsStrExt, io::AsRawHandle,
     }};
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, FileIdInfo, FileRenameInfo, GetFileInformationByHandle,
+        FileIdInfo, FileRenameInfo, GetFileInformationByHandle,
         GetFileInformationByHandleEx, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ID_INFO, FILE_RENAME_INFO,
     };
 
-    fn pending() -> super::ContractError {
-        super::ContractError::new(super::ErrorCode::StorageUnavailable,
+    pub(super) fn pending() -> ContractError {
+        ContractError::new(ErrorCode::StorageUnavailable,
             "backup incomplete; check the backup directory for a .pending file")
     }
 
-    fn identity(file: &File) -> ContractResult<(u64, [u8; 16])> {
+    pub(super) fn identity(file: &File) -> ContractResult<(u64, [u8; 16])> {
         let mut id = FILE_ID_INFO::default();
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
@@ -73,7 +72,7 @@ pub(super) fn backup(
         Ok((id.VolumeSerialNumber, id.FileId.Identifier))
     }
 
-    fn publish(file: &File, target: &Path) -> ContractResult<()> {
+    pub(super) fn publish(file: &File, target: &Path) -> ContractResult<()> {
         let name: Vec<u16> = target.as_os_str().encode_wide().collect();
         if !target.is_absolute() || name.len() > 32767 { return Err(unavailable()); }
         // Native alignment and room for the variable-length FileName. A zero
@@ -91,6 +90,60 @@ pub(super) fn backup(
         if ok == 0 { return Err(unavailable()); }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+pub(super) fn publish_restored(
+    staged: &Path, target: &Path, lease: std::fs::File, before_publish: impl FnOnce(),
+) -> ContractResult<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    };
+    let id = |file: &std::fs::File| publication::identity(file).map_err(|_| unavailable());
+    let original = id(&lease)?;
+    let freeze = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(staged).map_err(|_| unavailable())?;
+    if id(&freeze)? != original || super::preflight(staged)? != SchemaState::Current {
+        return Err(unavailable());
+    }
+    // SQLite cannot share a DELETE handle. Overlap read guards across
+    // that transition, then publish by handle only if the file ID matches.
+    let guard = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(staged).map_err(|_| unavailable())?;
+    drop(freeze);
+    drop(lease);
+    before_publish();
+    let exclusive = OpenOptions::new().access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(staged).map_err(|_| unavailable())?;
+    if id(&exclusive)? != original { return Err(unavailable()); }
+    drop(guard);
+    ensure_no_leftover_sidecars(staged)?;
+    ensure_no_leftover_sidecars(target)?;
+    publication::publish(&exclusive, target)
+}
+
+#[cfg(windows)]
+pub(super) fn restore_lease(path: &Path) -> ContractResult<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).map_err(|_| unavailable())
+}
+
+#[cfg(windows)]
+pub(super) fn backup(
+    source: &Connection, path: &Path, checkpoint: &dyn Fn() -> ContractResult<()>,
+) -> ContractResult<()> {
+    use publication::{identity, pending, publish};
+    use std::{mem::size_of, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    };
 
     let _parent = pin_output_directory(path)?;
     let stage = path.with_file_name(format!("history-{}.pending", uuid::Uuid::new_v4()));
@@ -138,7 +191,7 @@ pub(super) fn backup(
     result
 }
 
-fn create(path: &Path) -> ContractResult<std::fs::File> {
+pub(super) fn create(path: &Path) -> ContractResult<std::fs::File> {
     ensure_no_leftover_sidecars(path)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);

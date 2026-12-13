@@ -584,11 +584,34 @@ fn restore_publication_does_not_replace_a_concurrently_created_file() {
     std::fs::create_dir(&dir).unwrap();
     let staged = dir.join("restoring.sqlite3");
     let target = dir.join("history.sqlite3");
-    std::fs::write(&staged, b"staged").unwrap();
+    drop(Store::open(&staged).unwrap());
+    let bytes = std::fs::read(&staged).unwrap();
     std::fs::write(&target, b"concurrent").unwrap();
-    assert!(publish_restored(&staged, &target).is_err());
+    let lease = transfer_backup::restore_lease(&staged).unwrap();
+    assert!(transfer_backup::publish_restored(&staged, &target, lease, || {}).is_err());
     assert_eq!(std::fs::read(target).unwrap(), b"concurrent");
-    assert_eq!(std::fs::read(staged).unwrap(), b"staged");
+    assert_eq!(std::fs::read(staged).unwrap(), bytes);
+}
+
+#[test]
+#[cfg(windows)]
+fn restore_publication_refuses_a_substituted_database_after_validation() {
+    let dir = std::env::temp_dir().join(format!("restore-swap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let staged = dir.join("restoring.sqlite3");
+    let saved = dir.join("validated.sqlite3");
+    let target = dir.join("history.sqlite3");
+    drop(Store::open(&staged).unwrap());
+    let bytes = std::fs::read(&staged).unwrap();
+    let lease = transfer_backup::restore_lease(&staged).unwrap();
+    let result = transfer_backup::publish_restored(&staged, &target, lease, || {
+        std::fs::rename(&staged, &saved).unwrap();
+        std::fs::write(&staged, b"replacement").unwrap();
+    });
+    assert!(result.is_err());
+    assert!(!target.exists());
+    assert_eq!(std::fs::read(saved).unwrap(), bytes);
+    assert_eq!(std::fs::read(staged).unwrap(), b"replacement");
 }
 
 #[test]

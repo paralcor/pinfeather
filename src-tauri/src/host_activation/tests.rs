@@ -252,6 +252,36 @@ fn client_propagates_visible_unfocused_as_failure() {
 }
 
 #[test]
+fn restore_pins_new_directory_and_parent_until_publication() {
+    let parent = test_root();
+    let dest = parent.join("restore");
+    let leases = profile::create_restore_directory(&dest).unwrap();
+    assert!(fs::rename(&dest, parent.join("other")).is_err());
+    assert!(fs::rename(&parent, parent.with_extension("moved")).is_err());
+    drop(leases);
+    fs::rename(&dest, parent.join("other")).unwrap();
+    fs::rename(&parent, parent.with_extension("moved")).unwrap();
+}
+
+#[test]
+fn restore_accepts_preview_separators_but_not_parent_traversal() {
+    use crate::store::Store;
+    let root = test_root();
+    let source = root.join("source.sqlite3");
+    drop(Store::open(&source).unwrap());
+    let bytes = fs::read(&source).unwrap();
+    let original = root.join("new");
+    assert!(Store::restore_to_new_directory(&source, &root.join(r"missing\..\new")).is_err());
+    assert!(!original.exists());
+    let forward = original.to_str().unwrap().replace('\\', "/");
+    Store::restore_to_new_directory(&source, Path::new(&forward)).unwrap();
+    assert!(original.join("history.sqlite3").is_file());
+    Store::restore_to_new_directory(&source, &root.join("second\\")).unwrap();
+    assert!(root.join("second").join("history.sqlite3").is_file());
+    assert_eq!(fs::read(source).unwrap(), bytes);
+}
+
+#[test]
 fn restore_refuses_a_junction_above_the_destination_before_writing() {
     use crate::store::Store;
     let root = test_root();

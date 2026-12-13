@@ -574,32 +574,6 @@ fn initialize_controlled(
     tx.commit().map_err(sql_error)
 }
 
-#[cfg(windows)]
-fn publish_restored(staged: &Path, target: &Path) -> ContractResult<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
-    let source: Vec<u16> = staged.as_os_str().encode_wide().chain([0]).collect();
-    let destination: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
-    // Both paths live in the same new directory. Omit REPLACE_EXISTING so a
-    // competing creator can never lose its file between validation and rename.
-    if unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        return Err(unavailable());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn publish_restored(_staged: &Path, _target: &Path) -> ContractResult<()> {
-    Err(unavailable())
-}
-
 fn validate_snapshot(snapshot: &Snapshot) -> ContractResult<(Option<String>, i64)> {
     let invalid = || ContractError::invalid_input("invalid history snapshot");
     if !valid_metadata(&snapshot.capture_id, snapshot.captured_at_ms, snapshot.source_process.as_deref(),
@@ -989,9 +963,14 @@ impl Store {
     /// Offline restore only: refuse unknown input before creating the destination.
     /// Keep a Windows read lease throughout validation/copy so the backup cannot change.
     pub fn restore_to_new_directory(source: &Path, directory: &Path) -> ContractResult<()> {
-        if !source.is_absolute() || !directory.is_absolute() {
+        if !source.is_absolute() || !directory.is_absolute()
+            || directory.components().any(|part| part == std::path::Component::ParentDir)
+        {
             return Err(ContractError::invalid_input("restore requires a new absolute directory"));
         }
+        #[cfg(windows)]
+        let directory = crate::config::normalize_data_dir(directory.to_str().ok_or_else(unavailable)?)
+            .map_err(|_| ContractError::invalid_input("invalid restore directory"))?;
         #[cfg(windows)]
         let _lease = { use std::os::windows::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).share_mode(1).open(source).map_err(|_|unavailable())? };
         ensure_no_leftover_sidecars(source)?;
@@ -1006,17 +985,20 @@ impl Store {
         let source_state = check_database_for(&conn, true, &|| Ok(()), None)?;
         if source_state == SchemaState::Empty { return Err(unavailable()); }
         #[cfg(windows)]
-        let _destination = crate::host_activation::profile::create_restore_directory(directory)
+        let _destination = crate::host_activation::profile::create_restore_directory(&directory)
             .map_err(|_| unavailable())?;
         #[cfg(not(windows))]
         std::fs::create_dir(directory).map_err(|_|unavailable())?;
         // Never expose a runnable history file with the source's automation
         // still armed, even if migration or validation is interrupted.
         let staged = directory.join("restoring.sqlite3");
+        let created = transfer_backup::create(&staged)?;
+        #[cfg(windows)]
+        let lease = transfer_backup::restore_lease(&staged)?;
         if source_state == SchemaState::Current {
             // Also sanitize an offline restore of a live database, not only
             // backups produced by this version.
-            transfer_backup::copy_snapshot(&conn, &staged)?;
+            transfer_backup::copy_snapshot(&conn, &staged, &created)?;
         } else {
             conn.execute("VACUUM INTO ?1", [staged.to_str().ok_or_else(unavailable)?])
                 .map_err(sql_error)?;
@@ -1035,13 +1017,14 @@ impl Store {
             return Err(unavailable());
         }
         restored.close().map_err(|(_, error)| sql_error(error))?;
+        created.sync_all().map_err(|_| unavailable())?;
+        drop(created);
         ensure_no_leftover_sidecars(&staged)?;
-        if preflight(&staged)? != SchemaState::Current {
-            return Err(unavailable());
-        }
         let target = directory.join("history.sqlite3");
-        ensure_no_leftover_sidecars(&target)?;
-        publish_restored(&staged, &target)
+        #[cfg(windows)]
+        return transfer_backup::publish_restored(&staged, &target, lease, || {});
+        #[cfg(not(windows))]
+        Err(unavailable())
     }
 
     pub fn delete(&mut self, clip_id: i64) -> ContractResult<bool> {

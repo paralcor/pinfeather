@@ -381,7 +381,7 @@ fn native_editor_pairing_requires_an_explicit_isolated_desktop_launch() {
 }
 
 /// 按状态契约的 data_dir 规则规范化；末尾分隔符先去掉（盘根除外），其余不合规一律拒绝。
-fn normalize_data_dir(value: &str) -> Result<PathBuf, String> {
+pub(crate) fn normalize_data_dir(value: &str) -> Result<PathBuf, String> {
     let trimmed = value.trim_end_matches(['\\', '/']);
     let is_drive = trimmed.len() == 2 && trimmed.ends_with(':');
     let candidate = if trimmed.is_empty() || is_drive {
