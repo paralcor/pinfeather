@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use vault::{Mode, Profile, Vault};
 
 pub(crate) trait Mailbox: Send + Sync {
+    // Only fresh, mutually confirmed pairing may replace a previous queue.
+    fn bind(&self, pair: &str) -> io::Result<()>;
     fn activate(&self, pair: &str, active: bool) -> io::Result<()>;
     fn revoke(&self, pair: &str) -> io::Result<()>;
     fn next(&self, pair: &str) -> io::Result<Option<Envelope>>;

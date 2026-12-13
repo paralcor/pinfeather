@@ -235,6 +235,8 @@ fn read_locked(api: &mut impl ClipboardApi, response: &mut CaptureResponse, firs
     } else {
         true
     };
+    // A present but unreadable self-origin marker must not become a new transfer.
+    response.transfer_allowed &= find(INTERNAL).is_none();
     // Windows can offer several renderings of one image. Request exactly one:
     // even reading an alternate format can invoke a delayed renderer.
     let mut pending = PendingCapture::default();

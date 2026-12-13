@@ -151,7 +151,7 @@ pub(super) fn update(
                     Some(png) => !blocked_png.contains(png.id.as_str()),
                     None => !blocked_text.contains(item.text.as_str()),
                 };
-                (prior.is_none() || had_grant) && content_allowed
+                (had_grant && prior == Some(&item)) || ((prior.is_none() || had_grant) && content_allowed)
             }
             Change::Append(new_grants) => had_grant || new_grants.contains(&item.id),
             Change::Import => had_grant && prior == Some(&item),

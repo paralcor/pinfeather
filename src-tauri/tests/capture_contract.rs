@@ -671,3 +671,18 @@ fn dib_v5_rgb_ignores_reverse_color_masks_independently_of_alpha() {
         check_dib_pixel(bytes, expected);
     }
 }
+
+#[test]
+fn device_transfer_fails_closed_on_an_inconsistent_response_or_unreadable_internal_marker() {
+    use pinfeather_lib::clipboard::protocol::decode_snapshot;
+    let mut response = run(&mut Api::new());
+    response.transfer_allowed = true;
+    response.cloud_marker_anomaly = true;
+    let validated = decode_snapshot(&serde_json::to_vec(&response).unwrap(), &request()).unwrap();
+    assert!(!validated.response.transfer_allowed);
+    let mut api = Api::new();
+    api.marker(INTERNAL, Err(CaptureReason::ReadFailed));
+    let response = run(&mut api);
+    assert_eq!(response.result, CaptureResult::Captured);
+    assert!(!response.transfer_allowed);
+}

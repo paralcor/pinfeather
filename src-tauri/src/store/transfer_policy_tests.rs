@@ -267,3 +267,24 @@ fn transfer_policy_backup_omits_pair_and_queue_even_in_unused_pages() {
         assert!(!restored.conn.prepare(&format!("SELECT 1 FROM {table}")).unwrap().exists([]).unwrap());
     }
 }
+
+#[test]
+fn unrelated_edits_preserve_independent_grants_for_the_same_text() {
+    let mut db = Store::open_in_memory().unwrap();
+    let restricted = clip(&mut db, "same", false);
+    let mut list = library::load(&db.conn).unwrap();
+    list.collections = vec![collection(vec![text("same")]), collection(vec![])];
+    let list = save(&mut db, list);
+    let mut appended = db.library(LibraryRequest::Append {
+        revision: list.revision, collection_id: list.collections[1].id.clone(),
+        clip_ids: vec![restricted.to_string()],
+    }).unwrap();
+    assert_eq!(permissions(&db, &appended), [true, false]);
+    appended.collections[0].name = "仅改名称".into();
+    appended.collections.push(collection(vec![text("same")]));
+    let mut renamed = save(&mut db, appended);
+    assert_eq!(permissions(&db, &renamed), [true, false, false]);
+    renamed.collections.truncate(1);
+    let retained = save(&mut db, renamed);
+    assert_eq!(permissions(&db, &retained), [true]);
+}

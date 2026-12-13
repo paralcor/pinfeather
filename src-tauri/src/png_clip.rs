@@ -98,10 +98,7 @@ fn validate_image_streams(mut chunks: &[u8], mut lengths: &[usize]) -> ContractR
     }
 }
 
-fn decode(
-    data: &[u8],
-    mut first_frame: impl FnMut(&OutputInfo, &[u8]) -> ContractResult<()>,
-) -> ContractResult<()> {
+fn reader(data: &[u8]) -> ContractResult<(png::Reader<Cursor<&[u8]>>, u64)> {
     if data.len() > MAX_PNG_BYTES {
         return Err(invalid_png());
     }
@@ -118,13 +115,21 @@ fn decode(
         return Err(invalid_png());
     }
 
-    let mut reader = decoder.read_info().map_err(|_| invalid_png())?;
+    let reader = decoder.read_info().map_err(|_| invalid_png())?;
     let frames = reader.info().animation_control.map_or(1, |animation| {
         u64::from(animation.num_frames) + u64::from(reader.info().frame_control.is_none())
     });
     if frames > MAX_FRAMES || pixels * frames > MAX_PIXELS {
         return Err(invalid_png());
     }
+    Ok((reader, frames))
+}
+
+fn decode(
+    data: &[u8],
+    mut first_frame: impl FnMut(&OutputInfo, &[u8]) -> ContractResult<()>,
+) -> ContractResult<()> {
+    let (mut reader, frames) = reader(data)?;
     let length = reader.output_buffer_size().filter(|size| *size <= MAX_DECODE_BYTES)
         .ok_or_else(invalid_png)?;
     let mut decoded = vec![0; length];
@@ -149,13 +154,73 @@ pub(crate) fn validate(data: &[u8]) -> ContractResult<()> {
 }
 
 fn pixel_rgba(color_type: ColorType, pixel: &[u8]) -> ContractResult<[u8; 4]> {
-    Ok(match color_type {
+    let rgba = match color_type {
         ColorType::Grayscale => [pixel[0], pixel[0], pixel[0], 255],
         ColorType::GrayscaleAlpha => [pixel[0], pixel[0], pixel[0], pixel[1]],
         ColorType::Rgb => [pixel[0], pixel[1], pixel[2], 255],
         ColorType::Rgba => [pixel[0], pixel[1], pixel[2], pixel[3]],
         ColorType::Indexed => return Err(invalid_png()),
-    })
+    };
+    Ok(if rgba[3] == 0 { [0; 4] } else { rgba })
+}
+
+/// Bound the expensive work before inflating the first frame of a batch.
+/// APNG frames count against the full canvas, as in the single-image limit.
+pub(crate) struct DecodeBudget {
+    pixels: u64,
+    frames: u64,
+}
+
+impl Default for DecodeBudget {
+    fn default() -> Self {
+        Self { pixels: 2 * MAX_PIXELS, frames: 2 * MAX_FRAMES }
+    }
+}
+
+impl DecodeBudget {
+    pub(crate) fn library() -> Self {
+        Self { pixels: 8 * MAX_PIXELS, frames: 8 * MAX_FRAMES }
+    }
+
+    pub(crate) fn charge(&mut self, data: &[u8]) -> ContractResult<()> {
+        let (reader, frames) = reader(data)?;
+        let info = reader.info();
+        let pixels = u64::from(info.width) * u64::from(info.height) * frames;
+        if pixels > self.pixels || frames > self.frames {
+            return Err(crate::contracts::ContractError::new(
+                crate::contracts::ErrorCode::CapacityExceeded, "PNG decoding budget exceeded",
+            ));
+        }
+        self.pixels -= pixels;
+        self.frames -= frames;
+        Ok(())
+    }
+}
+
+/// Decode and validate the entire original, but only ship the same normalized
+/// static frame as thumbnail(). No source chunks or invisible RGB survive.
+pub(crate) fn delivery_png(data: &[u8]) -> ContractResult<Vec<u8>> {
+    use std::io::Write;
+    let mut out = dib::PngOutput::default();
+    let limit = || ContractError::new(crate::contracts::ErrorCode::CapacityExceeded,
+        "static PNG exceeds the delivery limit");
+    decode(data, |frame, pixels| {
+        let mut encoder = png::Encoder::new(&mut out, frame.width, frame.height);
+        encoder.set_color(ColorType::Rgba);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|_| limit())?;
+        let mut stream = writer.stream_writer().map_err(|_| limit())?;
+        let mut row = vec![0; frame.width as usize * 4];
+        for source in pixels.chunks_exact(frame.line_size) {
+            for (pixel, dest) in source.chunks_exact(frame.color_type.samples()).zip(row.chunks_exact_mut(4)) {
+                dest.copy_from_slice(&pixel_rgba(frame.color_type, pixel)?);
+            }
+            stream.write_all(&row).map_err(|_| limit())?;
+        }
+        stream.finish().map_err(|_| limit())?;
+        writer.finish().map_err(|_| limit())
+    })?;
+    Ok(out.0)
 }
 
 pub(crate) fn thumbnail(data: &[u8]) -> ContractResult<Thumbnail> {
@@ -182,6 +247,48 @@ pub(crate) fn thumbnail(data: &[u8]) -> ContractResult<Thumbnail> {
         Ok(())
     })?;
     thumbnail.ok_or_else(invalid_png)
+}
+
+#[cfg(test)]
+pub(crate) fn private_animation(frames: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(&mut data, 4, 7);
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_animated(frames, 0).unwrap();
+    encoder.add_text_chunk("Author".into(), "PRIVATE_SENTINEL".into()).unwrap();
+    let mut writer = encoder.write_header().unwrap();
+    let mut pixels = [22, 44, 66, 255].repeat(28);
+    pixels[..4].copy_from_slice(&[99, 88, 77, 0]);
+    writer.write_image_data(&pixels).unwrap();
+    for _ in 1..frames {
+        writer.write_image_data(&[190, 120, 90, 255].repeat(28)).unwrap();
+    }
+    writer.finish().unwrap();
+    data
+}
+
+#[cfg(test)]
+pub(crate) fn check_delivered_animation(html: &str, count: usize) {
+    let images: Vec<_> = html.split("data:image/png;base64,").skip(1)
+        .map(|part| STANDARD.decode(part.split_once('"').unwrap().0).unwrap()).collect();
+    assert_eq!(images.len(), count);
+    for png in images {
+        assert!(!png.windows(16).any(|w| w == b"PRIVATE_SENTINEL"));
+        validate(&png).unwrap();
+        let mut chunks = &png[8..];
+        while !chunks.is_empty() {
+            let size = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+            assert!(matches!(&chunks[4..8], b"IHDR" | b"IDAT" | b"IEND"));
+            chunks = &chunks[12 + size..];
+        }
+        let mut reader = Decoder::new(Cursor::new(png)).read_info().unwrap();
+        assert!(reader.info().animation_control.is_none());
+        let mut rgba = [0; 112];
+        let info = reader.next_frame(&mut rgba).unwrap();
+        assert_eq!((info.width, info.height, info.color_type), (4, 7, ColorType::Rgba));
+        assert_eq!(rgba[..4], [0; 4]);
+        assert_eq!(rgba[4..], [22, 44, 66, 255].repeat(27));
+    }
 }
 
 #[cfg(test)]

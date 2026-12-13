@@ -4,6 +4,7 @@ pub mod library;
 pub mod retention;
 pub mod search;
 pub mod tags;
+pub(crate) mod transfer;
 mod transfer_backup;
 pub(crate) mod transfer_policy;
 
@@ -701,6 +702,15 @@ impl Store {
         snapshot: &Snapshot,
         favorite: bool,
     ) -> ContractResult<InsertResult> {
+        self.insert_with(snapshot, favorite, |_, _| Ok(()))
+    }
+
+    fn insert_with(
+        &mut self,
+        snapshot: &Snapshot,
+        favorite: bool,
+        after_insert: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> ContractResult<()>,
+    ) -> ContractResult<InsertResult> {
         let (text, bytes) = validate_snapshot(snapshot)?;
         let preview = text.as_deref().unwrap_or("").chars().take(MAX_PREVIEW_SCALARS).collect::<String>();
         let omitted = serde_json::to_string(&snapshot.omitted_formats).map_err(|_| unavailable())?;
@@ -741,6 +751,7 @@ impl Store {
             )
             .map_err(sql_error)?;
         }
+        after_insert(&tx, clip_id)?;
         let usage = read_usage(&tx)?;
         tx.commit().map_err(sql_error)?;
         Ok(InsertResult {

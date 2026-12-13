@@ -352,7 +352,7 @@ pub(crate) fn contains_html_token(
         || contains_ascii_token(parser.sink.visible.into_inner().as_bytes()))
 }
 
-fn contains_ascii_token(bytes: &[u8]) -> bool {
+pub(crate) fn contains_ascii_token(bytes: &[u8]) -> bool {
     fn uuid(b: &[u8]) -> bool {
         b[12] == b'4'
             && matches!(b[16], b'8' | b'9' | b'a' | b'b')

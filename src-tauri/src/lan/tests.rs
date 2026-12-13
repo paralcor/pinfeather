@@ -17,6 +17,8 @@ struct Mail {
 }
 
 impl Mailbox for Mail {
+    fn bind(&self, pair: &str) -> io::Result<()> { self.activate(pair, true) }
+
     fn activate(&self, pair: &str, active: bool) -> io::Result<()> {
         self.activations.fetch_add(1, Ordering::Relaxed);
         if self.fail_activate.load(Ordering::Acquire) {

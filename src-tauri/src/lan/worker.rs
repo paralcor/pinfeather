@@ -77,7 +77,7 @@ impl Endpoint for Session {
         if self.profile.mode == Mode::Pending {
             let mut profile = self.core.device().ok_or(ErrorKind::NotConnected)?;
             drop(self.live()?);
-            self.core.storage(self.core.mailbox.activate(&profile.pair, true))?;
+            self.core.storage(self.core.mailbox.bind(&profile.pair))?;
             profile.mode = Mode::Active;
             if let Err(error) = self.core.save(Some(profile)) {
                 let _ = self.core.mailbox.activate(&self.profile.pair, false);

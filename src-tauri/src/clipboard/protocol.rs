@@ -284,6 +284,7 @@ pub(crate) fn parse_snapshot(body: &[u8], deadline: std::time::Instant) -> Contr
         };
         if contains_grant { break; }
     }
+    r.transfer_allowed &= !r.cloud_marker_anomaly && internal_origin.is_none() && !contains_grant;
     Ok(ValidatedSnapshot{response:r,payloads,internal_origin,contains_grant})
 }
 

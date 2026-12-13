@@ -245,7 +245,7 @@ pub(crate) fn copy_packed(bytes: &[u8], require_v5: bool) -> Option<Vec<u8>> {
 }
 
 #[derive(Default)]
-struct PngOutput(Vec<u8>);
+pub(super) struct PngOutput(pub(super) Vec<u8>);
 
 impl Write for PngOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
