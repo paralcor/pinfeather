@@ -2407,6 +2407,8 @@ dependencies = [
  "tauri",
  "tauri-build",
  "uuid",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

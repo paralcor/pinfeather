@@ -38,6 +38,10 @@ name = "target_probe"
 path = "src/bin/target_probe.rs"
 required-features = ["test-fixtures"]
 
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
 

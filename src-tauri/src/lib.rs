@@ -14,6 +14,7 @@ mod host_activation;
 pub mod commands;
 pub mod manual_panel;
 pub mod residency;
+mod main_memory;
 pub mod measurement;
 pub mod auto_paste;
 pub mod auto_paste_host;
@@ -281,6 +282,9 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
                     if window_residency.coordinator.exited(){return;}
                     api.prevent_close();
                     window_residency.coordinator.close_main(window_residency.effects.as_ref());
+                    if let Some(main) = window_residency.effects.handle.get_webview_window("main") {
+                        main_memory::sync(&main);
+                    }
                 }
             });
             let app = app.handle().clone();
@@ -291,6 +295,9 @@ fn run_primary(args: HostArgs, primary: host_activation::Primary) -> Result<(), 
                     let window = ui.get_webview_window("main");
                     let main = window.as_ref().map(|window| window as &dyn host_activation::window::MainWindow);
                     let _ = reply.send(owner.coordinator.activate_main(&ticket, main));
+                    if let Some(window) = window {
+                        main_memory::sync(&window);
+                    }
                 }).is_ok()
             }));
             Ok(())
