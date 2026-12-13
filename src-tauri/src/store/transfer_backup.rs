@@ -30,6 +30,101 @@ fn pin_output_directory(path: &Path) -> ContractResult<std::fs::File> {
 pub(super) fn copy_snapshot(source: &Connection, path: &Path) -> ContractResult<()> {
     #[cfg(windows)]
     let _parent = pin_output_directory(path)?;
+    let file = create(path)?;
+    copy_rows(source, path, &file, &|| Ok(()))
+}
+
+#[cfg(not(windows))]
+pub(super) fn backup(
+    _source: &Connection, _path: &Path, _checkpoint: &dyn Fn() -> ContractResult<()>,
+) -> ContractResult<()> {
+    Err(unavailable())
+}
+
+#[cfg(windows)]
+pub(super) fn backup(
+    source: &Connection, path: &Path, checkpoint: &dyn Fn() -> ContractResult<()>,
+) -> ContractResult<()> {
+    use std::{fs::File, mem::{offset_of, size_of}, os::windows::{
+        ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle,
+    }};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, FileIdInfo, FileRenameInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+    };
+
+    fn pending() -> super::ContractError {
+        super::ContractError::new(super::ErrorCode::StorageUnavailable,
+            "backup incomplete; check the backup directory for a .pending file")
+    }
+
+    fn identity(file: &File) -> ContractResult<(u64, [u8; 16])> {
+        let mut id = FILE_ID_INFO::default();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
+                (&mut id as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32) } == 0
+            || id.FileId.Identifier == [0; 16] {
+            return Err(pending());
+        }
+        Ok((id.VolumeSerialNumber, id.FileId.Identifier))
+    }
+
+    fn publish(file: &File, target: &Path) -> ContractResult<()> {
+        let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+        if !target.is_absolute() || name.len() > 32767 { return Err(unavailable()); }
+        // Native alignment and room for the variable-length FileName. A zero
+        // ReplaceIfExists flag refuses a competing creator at publication.
+        let length = name.len() * 2;
+        let size = size_of::<FILE_RENAME_INFO>() + length;
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let raw = storage.as_mut_ptr().cast::<u8>();
+        let ok = unsafe {
+            (*raw.cast::<FILE_RENAME_INFO>()).FileNameLength = length as u32;
+            std::ptr::copy_nonoverlapping(name.as_ptr(),
+                raw.add(offset_of!(FILE_RENAME_INFO, FileName)).cast::<u16>(), name.len());
+            SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, raw.cast(), size as u32)
+        };
+        if ok == 0 { return Err(unavailable()); }
+        Ok(())
+    }
+
+    let _parent = pin_output_directory(path)?;
+    let stage = path.with_file_name(format!("history-{}.pending", uuid::Uuid::new_v4()));
+    let file = create(&stage)?;
+    // Keep a handle to the original identity across the transition between
+    // SQLite's write, frozen read and exclusive publish/cleanup handles.
+    let owner = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&stage).map_err(|_| pending())?;
+    let result = copy_rows(source, &stage, &file, checkpoint);
+    drop(file);
+    let result = result.and_then(|()| {
+        if super::preflight_for(&stage, true, checkpoint, Some(source))? != SchemaState::Current {
+            return Err(unavailable());
+        }
+        checkpoint()?;
+        ensure_no_leftover_sidecars(path)
+    });
+    let exclusive = OpenOptions::new().access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&stage).map_err(|_| pending())?;
+    if identity(&owner)? != identity(&exclusive)? { return Err(pending()); }
+    let result = result.and_then(|()| publish(&exclusive, path));
+    if result.is_err() {
+        // Delete only the verified, still-exclusive file, never by pathname.
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        if unsafe { SetFileInformationByHandle(exclusive.as_raw_handle(), FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32) } == 0 {
+            return Err(pending());
+        }
+    }
+    result
+}
+
+fn create(path: &Path) -> ContractResult<std::fs::File> {
     ensure_no_leftover_sidecars(path)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -40,7 +135,14 @@ pub(super) fn copy_snapshot(source: &Connection, path: &Path) -> ContractResult<
         // A competing creator cannot redirect this newly created file by rename.
         options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
-    let file = options.open(path).map_err(|_| unavailable())?;
+    options.open(path).map_err(|_| unavailable())
+}
+
+fn copy_rows(
+    source: &Connection, path: &Path, file: &std::fs::File,
+    checkpoint: &dyn Fn() -> ContractResult<()>,
+) -> ContractResult<()> {
+    checkpoint()?;
     let mut destination = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(sql_error)?;
     destination.busy_timeout(Duration::from_millis(250)).map_err(sql_error)?;
@@ -65,6 +167,7 @@ pub(super) fn copy_snapshot(source: &Connection, path: &Path) -> ContractResult<
         let mut insert = tx.prepare(&format!("INSERT INTO {table} VALUES({placeholders})")).map_err(sql_error)?;
         let mut rows = query.query([]).map_err(sql_error)?;
         while let Some(row) = rows.next().map_err(sql_error)? {
+            checkpoint()?;
             // ValueRef borrows SQLite's current row. No collection or history
             // payload is accumulated across iterations.
             let values = (0..columns)
@@ -84,6 +187,7 @@ pub(super) fn copy_snapshot(source: &Connection, path: &Path) -> ContractResult<
     }
     tx.pragma_update(None, "application_id", APPLICATION_ID).map_err(sql_error)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(sql_error)?;
+    checkpoint()?;
     tx.commit().map_err(sql_error)?;
     destination.close().map_err(|(_, error)| sql_error(error))?;
     file.sync_all().map_err(|_| unavailable())

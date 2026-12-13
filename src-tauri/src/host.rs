@@ -168,6 +168,7 @@ enum Query {
 pub struct HostRuntime {
     // The main window alone can designate the quick-panel destination for this run.
     material_gate: Mutex<Option<String>>,
+    thumbnail_gate: Mutex<()>,
     clean_preview: Mutex<Option<cleaning::Preview>>,
     sharing: crate::sharing::Sharing,
     pub shared:Arc<SharedRuntime>,
@@ -533,7 +534,7 @@ impl HostRuntime {
             // The rendezvous confirms that the host accepted maintenance before
             // its startup deadline. A timed-out host cannot authorize deletion.
             let accepted = std::cell::Cell::new(false);
-            let mut open = |path: &std::path::Path| Store::open_controlled(path, || {
+            let mut open = |path: &std::path::Path| Store::open_while(path, || {
                 if let Some(preference) = startup.take() {
                     ready_tx.send(StorageStartup::CheckingHistory(preference)).map_err(|_| unavailable())?;
                     accepted.set(true);
@@ -542,6 +543,9 @@ impl HostRuntime {
             }, &|| {
                 let s = storage_shared.state.lock().unwrap_or_else(|e|e.into_inner());
                 accepted.get() && !s.stopping && !s.storage_failed
+            }, &|| {
+                if storage_shared.closing.closing() { return Err(unavailable()); }
+                Ok(())
             });
             let opened = match target {
                 Target::File(path) => open(&path),
@@ -575,7 +579,7 @@ impl HostRuntime {
             drop(store);
             storage_shared.notify_status();
         });
-        let runtime=Self{clean_preview:Mutex::new(None),material_gate:Mutex::new(None),sharing:Default::default(),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
+        let runtime=Self{clean_preview:Mutex::new(None),material_gate:Mutex::new(None),thumbnail_gate:Mutex::new(()),sharing:Default::default(),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
         let receive = || ready_rx.recv_timeout(startup_deadline.saturating_duration_since(Instant::now()));
         let initial = match receive() {
             Ok(StorageStartup::Ready(Some(startup))) => Some((startup, false)),
@@ -816,7 +820,8 @@ impl HostRuntime {
             HistoryManagement::Backup {} => {}
         }
         let(tx,rx)=mpsc::sync_channel(1);
-        self.queries.try_send(Query::Manage(request,PathBuf::from(&self.data_dir),Instant::now()+Duration::from_secs(5),tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;
+        let budget = if matches!(request, HistoryManagement::Backup {}) { 9 } else { 5 };
+        self.queries.try_send(Query::Manage(request,PathBuf::from(&self.data_dir),Instant::now()+Duration::from_secs(budget),tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;
         self.shared.wake.notify_all();
         rx.recv_timeout(Duration::from_secs(10)).map_err(|_|ContractError::new(ErrorCode::Timeout,"management result unknown; refresh before another operation"))?
     }
@@ -1300,7 +1305,6 @@ fn manage_on_storage(shared:&SharedRuntime,store:&mut Option<Store>,request:Hist
     let db=store.as_mut().ok_or_else(unavailable)?;
     let usage = db.usage()?;
     let changed = || ContractError::new(ErrorCode::Busy, "history changed; refresh before confirming");
-    let mut backup_path = None;
     let (deleted, usage) = match request {
         HistoryManagement::Delete { clip_id, expected_items } => {
             if usage.items as u64 != expected_items { return Err(changed()); }
@@ -1314,15 +1318,33 @@ fn manage_on_storage(shared:&SharedRuntime,store:&mut Option<Store>,request:Hist
             db.clear_history()?
         }
         HistoryManagement::Backup {} => {
+            // The storage thread still owns SQLite. Let closing and capture
+            // policy changes publish while it validates and copies the snapshot.
+            let epoch = state.epoch;
+            drop(state);
+            drop(_gate);
+            let checkpoint = || {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.stopping || shared.closing.closing() || state.epoch != epoch
+                    || state.storage_failed || state.user_enabled || state.queue_usage().0 != 0 {
+                    return Err(ContractError::new(ErrorCode::Busy, "backup cancelled"));
+                }
+                if Instant::now() >= deadline {
+                    return Err(ContractError::new(ErrorCode::Timeout, "backup deadline reached"));
+                }
+                Ok(())
+            };
             let backups = directory.join("backups");
             std::fs::create_dir_all(&backups).map_err(|_| unavailable())?;
             let path = backups.join(format!("history-{}.sqlite3", uuid::Uuid::new_v4()));
-            db.backup_to(&path)?;
-            backup_path = Some(path.display().to_string());
-            (0, usage)
+            db.backup_while(&path, &checkpoint)?;
+            return Ok(HistoryManagementResult {
+                items: usage.items as u64, favorites: usage.favorites as u64,
+                deleted: 0, backup_path: Some(path.display().to_string()),
+            });
         }
     };
-    let result = HistoryManagementResult { items: usage.items as u64, favorites: usage.favorites as u64, deleted, backup_path };
+    let result = HistoryManagementResult { items: usage.items as u64, favorites: usage.favorites as u64, deleted, backup_path: None };
     state.history = usage;
     let revision = if deleted != 0 {
         state.history_revision += 1;

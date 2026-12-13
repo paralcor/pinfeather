@@ -6,6 +6,66 @@ fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+#[test]
+fn secure_media_cancel_staged_backup_preserves_newcomers_and_never_publishes() {
+    let db = Store::open_in_memory().unwrap();
+    let root = root();
+    let target = root.join("final.sqlite3");
+    let unrelated = root.join("unrelated.pending");
+    std::fs::write(&unrelated, b"preserve").unwrap();
+    let seen = std::cell::Cell::new(false);
+    let cancel = || {
+        if std::fs::read_dir(&root).unwrap().count() > 1 {
+            seen.set(true);
+            return Err(ContractError::new(ErrorCode::Busy, "test cancelled"));
+        }
+        Ok(())
+    };
+    assert!(matches!(db.backup_while(&target, &cancel), Err(e) if e.code == ErrorCode::Busy));
+    assert!(seen.get());
+    assert!(!target.exists());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"preserve");
+
+    let race = || {
+        if std::fs::read_dir(&root).unwrap().count() > 1 && !target.exists() {
+            std::fs::write(&target, b"do not overwrite").unwrap();
+        }
+        Ok(())
+    };
+    assert!(db.backup_while(&target, &race).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"do not overwrite");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn secure_media_backup_refuses_a_replaced_stage_without_deleting_either_file() {
+    let db = Store::open_in_memory().unwrap();
+    let root = root();
+    let target = root.join("final.sqlite3");
+    let moved = root.join("moved");
+    let swap = || {
+        if !moved.exists() {
+            for entry in std::fs::read_dir(&root).unwrap().flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "pending")
+                    && std::fs::rename(&path, &moved).is_ok() {
+                    std::fs::write(path, b"other file").unwrap();
+                    break;
+                }
+            }
+        }
+        Ok(())
+    };
+    let err = db.backup_while(&target, &swap).unwrap_err();
+    assert!(err.message.contains(".pending"));
+    assert!(!target.exists());
+    assert!(moved.exists());
+    let other = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).find(|p| p != &moved).unwrap();
+    assert_eq!(std::fs::read(other).unwrap(), b"other file");
+}
+
 fn text(value: &str) -> Item {
     Item { id: id(), text: value.into(), png: None }
 }

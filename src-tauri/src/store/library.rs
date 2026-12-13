@@ -1,6 +1,7 @@
 //! An ordered, versioned snapshot. Content is copied, never linked to history rows.
 use super::transfer_policy::{self, Change};
 use super::{sql_error, unavailable, ContractError, ContractResult, ErrorCode, Store};
+use crate::png_clip::DecodeBudget;
 use crate::contracts::{parse_positive_id_str, positive_id_as_i64, MAX_PNG_BYTES};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -56,9 +57,17 @@ fn references(library: &Library) -> impl Iterator<Item = &PngRef> {
     library.collections.iter().flat_map(|c| &c.items).filter_map(|i| i.png.as_ref())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_DECODE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 // Metadata checks never hydrate a collection. At database boundaries verify
 // every distinct PNG independently, with at most one decoded image in memory.
-fn check_images(conn: &Connection, library: &Library, decode: bool, prune: bool) -> ContractResult<()> {
+fn check_images(
+    conn: &Connection, library: &Library, prune: bool,
+    verify: impl Fn(&PngRef) -> ContractResult<()>,
+) -> ContractResult<()> {
     let mut images = HashMap::new();
     let mut bytes = 0;
     for png in references(library) {
@@ -77,10 +86,7 @@ fn check_images(conn: &Connection, library: &Library, decode: bool, prune: bool)
         if let Some(png) = images.remove(&id) {
             if row.get::<_, i64>(1).map_err(sql_error)? != png.bytes as i64 ||
                 row.get::<_, u32>(2).map_err(sql_error)? != png.crc32 { return Err(unavailable()); }
-            if decode {
-                let data = read_png(conn, png)?;
-                crate::png_clip::validate(&data).map_err(|_| unavailable())?;
-            }
+            verify(png)?;
         } else if prune {
             removed.push(id);
         } else { return Err(unavailable()); }
@@ -322,10 +328,30 @@ pub(super) fn initialize(conn: &Connection) -> ContractResult<()> {
     Ok(())
 }
 
-pub(super) fn check_snapshot(conn: &Connection, supports_images: bool) -> ContractResult<Library> {
+pub(super) fn check_snapshot(
+    conn: &Connection, supports_images: bool, checkpoint: &dyn Fn() -> ContractResult<()>,
+    verified_source: Option<&Connection>,
+) -> ContractResult<Library> {
     let library = snapshot(conn)?;
     if supports_images {
-        check_images(conn, &library, true, false).map_err(|_| unavailable())?;
+        check_images(conn, &library, false, |png| {
+            checkpoint()?;
+            let data = read_png(conn, png)?;
+            if let Some(source) = verified_source {
+                // Readback only: every source row was fully decoded in this
+                // still-pinned snapshot. Compare actual bytes, never only CRC.
+                if read_png(source, png)? != data { return Err(unavailable()); }
+            } else {
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_DECODE.take() { hook(); }
+                checkpoint()?;
+                crate::png_clip::validate(&data).map_err(|_| unavailable())?;
+            }
+            checkpoint()
+        }).map_err(|err| match err.code {
+            ErrorCode::Busy | ErrorCode::Timeout => err,
+            _ => unavailable(),
+        })?;
     } else if references(&library).next().is_some() {
         return Err(unavailable());
     }
@@ -334,7 +360,7 @@ pub(super) fn check_snapshot(conn: &Connection, supports_images: bool) -> Contra
 
 pub(crate) fn load(conn: &Connection) -> ContractResult<Library> {
     let library = snapshot(conn)?;
-    check_images(conn, &library, false, false).map_err(|_| unavailable())?;
+    check_images(conn, &library, false, |_| Ok(())).map_err(|_| unavailable())?;
     Ok(library)
 }
 
@@ -360,6 +386,7 @@ fn append_items(
     collection_id: &str,
     clip_ids: Vec<String>,
     png_ids: Option<Vec<String>>,
+    checkpoint: &dyn Fn() -> ContractResult<()>,
 ) -> ContractResult<Change> {
     if clip_ids.is_empty() {
         return Err(ContractError::invalid_input("no history ids selected"));
@@ -379,9 +406,12 @@ fn append_items(
     }
     let mut image_bytes: usize = collection.items.iter().filter_map(|item| item.png.as_ref()).map(|png| png.bytes).sum();
     let mut granted = HashSet::new();
+    let mut budget = DecodeBudget::default();
+    let mut appended = HashMap::<i64, PngRef>::new();
     let mut statement = super::text_statement(conn, true)?;
     let mut bytes = 0;
     for id in clip_ids {
+        checkpoint()?;
         let selected = png_ids.as_ref().map(|ids| ids.contains(&id));
         let id = positive_id_as_i64(&parse_positive_id_str(&id)?);
         let item_id = Uuid::new_v4().to_string();
@@ -395,6 +425,12 @@ fn append_items(
             .ok_or_else(|| ContractError::new(ErrorCode::NotFound, "clip not found"))?;
         let part = super::checked_row(row)?;
         if selected.unwrap_or(part.is_none()) {
+            if let Some(png) = appended.get(&id) {
+                image_bytes += png.bytes;
+                if image_bytes > MAX_COLLECTION_PNG { return Err(capacity()); }
+                collection.items.push(Item { id: item_id, text: String::new(), png: Some(png.clone()) });
+                continue;
+            }
             let data: Vec<u8> = conn.query_row(
                 "SELECT data FROM payloads WHERE clip_id=?1 AND format_name='PNG'
                  AND encoding_version=1 AND byte_size=length(data) AND byte_size<=?2",
@@ -403,8 +439,11 @@ fn append_items(
                 .ok_or_else(|| ContractError::invalid_input("clip has no valid PNG"))?;
             image_bytes += data.len();
             if image_bytes > MAX_COLLECTION_PNG { return Err(capacity()); }
+            budget.charge(&data)?;
+            let png = insert_png(conn, &data)?;
+            appended.insert(id, png.clone());
             collection.items.push(Item {
-                id: item_id, text: String::new(), png: Some(insert_png(conn, &data)?),
+                id: item_id, text: String::new(), png: Some(png),
             });
             continue;
         }
@@ -425,10 +464,12 @@ fn append_items(
 // The caller owns the transaction. Only generated, validated image rows can
 // be referenced. Board copies share immutable bytes until the last removal.
 pub(crate) fn replace(tx: &Transaction<'_>, current: Library) -> ContractResult<Library> {
-    replace_with(tx, current, Change::Import)
+    replace_with(tx, current, Change::Import, &|| Ok(()))
 }
 
-fn replace_with(tx: &Transaction<'_>, mut current: Library, change: Change) -> ContractResult<Library> {
+fn replace_with(
+    tx: &Transaction<'_>, mut current: Library, change: Change, checkpoint: &dyn Fn() -> ContractResult<()>,
+) -> ContractResult<Library> {
     let revision = parse_revision(&current.revision)?;
     let old = snapshot(tx)?;
     if old.revision != current.revision {
@@ -438,7 +479,18 @@ fn replace_with(tx: &Transaction<'_>, mut current: Library, change: Change) -> C
     current.revision = revision.checked_add(1).ok_or_else(capacity)?.to_string();
     let json = serde_json::to_string(&current).map_err(|_| unavailable())?;
     if json.len() > MAX_BYTES { return Err(capacity()); }
-    check_images(tx, &current, false, true)?;
+    check_images(tx, &current, true, |_| Ok(()))?;
+    // Refuse growth beyond today's decode limits. Older snapshots above
+    // those limits must still open, back up, restore and allow removals.
+    let original: HashSet<_> = references(&old).map(|p| &p.id).collect();
+    if references(&current).any(|p| !original.contains(&p.id)) {
+        let mut budget = DecodeBudget::library();
+        let mut seen = HashSet::new();
+        for png in references(&current).filter(|p| seen.insert(&p.id)) {
+            checkpoint()?;
+            budget.charge(&read_png(tx, png)?)?;
+        }
+    }
     transfer_policy::update(tx, &old, &current, change)?;
     if tx.execute("UPDATE library SET snapshot=?1 WHERE id=1", [json]).map_err(sql_error)? != 1 {
         return Err(unavailable());
@@ -472,6 +524,12 @@ impl Store {
     }
 
     pub fn library(&mut self, request: LibraryRequest) -> ContractResult<Library> {
+        self.library_while(request, &|| Ok(()))
+    }
+
+    pub(crate) fn library_while(
+        &mut self, request: LibraryRequest, checkpoint: &dyn Fn() -> ContractResult<()>,
+    ) -> ContractResult<Library> {
         let expected = match &request {
             LibraryRequest::Load => return load(&self.conn),
             LibraryRequest::Save { library } => &library.revision,
@@ -500,12 +558,13 @@ impl Store {
                 collection_id,
                 clip_ids,
                 ..
-            } => append_items(&tx, &mut current, &collection_id, clip_ids, None)?,
+            } => append_items(&tx, &mut current, &collection_id, clip_ids, None, checkpoint)?,
             LibraryRequest::AppendMixed { collection_id, clip_ids, png_ids, .. } =>
-                append_items(&tx, &mut current, &collection_id, clip_ids, Some(png_ids))?,
+                append_items(&tx, &mut current, &collection_id, clip_ids, Some(png_ids), checkpoint)?,
             LibraryRequest::Load => unreachable!(),
         };
-        let current = replace_with(&tx, current, change)?;
+        let current = replace_with(&tx, current, change, checkpoint)?;
+        checkpoint()?;
         tx.commit().map_err(sql_error)?;
         Ok(current)
     }

@@ -121,6 +121,25 @@ mod tests {
     use crate::store::library::PngRef;
 
     #[test]
+    fn secure_media_repeated_delivery_decodes_once_but_checks_full_animation() {
+        let source = crate::png_clip::private_animation(128);
+        let items: Vec<_> = (0..3).map(|index| Item {
+            id: index.to_string(), text: String::new(),
+            png: Some(PngRef { id: "same".into(), bytes: source.len(), crc32: 0 }),
+        }).collect();
+        let mut data: HashMap<_, _> = items.iter().map(|i| (i.id.clone(), source.clone())).collect();
+        let doc = document(&items, Some("{{材料}}{{材料}}"), &Params::new(), None).unwrap();
+        let html = doc.render_html(&data, false, || false).unwrap();
+        crate::png_clip::check_delivered_animation(std::str::from_utf8(&html).unwrap(), 6);
+        assert_eq!(doc.render_html(&data, true, || true).unwrap_err().code, ErrorCode::Busy);
+        data.insert("1".into(), crate::png_clip::corrupt_fdat_crc_test_png());
+        assert_eq!(doc.render_html(&data, false, || false).unwrap_err().code, ErrorCode::InvalidInput);
+        data.insert("1".into(), crate::png_clip::private_animation(127));
+        data.insert("2".into(), crate::png_clip::private_animation(2));
+        assert_eq!(doc.render_html(&data, false, || false).unwrap_err().code, ErrorCode::CapacityExceeded);
+    }
+
+    #[test]
     fn mixed_materials_limit_images_by_expanded_bytes_and_count_before_loading() {
         let mut image = Item {
             id: "one".into(), text: String::new(),
@@ -138,12 +157,14 @@ mod tests {
 }
 
 impl Document {
-    pub(crate) fn render_html(&self, data: &HashMap<String, Vec<u8>>, clipboard: bool) -> ContractResult<Vec<u8>> {
+    pub(crate) fn render_html(&self, data: &HashMap<String, Vec<u8>>, clipboard: bool, closing: impl Fn() -> bool) -> ContractResult<Vec<u8>> {
         let mut out = if clipboard { header(0, 0, 0, 0) } else { "<!doctype html>".into() };
         let start = out.len();
         out.push_str(PREFIX);
         let first = out.len();
         out.push_str(WRAP);
+        let mut budget = crate::png_clip::DecodeBudget::default();
+        let mut encoded = HashMap::new();
         let mut previous = 0;
         for slot in &self.images {
             literal(&mut out, &self.text[previous..slot.start]);
@@ -151,7 +172,20 @@ impl Document {
             out.push_str(&self.text[slot.start..slot.end]);
             out.push_str(SRC);
             let png = data.get(&slot.item_id).ok_or_else(|| ContractError::invalid_input("missing material image"))?;
-            STANDARD.encode_string(png, &mut out);
+            if closing() {
+                return Err(ContractError::new(ErrorCode::Busy, "material delivery cancelled"));
+            }
+            // Cache by exact bytes: repeated template slots and board copies
+            // decode once. Each occurrence still counts against the HTML limit.
+            let clean = match encoded.entry(png.as_slice()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    budget.charge(png)?;
+                    e.insert(crate::png_clip::delivery_png(png)?)
+                }
+            };
+            if out.len() + clean.len().div_ceil(3) * 4 > MAX_HTML { return Err(large()); }
+            STANDARD.encode_string(clean, &mut out);
             out.push_str("\">");
             previous = slot.end;
         }

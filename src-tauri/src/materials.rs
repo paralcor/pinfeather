@@ -215,7 +215,9 @@ impl HostRuntime {
     }
 
     pub(crate) fn material_thumbnail(&self, revision: &str, id: &str) -> ContractResult<crate::png_clip::Thumbnail> {
-        let _guard = self.material_gate.try_lock().map_err(|_| busy())?;
+        // Only one decoding thumbnail at once. Revision and item ID are
+        // checked in the SQLite snapshot, independently of sharing and tickets.
+        let _guard = self.thumbnail_gate.try_lock().map_err(|_| busy())?;
         let images = self.material_images(revision, vec![id.into()])?;
         crate::png_clip::thumbnail(images.get(id).ok_or_else(unavailable)?)
     }
@@ -228,13 +230,7 @@ impl HostRuntime {
         let data = self.material_images(revision, ids)?;
         // Decode outside SQLite's owner thread. The output is built from host
         // metadata only and cannot include renderer-provided HTML or URLs.
-        for image in data.values() {
-            if self.shared.closing.closing() {
-                return Err(busy());
-            }
-            crate::png_clip::validate(image)?;
-        }
-        doc.render_html(&data, copy).map(Some)
+        doc.render_html(&data, copy, || self.shared.closing.closing()).map(Some)
     }
 
     pub(super) fn export_material(&self, text: &str, html: Option<&[u8]>) -> ContractResult<String> {
@@ -339,7 +335,10 @@ pub(super) fn on_storage(
     request: LibraryRequest,
     deadline: Instant,
 ) -> ContractResult<Library> {
-    storage(shared, store, deadline)?.library(request)
+    storage(shared, store, deadline)?.library_while(request, &|| {
+        if Instant::now() >= deadline || shared.closing.closing() { return Err(busy()); }
+        Ok(())
+    })
 }
 
 pub(super) fn storage<'a>(
@@ -423,6 +422,62 @@ mod tests {
     }
 
     #[test]
+    fn secure_media_thumbnail_wait_allows_revoking_an_existing_grant() {
+        let mut rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+        let (mut request, _) = seed(&rt);
+        request.op = Action::Share;
+        rt.deliver(request).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let original = std::mem::replace(&mut rt.queries, tx);
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| rt.material_thumbnail("2", "image"));
+            let Query::MaterialImages(_, _, _, reply) = rx.recv_timeout(Duration::from_secs(2)).unwrap()
+                else { panic!() };
+            assert!(rt.material_gate.try_lock().is_ok(), "thumbnail blocked revocation");
+            rt.revoke_share();
+            assert!(rt.share_status().is_none());
+            assert!(rt.material_thumbnail("2", "another").is_err());
+            reply.send(Ok(Images::from([("image".into(), crate::png_clip::sample_png(2, 2))]))).unwrap();
+            job.join().unwrap().unwrap();
+        });
+        rt.queries = original;
+        rt.shutdown(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn secure_media_close_during_backup_can_publish_and_cancel_before_output() {
+        use crate::store::{Payload, Snapshot, SourceConfidence};
+        let root = PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap())
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let rt = Arc::new(HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap());
+        rt.shared.state.lock().unwrap().user_enabled = false;
+        let mut db = Store::open_in_memory().unwrap();
+        let source = db.insert(&Snapshot {
+            capture_id: uuid::Uuid::new_v4().to_string(), captured_at_ms: 1,
+            source_process: None, source_confidence: SourceConfidence::Unknown, omitted_formats: vec![],
+            payloads: vec![Payload { format_name: "PNG".into(), data: crate::png_clip::sample_png(2, 2) }],
+        }).unwrap().clip_id.to_string();
+        let collection_id = uuid::Uuid::new_v4().to_string();
+        let mut library = db.library(LibraryRequest::Load).unwrap();
+        library.collections.push(Collection { id: collection_id.clone(), name: "合成图".into(), items: vec![] });
+        let revision = db.library(LibraryRequest::Save { library }).unwrap().revision;
+        db.library(LibraryRequest::Append { revision, collection_id, clip_ids: vec![source] }).unwrap();
+        let closing = rt.clone();
+        crate::store::library::BEFORE_DECODE.set(Some(Box::new(move || {
+            assert!(closing.shared.state.try_lock().is_ok(), "backup blocked the shutdown state lock");
+            assert!(closing.shared.gate.try_lock().is_ok(), "backup held the capture gate");
+            closing.begin_shutdown(Instant::now() + Duration::from_secs(3));
+        })));
+        let result = manage_on_storage(&rt.shared, &mut Some(db), HistoryManagement::Backup {},
+            &root, Instant::now() + Duration::from_secs(5));
+        assert!(rt.shared.closing.closing());
+        assert!(matches!(result, Err(e) if e.code == ErrorCode::Busy));
+        assert!(std::fs::read_dir(root.join("backups")).unwrap().next().is_none());
+        rt.shutdown(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
     fn mixed_materials_saved_static_and_dynamic_html_export_without_exposing_bytes() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use crate::store::{Payload, Snapshot, SourceConfidence};
@@ -431,7 +486,7 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let history = path.join("history.sqlite3");
         let mut db = Store::open(&history).unwrap();
-        let png = crate::png_clip::sample_png(4, 7);
+        let png = crate::png_clip::private_animation(2);
         let id = db.insert(&Snapshot {
             capture_id: uuid::Uuid::new_v4().to_string(),
             captured_at_ms: 1, source_process: None,
@@ -468,7 +523,7 @@ mod tests {
         let html = std::fs::read_to_string(&filename).unwrap();
         assert!(html.starts_with("<!doctype html>"));
         assert!(html.contains("😀&lt;b&gt; [图片 1]"));
-        assert!(html.contains(&format!("data:image/png;base64,{bytes}")));
+        crate::png_clip::check_delivered_animation(&html, 1);
         assert!(!html.contains("<b>"));
         let preview = dynamic::Request::Preview {
             revision: request.revision, collection_id: request.collection_id,
@@ -481,7 +536,7 @@ mod tests {
         assert!(file.ends_with(".html"));
         let html = std::fs::read_to_string(file).unwrap();
         assert!(html.contains(&text[..10]));
-        assert!(html.contains(&bytes));
+        crate::png_clip::check_delivered_animation(&html, 1);
         assert!(rt.dynamic(dynamic::Request::Export { ticket }).is_err());
         rt.shutdown(Duration::from_secs(3)).unwrap();
     }

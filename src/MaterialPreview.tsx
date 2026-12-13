@@ -47,5 +47,5 @@ export function MaterialPreview({ revision, preview }: { revision: string; previ
 }
 
 export function ImageHint() {
-  return <p className="library-hint">点击图片位置查看缩略图。复制时提供 HTML 和纯文本，部分应用只显示文字和图片编号。导出 HTML 可离线查看完整图文。含图片的集合无法授权给 CLI 或 MCP。</p>;
+  return <p className="library-hint">点击图片位置查看缩略图。图文交付使用预览对应的单帧 PNG，去除附加帧和元数据。复制时提供 HTML 和纯文本，部分应用只显示文字和图片编号。导出 HTML 可离线查看完整图文。含图片的集合无法授权给 CLI 或 MCP。</p>;
 }

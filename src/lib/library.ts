@@ -197,7 +197,7 @@ export function libraryError(error: unknown, png = false) {
   const code = typeof error === "object" && error && "code" in error ? error.code : null;
   switch (code) {
     case "target_changed": return "版本已变化。请保留需要的草稿，关闭后重新打开集合。";
-    case "capacity_exceeded": return png ? "PNG 超出导出大小限制。" : "已超出容量。文字每条 256 KiB，库 4 MiB，输出 1 MiB。图片每张 8 MiB，每集合 16 MiB，库 64 MiB。图文输出最多 100 张、24 MiB。";
+    case "capacity_exceeded": return png ? "PNG 超出导出大小限制。" : "已超出容量。文字每条 256 KiB，库 4 MiB，输出 1 MiB。图片每张 8 MiB，每集合 16 MiB，库 64 MiB。图文输出最多 100 张、24 MiB。单次最多约 3355 万像素、256 帧，整库约 1.34 亿像素、1024 帧。";
     case "invalid_input": return png ? "PNG 无效或已损坏。" : "请检查名称、正文、PNG 和模板参数，空白内容或损坏图片无法使用。";
     case "not_found": return "条目已不存在，请重新选择。";
     case "busy": return "操作繁忙，请稍后再试。";

@@ -170,10 +170,14 @@ fn schema_sql(state: SchemaState) -> Vec<(&'static str, &'static str)> {
 }
 
 fn check_database(conn: &Connection) -> ContractResult<SchemaState> {
-    check_database_for(conn, false)
+    check_database_for(conn, false, &|| Ok(()), None)
 }
 
-fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<SchemaState> {
+fn check_database_for(
+    conn: &Connection, restoring: bool, checkpoint: &dyn Fn() -> ContractResult<()>,
+    verified_source: Option<&Connection>,
+) -> ContractResult<SchemaState> {
+    checkpoint()?;
     let mut check = conn.prepare("PRAGMA quick_check").map_err(sql_error)?;
     let rows = check.query_map([], |r| r.get::<_, String>(0)).map_err(sql_error)?;
     let result: Vec<String> = rows.collect::<rusqlite::Result<_>>().map_err(sql_error)?;
@@ -201,7 +205,7 @@ fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<Sche
     }
     if matches!(state, SchemaState::V3 | SchemaState::V4 | SchemaState::V5 | SchemaState::Current) {
         let supports_images = matches!(state, SchemaState::V5 | SchemaState::Current);
-        let library = library::check_snapshot(conn, supports_images)?;
+        let library = library::check_snapshot(conn, supports_images, checkpoint, verified_source)?;
         if state == SchemaState::Current {
             transfer_policy::check(conn, &library)?;
         }
@@ -217,7 +221,7 @@ fn check_database_for(conn: &Connection, restoring: bool) -> ContractResult<Sche
         // Preserve the read-only preflight and the check under the write lock.
         // Each full pass already verifies positive IDs, nonempty formats and
         // payload totals. Reuse it rather than scanning the same BLOBs again.
-        check_history_records(conn, None)?;
+        check_history_while(conn, None, checkpoint)?;
         return Ok(state);
     }
     let inconsistent: bool = conn.query_row(
@@ -374,6 +378,12 @@ fn check_history_record(row: &rusqlite::Row<'_>) -> ContractResult<i64> {
 }
 
 fn check_history_records(conn: &Connection, targets: Option<&[i64]>) -> ContractResult<()> {
+    check_history_while(conn, targets, &|| Ok(()))
+}
+
+fn check_history_while(
+    conn: &Connection, targets: Option<&[i64]>, checkpoint: &dyn Fn() -> ContractResult<()>,
+) -> ContractResult<()> {
     if targets.is_some_and(<[i64]>::is_empty) {
         return Ok(());
     }
@@ -388,6 +398,7 @@ fn check_history_records(conn: &Connection, targets: Option<&[i64]>) -> Contract
         let mut items = 0;
         let mut bytes = 0i64;
         while let Some(row) = rows.next().map_err(sql_error)? {
+            checkpoint()?;
             items += 1;
             bytes += check_history_record(row)?;
             if items > MAX_HISTORY_ITEMS || bytes > MAX_HISTORY_PAYLOAD_BYTES as i64 {
@@ -435,11 +446,14 @@ fn ensure_no_leftover_sidecars(path: &Path) -> ContractResult<()> {
 /// the actual Windows files against writes/replacement first; then use SQLite's
 /// built-in no-lock VFS with a private WAL index. This is never used for writes.
 fn preflight(path: &Path) -> ContractResult<SchemaState> {
-    preflight_for(path, false)
+    preflight_for(path, false, &|| Ok(()), None)
 }
 
 #[cfg(windows)]
-fn preflight_for(path: &Path, restore_checks: bool) -> ContractResult<SchemaState> {
+fn preflight_for(
+    path: &Path, restore_checks: bool, checkpoint: &dyn Fn() -> ContractResult<()>,
+    verified_source: Option<&Connection>,
+) -> ContractResult<SchemaState> {
     use std::os::windows::fs::OpenOptionsExt;
     fn freeze(path: &Path) -> std::io::Result<std::fs::File> {
         std::fs::OpenOptions::new().read(true)
@@ -470,14 +484,14 @@ fn preflight_for(path: &Path, restore_checks: bool) -> ContractResult<SchemaStat
     let conn = Connection::open_with_flags(uri.as_str(), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI).map_err(sql_error)?;
     conn.busy_timeout(Duration::from_millis(250)).map_err(sql_error)?;
     if has_wal { conn.pragma_update(None, "locking_mode", "EXCLUSIVE").map_err(sql_error)?; }
-    let state = check_database_for(&conn, restore_checks)?;
+    let state = check_database_for(&conn, restore_checks, checkpoint, verified_source)?;
     // Drop SQLite before the frozen handles; it cannot checkpoint this RO WAL.
     drop(conn);
     Ok(state)
 }
 
 #[cfg(not(windows))]
-fn preflight_for(_path: &Path, _restore_checks: bool) -> ContractResult<SchemaState> {
+fn preflight_for(_path: &Path, _restore_checks: bool, _checkpoint: &dyn Fn() -> ContractResult<()>, _verified_source: Option<&Connection>) -> ContractResult<SchemaState> {
     // File storage is currently a Windows-only first-iteration interface.
     Err(unavailable())
 }
@@ -493,13 +507,14 @@ enum InitPermit<'p> {
 }
 
 fn initialize_or_check(conn: &mut Connection, permit: InitPermit<'_>) -> ContractResult<()> {
-    initialize_controlled(conn, permit, &|| true)
+    initialize_controlled(conn, permit, &|| true, &|| Ok(()))
 }
 
 fn initialize_controlled(
     conn: &mut Connection,
     permit: InitPermit<'_>,
     authorize: &dyn Fn() -> bool,
+    checkpoint: &dyn Fn() -> ContractResult<()>,
 ) -> ContractResult<()> {
     search::register(conn)?;
     conn.busy_timeout(Duration::from_millis(250)).map_err(sql_error)?;
@@ -508,7 +523,7 @@ fn initialize_controlled(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
     // Re-check under the write lock. A preflight result must not authorize DDL
     // against a database another opener initialized in the meantime.
-    let state = check_database(&tx)?;
+    let state = check_database_for(&tx, false, checkpoint, None)?;
     if state == SchemaState::Empty {
         match permit {
             InitPermit::Denied => return Err(unavailable()),
@@ -637,6 +652,15 @@ impl Store {
         checking: impl FnOnce() -> ContractResult<()>,
         authorize: &dyn Fn() -> bool,
     ) -> ContractResult<Self> {
+        Self::open_while(path, checking, authorize, &|| Ok(()))
+    }
+
+    pub(crate) fn open_while(
+        path: &Path,
+        checking: impl FnOnce() -> ContractResult<()>,
+        authorize: &dyn Fn() -> bool,
+        checkpoint: &dyn Fn() -> ContractResult<()>,
+    ) -> ContractResult<Self> {
         if !path.is_absolute() { return Err(ContractError::invalid_input("history path must be absolute")); }
         let permit = match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => {
@@ -655,7 +679,7 @@ impl Store {
                     // connection, which would checkpoint its WAL on close and
                     // rewrite the very scene we are refusing to adopt.
                     checking()?;
-                    if preflight(path)? == SchemaState::Empty || !authorize() {
+                    if preflight_for(path, false, checkpoint, None)? == SchemaState::Empty || !authorize() {
                         return Err(unavailable());
                     }
                     InitPermit::Denied
@@ -669,7 +693,7 @@ impl Store {
             Err(_) => return Err(unavailable()),
         };
         let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE).map_err(sql_error)?;
-        initialize_controlled(&mut conn, permit, authorize)?;
+        initialize_controlled(&mut conn, permit, authorize, checkpoint)?;
         let journal: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0)).map_err(sql_error)?;
         if !journal.eq_ignore_ascii_case("wal") { return Err(unavailable()); }
         retention::startup(&mut conn, authorize)?;
@@ -947,16 +971,20 @@ impl Store {
     /// One transaction pins the checked WAL snapshot throughout a logical copy.
     /// Pair and pending transfer rows never reach the output, even on failure.
     pub fn backup_to(&self, path: &Path) -> ContractResult<()> {
+        self.backup_while(path, &|| Ok(()))
+    }
+
+    pub(crate) fn backup_while(
+        &self, path: &Path, checkpoint: &dyn Fn() -> ContractResult<()>,
+    ) -> ContractResult<()> {
         if std::fs::symlink_metadata(path).is_ok() { return Err(ContractError::invalid_input("backup target already exists")); }
         ensure_no_leftover_sidecars(path)?;
         // A successful backup must satisfy the stricter offline restore contract.
         // Reject an already damaged live library before creating the output.
         let snapshot = self.conn.unchecked_transaction().map_err(sql_error)?;
-        if check_database_for(&snapshot, true)? != SchemaState::Current { return Err(unavailable()); }
-        transfer_backup::copy_snapshot(&snapshot, path)?;
-        snapshot.commit().map_err(sql_error)?;
-        if preflight_for(path, true)? != SchemaState::Current { return Err(unavailable()); }
-        Ok(())
+        if check_database_for(&snapshot, true, checkpoint, None)? != SchemaState::Current { return Err(unavailable()); }
+        checkpoint()?;
+        transfer_backup::backup(&snapshot, path, checkpoint)
     }
     /// Offline restore only: refuse unknown input before creating the destination.
     /// Keep a Windows read lease throughout validation/copy so the backup cannot change.
@@ -975,7 +1003,7 @@ impl Store {
         uri.set_query(Some("mode=ro&immutable=1"));
         let conn = Connection::open_with_flags(uri.as_str(), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
             .map_err(sql_error)?;
-        let source_state = check_database_for(&conn, true)?;
+        let source_state = check_database_for(&conn, true, &|| Ok(()), None)?;
         if source_state == SchemaState::Empty { return Err(unavailable()); }
         std::fs::create_dir(directory).map_err(|_|unavailable())?;
         // Never expose a runnable history file with the source's automation

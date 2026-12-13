@@ -167,6 +167,77 @@ fn mixed_materials_v4_upgrade_backup_restore_and_corrupt_rejection() {
     assert!(!root.join("denied.sqlite3").exists());
 }
 
+#[test]
+fn secure_media_batch_rejects_compressed_pixel_or_frame_work_before_commit() {
+    let mut db = Store::open_in_memory().unwrap();
+    let original = save(&mut db, sample()).unwrap();
+    for (png, count) in [(crate::png_clip::sample_png(2048, 2048), 9),
+                         (crate::png_clip::private_animation(128), 3)] {
+        assert!(png.len() * count < MAX_COLLECTION_PNG);
+        let ids = (0..count).map(|_| image(&mut db, &png, false)).collect();
+        let result = append(&mut db, &original, ids);
+        assert!(matches!(result, Err(e) if e.code == ErrorCode::CapacityExceeded));
+        assert_eq!(load(&db.conn).unwrap(), original);
+        assert!(!db.conn.prepare("SELECT 1 FROM library_png").unwrap().exists([]).unwrap());
+    }
+}
+
+#[test]
+fn secure_media_library_caps_new_work_but_keeps_existing_rows_readable() {
+    let mut db = Store::open_in_memory().unwrap();
+    let mut current = save(&mut db, sample()).unwrap();
+    let png = crate::png_clip::private_animation(128);
+    let source = image(&mut db, &png, false);
+    for _ in 0..8 {
+        current = append(&mut db, &current, vec![source.clone()]).unwrap();
+    }
+    let duplicate = current.collections[0].items[1].clone();
+    current.collections[0].items.push(Item { id: id(), ..duplicate });
+    current = save(&mut db, current).unwrap();
+    assert!(matches!(append(&mut db, &current, vec![source]), Err(e) if e.code == ErrorCode::CapacityExceeded));
+    let old = current.clone();
+    let extra = insert_png(&db.conn, &png).unwrap();
+    current.collections[0].items.push(Item { id: id(), text: String::new(), png: Some(extra) });
+    db.conn.execute("UPDATE library SET snapshot=?1", [serde_json::to_string(&current).unwrap()]).unwrap();
+    let backup = std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap()).join(id());
+    db.backup_to(&backup).unwrap();
+    assert_eq!(Store::open(&backup).unwrap().library(LibraryRequest::Load).unwrap(), current);
+    assert_eq!(save(&mut db, old.clone()).unwrap().collections, old.collections);
+}
+
+#[test]
+fn secure_media_backup_decodes_only_once_across_duplicate_references_and_readback() {
+    let mut store = Store::open_in_memory().unwrap();
+    let original = save(&mut store, sample()).unwrap();
+    let png = crate::png_clip::private_animation(2);
+    let source = image(&mut store, &png, false);
+    let saved = append(&mut store, &original, vec![source.clone(), source]).unwrap();
+    let refs: Vec<_> = references(&saved).collect();
+    assert_eq!(refs[0], refs[1]);
+    let decoded = std::rc::Rc::new(std::cell::Cell::new(0));
+    let value = decoded.clone();
+    BEFORE_DECODE.set(Some(Box::new(move || {
+        value.set(1);
+        BEFORE_DECODE.set(Some(Box::new(move || value.set(2))));
+    })));
+    let backup = std::path::PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap()).join(id());
+    store.backup_to(&backup).unwrap();
+    BEFORE_DECODE.take();
+    assert_eq!(decoded.get(), 1, "readback must compare exact bytes against the checked snapshot");
+    let before = std::fs::read(&backup).unwrap();
+    let stopping = std::rc::Rc::new(std::cell::Cell::new(false));
+    let signal = stopping.clone();
+    BEFORE_DECODE.set(Some(Box::new(move || signal.set(true))));
+    let opening = Store::open_while(&backup, || Ok(()), &|| panic!("late writable open"), &|| {
+        if stopping.get() { return Err(unavailable()); }
+        Ok(())
+    });
+    assert!(stopping.get() && opening.is_err());
+    assert_eq!(std::fs::read(&backup).unwrap(), before);
+    let loaded = Store::open(&backup).unwrap();
+    assert_eq!(loaded.material_png(&saved.revision, &saved.collections[0].items[1].id).unwrap(), png);
+}
+
 fn sample() -> Library {
     Library {
         revision: "0".into(),

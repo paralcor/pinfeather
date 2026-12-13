@@ -20,7 +20,7 @@ fn clean(op: CleanAction) -> Clean {
 #[test]
 fn mixed_materials_copy_html_offsets_escaping_and_protected_plain_text() {
     use crate::host::materials::{Action, Delivery};
-    let png = crate::png_clip::sample_png(2, 4);
+    let png = crate::png_clip::private_animation(2);
     let f = fixture(vec![png_wire(&png)]);
     let rt = &f.runtime;
     let Request::Preview { revision, collection_id, template_id, .. } =
@@ -43,7 +43,10 @@ fn mixed_materials_copy_html_offsets_escaping_and_protected_plain_text() {
     };
     let Response::Preview { ticket, text, .. } = rt.dynamic_with(request,
         || Ok("[图片 1]<script>&\"".into())).unwrap() else { panic!() };
+    // A thumbnail can be decoding when the user accepts this preview.
+    let thumbnail = rt.thumbnail_gate.lock().unwrap();
     rt.dynamic_with(Request::Copy { ticket: ticket.clone() }, || panic!()).unwrap();
+    drop(thumbnail);
     assert!(rt.dynamic_with(Request::Copy { ticket }, || panic!()).is_err());
     let w = f.control.written.lock().unwrap();
     let formats: Vec<_> = w.transferred.iter().map(|(n,_)| n.as_str()).collect();
@@ -60,7 +63,7 @@ fn mixed_materials_copy_html_offsets_escaping_and_protected_plain_text() {
     assert!(fragment.ends_with("</div>"));
     assert!(fragment.contains("[图片 1]&lt;script&gt;&amp;&quot;📌"));
     assert!(!fragment.contains("<script>"));
-    assert_eq!(fragment.matches(&format!("data:image/png;base64,{}", STANDARD.encode(&png))).count(), 2);
+    crate::png_clip::check_delivered_animation(fragment, 2);
 }
 
 #[test]

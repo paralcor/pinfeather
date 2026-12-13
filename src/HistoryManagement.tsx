@@ -40,9 +40,9 @@ export function HistoryManagement({ control, ready, items, favorites, historyRev
         const unknown = !code.ok || code.value === "timeout" || code.value === "cleanup_failed" || code.value === "protocol_error";
         // A timeout or a failed usage read can arrive after the deletion committed.
         if (request.action !== "backup" && (unknown || code.value === "storage_unavailable")) onUnconfirmed?.(request);
-        const unconfirmed = request.action === "backup" ? "操作未确认完成。请刷新核对历史及备份目录，再决定后续操作。"
+        const unconfirmed = request.action === "backup" ? "操作未确认完成。请刷新核对历史及备份目录。请勿使用 .pending 暂存文件恢复。"
           : "操作未确认完成。请核对刷新后的历史，再决定后续操作。";
-        setMessage(unknown ? unconfirmed
+        setMessage(unknown || (request.action === "backup" && code.value === "storage_unavailable") ? unconfirmed
           : code.value === "busy" ? "历史状态已变化或操作繁忙，请刷新后重新确认。" : readableError(error));
       }
     }
