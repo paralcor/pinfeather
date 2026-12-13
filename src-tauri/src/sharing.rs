@@ -412,7 +412,7 @@ pub(crate) mod tests {
             .open(format!(r"\\.\pipe\pinfeather-preview-{address}"))
     }
 
-    fn ask(token: &str, mut request: Value) -> Value {
+    pub(crate) fn ask(token: &str, mut request: Value) -> Value {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut client = loop {
             if let Ok(file) = open(token) {

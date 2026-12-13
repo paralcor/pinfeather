@@ -4,7 +4,7 @@ import { parseThumbnail, parseU64String } from "./ipc";
 type PngRef = { id: string; bytes: number; crc32: number };
 export type Item = { id: string; text: string; png?: PngRef };
 export type ImageSlot = { item_id: string; offset: number };
-export type Preview = { text: string; images: ImageSlot[] };
+export type Preview = { text: string; images: ImageSlot[]; shareGeneration?: string };
 export const describeItem = (item: Item) => item.png ? `PNG 图片 · ${Math.ceil(item.png.bytes / 1024)} KiB` : item.text;
 export type Collection = { id: string; name: string; items: Item[] };
 export type Template = { id: string; name: string; body: string };
@@ -126,18 +126,23 @@ export async function materialThumbnail(revision: string, item_id: string) {
   return result.value;
 }
 
-export async function deliver(op: Delivery, output: Output, items: Item[]) {
+export async function deliver(op: Delivery, output: Output, items: Item[], shareGeneration?: string) {
   const mixed = items.some(item => item.png);
-  if (op === "share" && (mixed || output.template_id !== null || Object.keys(output.params).length)) throw new Error("invalid share");
-  const raw = await invoke("deliver_v1", { request: { op, ...output } });
-  if (!fields(raw, mixed ? "images,path,text,token" : "path,text,token") || !validText(raw.text, 1024) ||
+  const plain = !mixed && output.template_id === null && Object.keys(output.params).length === 0;
+  if (op === "share" && (!plain || !parseU64String(shareGeneration).ok)) throw new Error("invalid share");
+  const request = op === "share" ? { op, ...output, share_generation: shareGeneration } : { op, ...output };
+  const raw = await invoke("deliver_v1", { request });
+  const offer = plain && op === "preview";
+  const keys = mixed ? "images,path,text,token" : offer ? "path,share_generation,text,token" : "path,text,token";
+  if (!fields(raw, keys) || !validText(raw.text, 1024) || (offer && !parseU64String(raw.share_generation).ok) ||
       (op === "export" ? typeof raw.path !== "string" || !raw.path.endsWith(mixed ? ".html" : ".md") : raw.path !== null) ||
       (op === "share" ? typeof raw.token !== "string" || !tokenFormat.test(raw.token) : raw.token !== null)) {
     throw new Error("invalid delivery");
   }
   const slots = images(raw.images, raw.text, items);
   if (!slots) throw new Error("invalid material images");
-  return { text: raw.text, images: slots, token: raw.token as string | null, path: raw.path as string | null };
+  return { text: raw.text, images: slots, token: raw.token as string | null, path: raw.path as string | null,
+    shareGeneration: offer ? raw.share_generation as string : undefined };
 }
 
 const ticketFormat = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;

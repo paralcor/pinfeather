@@ -33,10 +33,12 @@ fn mixed_materials_copy_html_offsets_escaping_and_protected_plain_text() {
     let request = Delivery {
         op: Action::Share, revision: saved.revision.clone(), collection_id: collection_id.clone(),
         template_id: None, params: Params::new(),
+        share_generation: Some(rt.shared.sharing.generation().to_string()),
     };
     assert!(rt.deliver(request.clone()).is_err());
     assert!(rt.share_status().is_none());
-    let preview = rt.deliver(Delivery { op: Action::Preview, ..request }).unwrap();
+    let preview = rt.deliver(Delivery { op: Action::Preview, share_generation: None, ..request }).unwrap();
+    assert!(preview.share_generation.is_none());
     assert!(preview.text.ends_with("[图片 1]"));
     let request = Request::Preview {
         revision: saved.revision, collection_id, template_id, params: Params::new(), read_clipboard: true,
@@ -87,6 +89,7 @@ fn mixed_materials_partial_copy_cannot_report_success_or_retry() {
     let request = Delivery {
         op: Action::Copy,
         revision: mixed.revision,
+        share_generation: None,
         collection_id,
         template_id: None,
         params: Params::new(),

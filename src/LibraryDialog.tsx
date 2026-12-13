@@ -58,7 +58,18 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
   const pngIds = picks.filter(p => p.png && (!p.text || usePng.has(p.id))).map(p => p.id);
   const [confirming, setConfirming] = useState(false);
   const [consent, setConsent] = useState(false);
-  const [shared, setShared] = useState<string | null | undefined>(null);
+  const [shared, displayShare] = useState<string | null | undefined>(null);
+  const shareVersion = useRef(0);
+  function setShared(status: string | null | undefined) {
+    ++shareVersion.current;
+    displayShare(status);
+  }
+  async function refreshShare() {
+    setShared(undefined);
+    const check = shareVersion.current;
+    const status = await shareStatus().catch(() => undefined);
+    if (check === shareVersion.current) setShared(status);
+  }
   const [token, setToken] = useState<string | null>(null);
   const [busy, setBusy] = useState("正在读取…");
   const [message, setMessage] = useState("");
@@ -126,9 +137,14 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
     lastTransfer.current = transferEpoch;
     ++visibilityEpoch.current;
     setToken(null);
-    setShared(null);
+    if (shared !== null || !library) {
+      // The host may have accepted a fresh grant after revocation but before
+      // this event arrived. Hide the token immediately and check the live
+      // grant without letting this read overwrite a later user action.
+      void refreshShare();
+    }
     resetOutput();
-    if (!arrival) setMessage("局域网收件尚未确认，原只读授权和交付预览已失效。");
+    if (!arrival) setMessage("局域网收件尚未确认，已清除交付预览。");
   }, [arrival, transferEpoch]);
 
   async function loadReceived() {
@@ -228,7 +244,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
       try {
         const result = await deliver(op, {
           revision: library.revision, collection_id: collection.id, template_id: templateId || null, params,
-        }, collection.items);
+        }, collection.items, op === "share" ? preview?.shareGeneration : undefined);
         if ((op === "preview" || op === "share") && lastTransfer.current !== transferAtRequest) return;
         if (op === "preview") setPreview(result);
         if (op === "copy") setMessage(copied);
@@ -238,14 +254,11 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
           setShared(collection.name);
         }
       } finally {
-        // A request can reach the host after a timeout invalidated the old
-        // grant without changing the library revision. Keep new actions
-        // serialized until the host confirms the late grant is closed.
+        // A delayed import notice may predate a genuine new confirmation.
+        // Never revoke it based on notification order or redisplay a late token.
         if (op === "share" && lastTransfer.current !== transferAtRequest) {
           setToken(null);
-          setShared(undefined);
-          await revoke();
-          setShared(null);
+          await refreshShare();
         }
       }
     });
@@ -266,6 +279,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
       await revoke();
       setShared(null);
       setToken(null);
+      resetOutput();
       setMessage("已撤销授权。");
     });
   }
@@ -284,7 +298,7 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
     </div>
     <fieldset disabled={closing || !!busy} className="library-content">
       {changed && library && <div className="library-warning library-actions" role="status">
-        <span>材料库有新收件，原只读授权和交付预览已失效。</span>
+        <span>材料库有新收件，已清除交付预览。</span>
         <button type="button" onClick={() => void run("正在载入…", loadReceived)}>载入收到的集合</button>
       </div>}
       {shared !== null && <div className="library-warning library-actions">

@@ -94,7 +94,7 @@ fn material_copy_uses_validated_history_and_origin_writer() {
     library.collections.push(Collection{id:id.clone(),name:"示例".into(),items:vec![]});
     let saved=f.runtime.materials(LibraryRequest::Save{library}).unwrap();
     let appended=f.runtime.materials(LibraryRequest::Append{revision:saved.revision,collection_id:id.clone(),clip_ids:vec!["1".into()]}).unwrap();
-    let req=Delivery{op:Action::Copy,revision:appended.revision,collection_id:id,template_id:None,params:Default::default()};
+    let req=Delivery{op:Action::Copy,revision:appended.revision,collection_id:id,template_id:None,params:Default::default(),share_generation:None};
     assert_eq!(f.runtime.deliver(req).unwrap().text,"原文📌");
     let result=f.control.written.lock().unwrap();
     assert_eq!(result.emptied,1);

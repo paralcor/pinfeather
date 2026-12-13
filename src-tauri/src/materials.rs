@@ -27,6 +27,7 @@ pub(crate) struct Delivery {
     pub collection_id: String,
     pub template_id: Option<String>,
     pub params: Params,
+    pub share_generation: Option<String>,
 }
 #[derive(Serialize)]
 pub(crate) struct Output {
@@ -35,6 +36,8 @@ pub(crate) struct Output {
     pub images: Vec<ImageSlot>,
     pub path: Option<String>,
     pub token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_generation: Option<String>,
 }
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,12 +160,18 @@ impl HostRuntime {
 
     fn deliver_at(&self, request: Delivery, generation: u64) -> ContractResult<Output> {
         let _guard = self.material_gate.try_lock().map_err(|_| busy())?;
-        if request.op == Action::Share
-            && (request.template_id.is_some() || !request.params.is_empty())
-        {
-            return Err(ContractError::invalid_input(
-                "only unmodified collections can be shared",
-            ));
+        let plain = request.template_id.is_none() && request.params.is_empty();
+        if request.op == Action::Share {
+            if !plain || request.share_generation.is_none() {
+                return Err(ContractError::invalid_input("preview an unmodified collection before sharing"));
+            }
+            // A confirmation can reach the host *after* the import timed out.
+            // Revision alone cannot distinguish that old preview from a new one.
+            if request.share_generation.as_deref() != Some(generation.to_string().as_str()) {
+                return Err(ContractError::new(ErrorCode::TargetChanged, "preview expired before sharing"));
+            }
+        } else if request.share_generation.is_some() {
+            return Err(ContractError::invalid_input("unexpected share generation"));
         }
         let library = self.read_materials(LibraryRequest::Load)?;
         let changed = || {
@@ -208,9 +217,14 @@ impl HostRuntime {
             images: document.images,
             path: None,
             token: None,
+            share_generation: None,
         };
         match request.op {
-            Action::Preview => (),
+            Action::Preview => {
+                if plain && result.images.is_empty() {
+                    result.share_generation = Some(generation.to_string());
+                }
+            }
             Action::Copy => self.copy_material(&result.text, html, None, None)?,
             Action::Export => {
                 result.path = Some(self.export_material(&result.text, html.as_deref())?)
@@ -416,6 +430,7 @@ mod tests {
                 collection_id: id,
                 template_id: None,
                 params: Params::new(),
+                share_generation: None,
             },
             saved,
         )
@@ -426,6 +441,7 @@ mod tests {
     fn real_preview_client() {
         let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
         let (mut request, _) = seed(&rt);
+        request.share_generation = rt.deliver(request.clone()).unwrap().share_generation;
         request.op = Action::Share;
         let id = request.collection_id.clone();
         let token = rt.deliver(request).unwrap().token.unwrap();
@@ -452,6 +468,7 @@ mod tests {
     fn secure_media_thumbnail_wait_allows_revoking_an_existing_grant() {
         let mut rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
         let (mut request, _) = seed(&rt);
+        request.share_generation = rt.deliver(request.clone()).unwrap().share_generation;
         request.op = Action::Share;
         rt.deliver(request).unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -569,6 +586,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_current_plain_preview_can_be_used_for_a_share_after_revocation() {
+        let rt = HostRuntime::for_test_memory(Arc::new(|_, _| {})).unwrap();
+        let (preview, lib) = seed(&rt);
+        let result = rt.deliver(preview.clone()).unwrap();
+        let stamp = result.share_generation.clone().unwrap();
+        assert_eq!(serde_json::to_value(&result).unwrap()["share_generation"], stamp);
+        let mut share = Delivery { op: Action::Share, ..preview.clone() };
+        assert!(rt.deliver(share.clone()).is_err());
+        share.share_generation = Some(format!("0{stamp}"));
+        assert!(rt.deliver(share.clone()).is_err());
+        share.share_generation = Some(stamp);
+        assert!(rt.deliver(Delivery { op: Action::Copy, ..share.clone() }).is_err());
+        let token = rt.deliver(share.clone()).unwrap().token.unwrap();
+        rt.revoke_share();
+        assert!(crate::sharing::tests::open(&token).is_err());
+        assert!(matches!(rt.deliver(share.clone()), Err(e) if e.code == ErrorCode::TargetChanged));
+        assert_eq!(rt.share_status(), None);
+        let mut template = preview.clone();
+        template.template_id = Some(lib.templates[0].id.clone());
+        template.params.insert("主题".into(), "title".into());
+        let rendered = rt.deliver(template).unwrap();
+        assert!(serde_json::to_value(&rendered).unwrap().get("share_generation").is_none());
+        share.share_generation = rt.deliver(preview).unwrap().share_generation;
+        assert!(rt.deliver(share).unwrap().token.is_some());
+        rt.shutdown(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
     fn saved_snapshot_matches_preview_export_and_lifetime() {
         let path = PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").unwrap())
             .join(uuid::Uuid::new_v4().to_string());
@@ -589,6 +634,7 @@ mod tests {
         assert!(rt.deliver(templated).is_err());
         let share = Delivery {
             op: Action::Share,
+            share_generation: rt.deliver(request.clone()).unwrap().share_generation,
             ..request.clone()
         };
         assert!(rt.deliver(share.clone()).unwrap().token.is_some());
@@ -596,11 +642,12 @@ mod tests {
         let next = rt.materials(LibraryRequest::Save { library: lib }).unwrap();
         assert_eq!(rt.share_status(), None);
         assert!(matches!(rt.deliver(share.clone()),Err(e) if e.code==ErrorCode::TargetChanged));
+        let fresh = Delivery { revision: next.revision, ..request };
+        let preview = rt.deliver(fresh.clone()).unwrap();
+        assert_ne!(share.share_generation, preview.share_generation);
         rt.deliver(Delivery {
-            revision: next.revision,
-            ..share
-        })
-        .unwrap();
+            op: Action::Share, share_generation: preview.share_generation, ..fresh
+        }).unwrap();
         rt.begin_shutdown(Instant::now() + Duration::from_secs(3));
         assert_eq!(rt.share_status(), None);
         assert!(rt.materials(LibraryRequest::Load).is_err());

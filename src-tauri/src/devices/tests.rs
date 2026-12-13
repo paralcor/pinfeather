@@ -488,9 +488,14 @@ fn a_deferred_grant_cannot_outlive_an_expired_import_even_if_the_library_did_not
         items: vec![Item { id: uuid::Uuid::new_v4().to_string(), text: "fixture".into(), png: None }],
     });
     let saved = rt.materials(LibraryRequest::Save { library }).unwrap();
+    let preview = materials::Delivery {
+        op: materials::Action::Preview, revision: saved.revision.clone(), collection_id: id.clone(),
+        template_id: None, params: Default::default(), share_generation: None,
+    };
     let request = materials::Delivery {
-        op: materials::Action::Share, revision: saved.revision.clone(), collection_id: id,
-        template_id: None, params: Default::default(),
+        op: materials::Action::Share,
+        share_generation: rt.prepare_delivery()(preview.clone()).unwrap().share_generation,
+        ..preview.clone()
     };
     let token = rt.prepare_delivery()(request.clone()).unwrap().token.unwrap();
     let delayed = rt.prepare_delivery();
@@ -507,10 +512,21 @@ fn a_deferred_grant_cannot_outlive_an_expired_import_even_if_the_library_did_not
     assert!(rt.share_status().is_none());
     let late = delayed(request.clone());
     let status = rt.share_status();
-    let fresh = rt.prepare_delivery()(request).unwrap().token.unwrap();
+    // The command may reach the host only after expiry, bypassing an admission-only fence.
+    let late_arrival = rt.prepare_delivery()(request.clone());
+    let next = rt.prepare_delivery()(preview.clone()).unwrap();
+    assert_ne!(next.share_generation, request.share_generation);
+    let fresh = rt.prepare_delivery()(materials::Delivery {
+        op: materials::Action::Share, share_generation: next.share_generation, ..preview
+    }).unwrap().token.unwrap();
+    assert!(rt.prepare_delivery()(request).is_err());
+    assert_eq!(rt.share_status().as_deref(), Some("local text"));
+    let read = crate::sharing::tests::ask(&fresh, serde_json::json!({"op":"read","id":id}));
+    assert_eq!(read["data"]["text"], "fixture");
     rt.revoke_share();
     assert!(crate::sharing::tests::open(&fresh).is_err());
     rt.shutdown(Duration::from_secs(5)).unwrap();
     assert!(late.is_err(), "stale grant issued a new token");
+    assert!(late_arrival.is_err(), "an expired preview issued a token after the timeout");
     assert_eq!(status, None);
 }

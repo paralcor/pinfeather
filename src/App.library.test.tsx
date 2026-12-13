@@ -18,6 +18,7 @@ const template = { id: crypto.randomUUID(), name: "提炼", body: "{{ 主题 }}\
 const library = { revision: "4", collections: [collection, second], templates: [template] };
 const token = "12345678123442348123123456789012.12345678123442348123123456789013";
 const result = { text: "甲", path: null, token: null };
+const plainPreview = { ...result, share_generation: "18446744073709551614" };
 const rows: ClipSummary[] = ["1", "2", "3"].map(id => ({
   id, captured_at_ms: 1, kind: id === "3" ? "png" : "text", preview: "摘要" + id,
   format_names: id === "3" ? ["PNG"] : ["CF_UNICODETEXT"], omitted_format_count: 0,
@@ -125,7 +126,7 @@ it("keeps controls closed during history checks and retries a stale first page e
 it("requires an explicit, preview-bound confirmation before granting access and never persists the credential", async () => {
   await openLibrary();
   expect(screen.queryByRole("button", { name: "确认授权" })).toBeNull();
-  invoke.mockResolvedValueOnce(result);
+  invoke.mockResolvedValueOnce(plainPreview);
   click("预览结果");
   await screen.findByLabelText("Markdown 预览");
   click("授权只读访问");
@@ -137,6 +138,7 @@ it("requires an explicit, preview-bound confirmation before granting access and 
   expect((await screen.findByLabelText("PINFEATHER_TOKEN") as HTMLInputElement).value).toBe(token);
   expect(invoke).toHaveBeenLastCalledWith("deliver_v1", { request: {
     op: "share", revision: "4", collection_id: collection.id, template_id: null, params: {},
+    share_generation: plainPreview.share_generation,
   } });
   expect(localStorage.length + sessionStorage.length).toBe(0);
   click("隐藏令牌");
@@ -145,11 +147,13 @@ it("requires an explicit, preview-bound confirmation before granting access and 
   click("撤销授权");
   await screen.findByText("已撤销授权。");
   expect(invoke).toHaveBeenLastCalledWith("revoke_share_v1");
+  expect(screen.queryByRole("button", { name: "授权只读访问" })).toBeNull();
+  expect(button("预览结果").disabled).toBe(false);
 });
 
 it("invalidates a preview on selection changes and refuses template sharing", async () => {
   await openLibrary();
-  invoke.mockResolvedValueOnce(result);
+  invoke.mockResolvedValueOnce(plainPreview);
   click("预览结果");
   await screen.findByLabelText("Markdown 预览");
   fill("当前集合", second.id);
@@ -305,7 +309,7 @@ it.each([{ readOnlyView: true }, { panel: { hide: vi.fn() } }])("leaves panels a
 
 it("drops the credential on close and still offers revocation after reopening", async () => {
   await openLibrary();
-  invoke.mockResolvedValueOnce(result);
+  invoke.mockResolvedValueOnce(plainPreview);
   click("预览结果");
   await screen.findByLabelText("Markdown 预览");
   click("授权只读访问");
@@ -362,7 +366,7 @@ it("requires confirmation before removing a collection, including all of its mat
 
 it("never displays a non-v4 token and keeps revocation available on an unknown outcome", async () => {
   await openLibrary();
-  invoke.mockResolvedValueOnce(result);
+  invoke.mockResolvedValueOnce(plainPreview);
   click("预览结果");
   await screen.findByLabelText("Markdown 预览");
   click("授权只读访问");
@@ -380,7 +384,7 @@ it("never displays a non-v4 token and keeps revocation available on an unknown o
 
 it("removes the credential when the document becomes hidden", async () => {
   await openLibrary();
-  invoke.mockResolvedValueOnce(result);
+  invoke.mockResolvedValueOnce(plainPreview);
   click("预览结果");
   await screen.findByLabelText("Markdown 预览");
   click("授权只读访问");
@@ -755,7 +759,7 @@ it("omits all material actions in measurement mode including PNG export", async 
 
 it("suppresses pending credentials across a hide and restore cycle", async () => {
   await openLibrary();
-  invoke.mockResolvedValueOnce(result);
+  invoke.mockResolvedValueOnce(plainPreview);
   click("预览结果");
   await screen.findByLabelText("Markdown 预览");
   click("授权只读访问");
@@ -792,9 +796,19 @@ it("treats names from Object.prototype as required literal parameter keys", asyn
   expect(Object.entries(JSON.parse(JSON.stringify(params)))).toEqual(entries);
 });
 
+it.each([result, { ...result, share_generation: "01" }, { ...result, share_generation: "18446744073709551616" }])(
+  "requires an exact host generation on a plain preview before offering access", async invalid => {
+    await openLibrary();
+    invoke.mockResolvedValueOnce(invalid);
+    click("预览结果");
+    await screen.findByRole("alert");
+    expect(screen.queryByRole("button", { name: "授权只读访问" })).toBeNull();
+  }
+);
+
 it("does not authorize on an invalid preview response", async () => {
   await openLibrary();
-  invoke.mockResolvedValueOnce({ ...result, token });
+  invoke.mockResolvedValueOnce({ ...plainPreview, token });
   click("预览结果");
   await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
   expect(screen.queryByRole("button", { name: "授权只读访问" })).toBeNull();
@@ -840,7 +854,7 @@ it.each(invalidations)("clears rendered dynamic text and its actions on %s", asy
 
   invoke.mockResolvedValueOnce({ path: null });
   invalidate(event);
-  expect(screen.getByText(/原只读授权和交付预览已失效/)).toBeTruthy();
+  expect(screen.getByText(/已清除交付预览/)).toBeTruthy();
   expect(screen.queryByText(dynamic.text)).toBeNull();
   expect(screen.queryByRole("button", { name: "复制结果" })).toBeNull();
   expect(screen.queryByRole("button", { name: "导出 Markdown" })).toBeNull();
@@ -871,51 +885,61 @@ it.each(invalidations)("ignores an ordinary delivery preview returned after %s",
   const invalidate = await mountReceivingLibrary();
   click("集合与模板");
   await screen.findByLabelText("当前集合");
-  const finish = holdNextReply<typeof result>();
+  const finish = holdNextReply<typeof plainPreview>();
   click("预览结果");
   expect(screen.getByText("正在处理…")).toBeTruthy();
   invalidate(event);
-  await finish({ ...result, text: "迟到的普通预览" });
+  await finish({ ...plainPreview, text: "迟到的普通预览" });
   expect(screen.queryByText("迟到的普通预览")).toBeNull();
   expect(screen.queryByRole("button", { name: "授权只读访问" })).toBeNull();
   expect(screen.queryByRole("button", { name: "复制结果" })).toBeNull();
   expect(button("预览结果").disabled).toBe(false);
 });
 
-it.each(invalidations)("ignores a share receipt and token returned after %s", async (_, event) => {
+async function pendingGrant() {
   const invalidate = await mountReceivingLibrary();
   click("集合与模板");
   await screen.findByLabelText("当前集合");
-  invoke.mockResolvedValueOnce(result);
+  invoke.mockResolvedValueOnce(plainPreview);
   click("预览结果");
   await screen.findByLabelText("Markdown 预览");
   click("授权只读访问");
   fireEvent.click(screen.getByRole("checkbox", { name: /可能发送给模型/ }));
   const finish = holdNextReply<{ text: string; path: null; token: string }>();
   click("确认授权");
+  return { invalidate, finish };
+}
+
+it.each(invalidations)("ignores a share receipt and token returned after %s", async (_, event) => {
+  const { invalidate, finish } = await pendingGrant();
   expect(invoke).toHaveBeenLastCalledWith("deliver_v1", { request: {
     op: "share", revision: "4", collection_id: collection.id, template_id: null, params: {},
+    share_generation: plainPreview.share_generation,
   } });
   invalidate(event);
   invoke.mockResolvedValueOnce(null);
   await finish({ ...result, token });
-  expect(invoke).toHaveBeenLastCalledWith("revoke_share_v1");
+  expect(invoke).toHaveBeenLastCalledWith("share_status_v1");
+  expect(invoke.mock.calls.some(c => c[0] === "revoke_share_v1")).toBe(false);
   expect(screen.queryByLabelText("PINFEATHER_TOKEN")).toBeNull();
   expect(screen.queryByText(/只读授权中/)).toBeNull();
   expect(screen.queryByRole("button", { name: "撤销授权" })).toBeNull();
 });
 
-it("keeps a manual revoke action if a delayed grant cannot be closed after a transfer timeout", async () => {
-  const invalidate = await mountReceivingLibrary();
-  click("集合与模板");
-  await screen.findByLabelText("当前集合");
-  invoke.mockResolvedValueOnce(result);
-  click("预览结果");
-  await screen.findByLabelText("Markdown 预览");
-  click("授权只读访问");
-  fireEvent.click(screen.getByRole("checkbox", { name: /可能发送给模型/ }));
-  const finish = holdNextReply<{ text: string; path: null; token: string }>();
-  click("确认授权");
+it("does not revoke a fresh grant when a delayed timeout notice overtakes the confirmation", async () => {
+  const { invalidate, finish } = await pendingGrant();
+  invalidate(null);
+  invoke.mockResolvedValueOnce(collection.name);
+  await finish({ ...result, token });
+  expect(invoke.mock.calls.some(c => c[0] === "revoke_share_v1")).toBe(false);
+  expect(invoke).toHaveBeenLastCalledWith("share_status_v1");
+  expect(screen.getByText(/只读授权中/)).toBeTruthy();
+  expect(screen.queryByLabelText("PINFEATHER_TOKEN")).toBeNull();
+  expect(button("撤销授权").disabled).toBe(false);
+});
+
+it("keeps a manual revoke action if a delayed grant cannot be checked after a transfer timeout", async () => {
+  const { invalidate, finish } = await pendingGrant();
   invalidate(null);
   invoke.mockRejectedValueOnce({ code: "busy" });
   await finish({ ...result, token });
@@ -925,7 +949,77 @@ it("keeps a manual revoke action if a delayed grant cannot be closed after a tra
   invoke.mockResolvedValueOnce(null);
   click("撤销授权");
   await screen.findByText("已撤销授权。");
-  expect(invoke.mock.calls.filter(c => c[0] === "revoke_share_v1")).toHaveLength(2);
+  expect(invoke.mock.calls.filter(c => c[0] === "revoke_share_v1")).toHaveLength(1);
+});
+
+async function grantFromPreview() {
+  invoke.mockResolvedValueOnce(plainPreview);
+  click("预览结果");
+  await screen.findByLabelText("Markdown 预览");
+  click("授权只读访问");
+  fireEvent.click(screen.getByRole("checkbox", { name: /可能发送给模型/ }));
+  invoke.mockResolvedValueOnce({ ...result, token });
+  click("确认授权");
+  await screen.findByLabelText("PINFEATHER_TOKEN");
+}
+
+async function mountWithGrant() {
+  const invalidate = await mountReceivingLibrary();
+  click("集合与模板");
+  await screen.findByLabelText("当前集合");
+  await grantFromPreview();
+  return invalidate;
+}
+
+it("rechecks a grant acknowledged before the delayed transfer timeout notice", async () => {
+  const invalidate = await mountWithGrant();
+  // The host timed out, released its gate, and accepted this grant before
+  // the timeout notice reached the webview. Its revision did not change.
+  invoke.mockResolvedValueOnce(collection.name);
+  invalidate(null);
+  expect(screen.queryByDisplayValue(token)).toBeNull();
+  expect(invoke).toHaveBeenLastCalledWith("share_status_v1");
+  await screen.findByText(/只读授权中/);
+  expect(button("撤销授权").disabled).toBe(false);
+  invoke.mockResolvedValueOnce(null);
+  click("撤销授权");
+  await screen.findByText("已撤销授权。");
+});
+
+it("keeps the manual revoke action if a delayed transfer status check fails", async () => {
+  const invalidate = await mountWithGrant();
+  invoke.mockRejectedValueOnce({ code: "busy" });
+  invalidate(null);
+  expect(invoke).toHaveBeenLastCalledWith("share_status_v1");
+  await screen.findByText(/授权状态未知/);
+  expect(screen.queryByDisplayValue(token)).toBeNull();
+  expect(button("撤销授权").disabled).toBe(false);
+});
+
+it("ignores a delayed transfer status check overtaken by a new grant", async () => {
+  const invalidate = await mountWithGrant();
+  const finish = holdNextReply<null>();
+  invalidate(null);
+  expect(invoke).toHaveBeenLastCalledWith("share_status_v1");
+  await grantFromPreview();
+  await finish(null);
+  expect(screen.getByLabelText("PINFEATHER_TOKEN")).toBeTruthy();
+  expect(screen.getByText(/只读授权中/)).toBeTruthy();
+  expect(button("撤销授权").disabled).toBe(false);
+  expect(invoke.mock.calls.some(c => c[0] === "revoke_share_v1")).toBe(false);
+});
+
+it("never shows an old grant from a transfer status check after a manual revocation", async () => {
+  const invalidate = await mountWithGrant();
+  const finish = holdNextReply<string>();
+  invalidate(null);
+  expect(invoke).toHaveBeenLastCalledWith("share_status_v1");
+  invoke.mockResolvedValueOnce(null);
+  click("撤销授权");
+  await screen.findByText("已撤销授权。");
+  await finish(collection.name);
+  expect(screen.queryByText(/只读授权中/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "撤销授权" })).toBeNull();
 });
 
 it("ignores late initial grant status while still displaying the library", async () => {
