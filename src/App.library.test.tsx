@@ -897,10 +897,35 @@ it.each(invalidations)("ignores a share receipt and token returned after %s", as
     op: "share", revision: "4", collection_id: collection.id, template_id: null, params: {},
   } });
   invalidate(event);
+  invoke.mockResolvedValueOnce(null);
   await finish({ ...result, token });
+  expect(invoke).toHaveBeenLastCalledWith("revoke_share_v1");
   expect(screen.queryByLabelText("PINFEATHER_TOKEN")).toBeNull();
   expect(screen.queryByText(/只读授权中/)).toBeNull();
   expect(screen.queryByRole("button", { name: "撤销授权" })).toBeNull();
+});
+
+it("keeps a manual revoke action if a delayed grant cannot be closed after a transfer timeout", async () => {
+  const invalidate = await mountReceivingLibrary();
+  click("集合与模板");
+  await screen.findByLabelText("当前集合");
+  invoke.mockResolvedValueOnce(result);
+  click("预览结果");
+  await screen.findByLabelText("Markdown 预览");
+  click("授权只读访问");
+  fireEvent.click(screen.getByRole("checkbox", { name: /可能发送给模型/ }));
+  const finish = holdNextReply<{ text: string; path: null; token: string }>();
+  click("确认授权");
+  invalidate(null);
+  invoke.mockRejectedValueOnce({ code: "busy" });
+  await finish({ ...result, token });
+  expect(screen.queryByLabelText("PINFEATHER_TOKEN")).toBeNull();
+  expect(screen.getByText(/授权状态未知/)).toBeTruthy();
+  expect(button("撤销授权").disabled).toBe(false);
+  invoke.mockResolvedValueOnce(null);
+  click("撤销授权");
+  await screen.findByText("已撤销授权。");
+  expect(invoke.mock.calls.filter(c => c[0] === "revoke_share_v1")).toHaveLength(2);
 });
 
 it("ignores late initial grant status while still displaying the library", async () => {

@@ -476,3 +476,41 @@ fn revision_limit_needs_a_matching_peer_refusal_and_never_acks_a_blocked_copy() 
     close(a);
     close(b);
 }
+
+#[test]
+fn a_deferred_grant_cannot_outlive_an_expired_import_even_if_the_library_did_not_change() {
+    let rt = Arc::new(open(&directory()));
+    let local = active_mailbox(&rt);
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut library = rt.materials(LibraryRequest::Load).unwrap();
+    library.collections.push(Collection {
+        id: id.clone(), name: "local text".into(),
+        items: vec![Item { id: uuid::Uuid::new_v4().to_string(), text: "fixture".into(), png: None }],
+    });
+    let saved = rt.materials(LibraryRequest::Save { library }).unwrap();
+    let request = materials::Delivery {
+        op: materials::Action::Share, revision: saved.revision.clone(), collection_id: id,
+        template_id: None, params: Default::default(),
+    };
+    let token = rt.prepare_delivery()(request.clone()).unwrap().token.unwrap();
+    let delayed = rt.prepare_delivery();
+    let (entered, release) = hold_next_commit(&rt);
+    rt.inject_response(1, response(1, "hold storage", false)).unwrap();
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let expired = local.accept(PEER, Envelope {
+        seq: 1, body: b"PF1M\0\0\0\x01x\x01\x01\0\0\0\x01A".to_vec(),
+    });
+    release.send(()).unwrap();
+    assert!(expired.is_err());
+    assert_eq!(rt.materials(LibraryRequest::Load).unwrap().revision, saved.revision);
+    assert!(crate::sharing::tests::open(&token).is_err());
+    assert!(rt.share_status().is_none());
+    let late = delayed(request.clone());
+    let status = rt.share_status();
+    let fresh = rt.prepare_delivery()(request).unwrap().token.unwrap();
+    rt.revoke_share();
+    assert!(crate::sharing::tests::open(&fresh).is_err());
+    rt.shutdown(Duration::from_secs(5)).unwrap();
+    assert!(late.is_err(), "stale grant issued a new token");
+    assert_eq!(status, None);
+}

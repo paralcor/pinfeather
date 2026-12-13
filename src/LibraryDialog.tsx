@@ -225,16 +225,28 @@ export function LibraryDialog({ picks, onAdded, onClose, closing, copyBusy,
       }
       const transferAtRequest = lastTransfer.current;
       const visibleAtRequest = visibilityEpoch.current;
-      const result = await deliver(op, {
-        revision: library.revision, collection_id: collection.id, template_id: templateId || null, params,
-      }, collection.items);
-      if ((op === "preview" || op === "share") && lastTransfer.current !== transferAtRequest) return;
-      if (op === "preview") setPreview(result);
-      if (op === "copy") setMessage(copied);
-      if (op === "export") setMessage("已导出至 " + result.path);
-      if (op === "share") {
-        if (!document.hidden && visibilityEpoch.current === visibleAtRequest) setToken(result.token);
-        setShared(collection.name);
+      try {
+        const result = await deliver(op, {
+          revision: library.revision, collection_id: collection.id, template_id: templateId || null, params,
+        }, collection.items);
+        if ((op === "preview" || op === "share") && lastTransfer.current !== transferAtRequest) return;
+        if (op === "preview") setPreview(result);
+        if (op === "copy") setMessage(copied);
+        if (op === "export") setMessage("已导出至 " + result.path);
+        if (op === "share") {
+          if (!document.hidden && visibilityEpoch.current === visibleAtRequest) setToken(result.token);
+          setShared(collection.name);
+        }
+      } finally {
+        // A request can reach the host after a timeout invalidated the old
+        // grant without changing the library revision. Keep new actions
+        // serialized until the host confirms the late grant is closed.
+        if (op === "share" && lastTransfer.current !== transferAtRequest) {
+          setToken(null);
+          setShared(undefined);
+          await revoke();
+          setShared(null);
+        }
       }
     });
   }

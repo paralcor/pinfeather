@@ -157,8 +157,8 @@ pub(crate) async fn deliver_v1(
     request: Value,
 ) -> ContractResult<Output> {
     authorize(&window)?;
-    let rt = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || rt.deliver(parse::<Delivery>(request)?))
+    let deliver = runtime.inner().prepare_delivery();
+    tauri::async_runtime::spawn_blocking(move || deliver(parse::<Delivery>(request)?))
         .await
         .map_err(|_| join_failed())?
 }

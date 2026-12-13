@@ -141,7 +141,21 @@ impl HostRuntime {
         self.shared.sharing.name()
     }
 
+    pub(crate) fn prepare_delivery(self: &Arc<Self>)
+        -> impl FnOnce(Delivery) -> ContractResult<Output> + Send + 'static {
+        // Capture admission before spawn_blocking. A timed-out LAN import
+        // revokes access independently of the stored library revision.
+        let generation = self.shared.sharing.generation();
+        let runtime = self.clone();
+        move |request| runtime.deliver_at(request, generation)
+    }
+
+    #[cfg(test)]
     pub(crate) fn deliver(&self, request: Delivery) -> ContractResult<Output> {
+        self.deliver_at(request, self.shared.sharing.generation())
+    }
+
+    fn deliver_at(&self, request: Delivery, generation: u64) -> ContractResult<Output> {
         let _guard = self.material_gate.try_lock().map_err(|_| busy())?;
         if request.op == Action::Share
             && (request.template_id.is_some() || !request.params.is_empty())
@@ -202,7 +216,8 @@ impl HostRuntime {
                 result.path = Some(self.export_material(&result.text, html.as_deref())?)
             }
             Action::Share => {
-                result.token = Some(self.shared.sharing.publish(
+                result.token = Some(self.shared.sharing.publish_at(
+                    generation,
                     &collection.id,
                     &collection.name,
                     &result.text,

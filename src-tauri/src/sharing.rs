@@ -10,7 +10,7 @@ use std::{
     os::windows::io::{AsRawHandle, OwnedHandle},
     ptr::null_mut,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -25,6 +25,7 @@ use windows_sys::Win32::{
 #[derive(Default)]
 pub(crate) struct Sharing {
     sealed: AtomicBool,
+    revocation: AtomicU64,
     current: Mutex<Option<Grant>>,
 }
 struct Grant {
@@ -43,8 +44,13 @@ impl Drop for Grant {
 }
 
 impl Sharing {
+    pub(crate) fn generation(&self) -> u64 {
+        self.revocation.load(Ordering::Acquire)
+    }
     pub(crate) fn revoke(&self) {
         let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        // Invalidate queued requests even if no grant was published yet.
+        self.revocation.fetch_add(1, Ordering::AcqRel);
         drop(slot.take());
     }
     pub(crate) fn seal(&self) {
@@ -59,9 +65,22 @@ impl Sharing {
             .filter(|g| g.worker.as_ref().is_some_and(|w| !w.is_finished()))
             .map(|g| g.name.clone())
     }
+    #[cfg(test)]
     pub(crate) fn publish(&self, id: &str, name: &str, text: &str) -> ContractResult<String> {
+        self.publish_at(self.generation(), id, name, text)
+    }
+    pub(crate) fn publish_at(
+        &self,
+        generation: u64,
+        id: &str,
+        name: &str,
+        text: &str,
+    ) -> ContractResult<String> {
         let unavailable = || ContractError::new(ErrorCode::Busy, "sharing unavailable");
         let mut slot = self.current.lock().map_err(|_| unavailable())?;
+        if self.generation() != generation {
+            return Err(ContractError::new(ErrorCode::TargetChanged, "share request expired"));
+        }
         drop(slot.take());
         if self.sealed.load(Ordering::Acquire) {
             return Err(unavailable());
@@ -378,14 +397,14 @@ pub(crate) fn contains_token(bytes: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::io::{BufRead, BufReader, Write};
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 
-    fn open(token: &str) -> std::io::Result<std::fs::File> {
+    pub(crate) fn open(token: &str) -> std::io::Result<std::fs::File> {
         let address = token.split_once('.').unwrap().0;
         std::fs::OpenOptions::new()
             .access_mode(crate::platform::local_pipe::CLIENT_ACCESS)
@@ -450,6 +469,23 @@ mod tests {
         assert!(service.name().is_none());
         service.seal();
         assert!(service.publish("c", "new", "no").is_err());
+    }
+
+    #[test]
+    fn revoked_request_cannot_displace_a_newer_grant_even_if_the_slot_was_empty() {
+        let service = Sharing::default();
+        let old = service.generation();
+        service.revoke();
+        let token = service.publish("new", "active", "current").unwrap();
+        let stale = service.publish_at(old, "old", "stale", "past").unwrap_err();
+        assert_eq!(stale.code, ErrorCode::TargetChanged);
+        assert_eq!(service.name().as_deref(), Some("active"));
+        assert_eq!(
+            ask(&token, json!({"op":"read","id":"new"}))["data"]["text"],
+            "current"
+        );
+        service.revoke();
+        assert!(open(&token).is_err());
     }
 
     #[test]
