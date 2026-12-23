@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "kind": "accepted_offline_diagnostic_source",
+  "accepted_on": "2026-10-28",
+  "repository_base": "c0366bcb171c1015bed02e414ac58f1b99c6f340",
+  "accepted_manifest_sha256": "6E0E28ED86206929390D3CF55CC26E42CA3258A82122FB859EF501487E50D61A",
+  "independent_verification_report_sha256": "6C2464795F7EFA0D050D5B09F7EE291048C74755129E3EA4152EFCCD729F2A45",
+  "verification": {
+    "python_consumer_methods": 20,
+    "python_parent_methods": 98,
+    "python_skips": 0,
+    "native_fake_suites": 4,
+    "native_differential_cases": 7,
+    "detected_consumer_mutants": 6,
+    "detected_parent_mutants": 6
+  },
+  "native_execution_authorized": false,
+  "automatic_paste_allowed": false,
+  "source_files": {
+    "work/five_fixtures.py": {
+      "bytes": 4411,
+      "sha256": "F65800359F492F3B58AB9718FB30E4C28853D66362D4BD315E109A3BAF115EC3"
+    },
+    "work/native_wiring.py": {
+      "bytes": 1328,
+      "sha256": "DDA8DB87A1AD207FC21BCE23E1718039E0DC462EA37988CA97FB7BF0CB725982"
+    },
+    "work/parent_invariants.py": {
+      "bytes": 3993,
+      "sha256": "BCC8465343A3BCFF7F764F0E7E6DFEA2B2EBE2E16F88EA96B01F35BEB4BE6452"
+    },
+    "work/process_adapter.py": {
+      "bytes": 8648,
+      "sha256": "AB304C0E6A03AF816C8A4525B6BFBE56492024C872AB09918191BCBA9E51619A"
+    },
+    "work/proof_reader.py": {
+      "bytes": 8093,
+      "sha256": "AFDB1B8656C249F97DA51F3D723099A4B9F24CC91ECAA14806D85172AA4B1782"
+    },
+    "work/supervise.py": {
+      "bytes": 22791,
+      "sha256": "D9EEBAC6FADF9AC40194CEBBD13D9EE45D6900F71B32E97F44676198049FC733"
+    },
+    "work/test_adapter.py": {
+      "bytes": 17100,
+      "sha256": "9C6630DC5B1586C32E7C9358D1FD9851260577F77FDB7A136FD3BA7D337CD920"
+    },
+    "work/test_native_wiring.py": {
+      "bytes": 11210,
+      "sha256": "715EABEC3020151AD229F1D38919DDBAAA5093333DA4A8C9DE6203C8D43A795C"
+    },
+    "work/test_parent_five.py": {
+      "bytes": 31295,
+      "sha256": "936C8F6C1DC18FA71217DB19A6CF24E0D0B174E36B768FFC21D3FB1E155693BB"
+    },
+    "work/test_proof_reader.py": {
+      "bytes": 14371,
+      "sha256": "52DD6A94AB4FBBF58033F536B6E04A7B3311CCE20DB0287BC673F06654AF0D1A"
+    },
+    "work/test_snapshot_compatibility.py": {
+      "bytes": 2703,
+      "sha256": "1B5CF780FF3A474A2795F3D755F2EA5B42BDD10966971B3190296AE89751FEF2"
+    },
+    "work/test_win32_queries.py": {
+      "bytes": 4010,
+      "sha256": "FCD3C720F50C0F6A93D13209B12B370DD5CCC54A966EC04DE4F59B11CF2C3DB7"
+    },
+    "work/win32_queries.py": {
+      "bytes": 3528,
+      "sha256": "B8F2214718AF4233009507B1BC7A5169E3BD58277830F87F96799D2A98077617"
+    },
+    "work/protocol_v4/capability_assembly.py": {
+      "bytes": 10597,
+      "sha256": "9E4F8E117DE297159605B59AFB5456E2FDBB1AA40ADD71895E047CB820256556"
+    },
+    "work/protocol_v4/capability_reader.py": {
+      "bytes": 9152,
+      "sha256": "A9EC084047067DD2E7122D0B7BB6135C10704CB34E91A27AACD01A7EDA7C17F3"
+    },
+    "work/protocol_v4/frozen_registration_reader.py": {
+      "bytes": 6894,
+      "sha256": "9F14B85BFDC2A93437EDAA19809F2DB22062AD860FA91AC2CBF1F93671A41ED1"
+    },
+    "work/protocol_v4/__init__.py": {
+      "bytes": 0,
+      "sha256": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+    },
+    "work/reference_protocol_v4/capability_assembly.py": {
+      "bytes": 10209,
+      "sha256": "5E20681F316289B0B682FDC9451CA500DA8A2A5E7EB1502B7BC77E4B2BF6A6C1"
+    },
+    "work/reference_protocol_v4/capability_reader.py": {
+      "bytes": 9152,
+      "sha256": "A9EC084047067DD2E7122D0B7BB6135C10704CB34E91A27AACD01A7EDA7C17F3"
+    },
+    "work/reference_protocol_v4/frozen_registration_reader.py": {
+      "bytes": 6894,
+      "sha256": "9F14B85BFDC2A93437EDAA19809F2DB22062AD860FA91AC2CBF1F93671A41ED1"
+    },
+    "work/reference_protocol_v4/__init__.py": {
+      "bytes": 0,
+      "sha256": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+    },
+    "work/native/evidence.hpp": {
+      "bytes": 6622,
+      "sha256": "5C7D58CA4E81236B025BE1FED584F307370422180EA7F4B649F420369BA9B995"
+    },
+    "work/native/header_port.hpp": {
+      "bytes": 13833,
+      "sha256": "F022377DD656AB4125FB0689FA566D88A66E664B9DC434B9C20AC96F5A5155C6"
+    },
+    "work/native/header_probe.cpp": {
+      "bytes": 6632,
+      "sha256": "4F64DA419A7DD82549C56B2E6AADE9FC7DC5C02D2C2949221AC4C8ECD7C1E203"
+    },
+    "work/native/probe_runtime.hpp": {
+      "bytes": 5302,
+      "sha256": "27FA72FD7C07B9AEDFD693878BF2E3A25033F0AC72C85C47DEF0E52F68B8DE06"
+    },
+    "work/native/registration_proof.hpp": {
+      "bytes": 2612,
+      "sha256": "D84287DF0FB069120356ACB2C0D98DD417018E5E0A0B91421F3C21C9D1315BD3"
+    },
+    "work/native/test_capability.cpp": {
+      "bytes": 13380,
+      "sha256": "EF7F91D371BD586C3FB111B5C7618D1B838E78033297A660F96C55CBAC74FAFE"
+    },
+    "work/native/test_registration_proof.cpp": {
+      "bytes": 6662,
+      "sha256": "6EE6DF65843E221F56D8BCB7CEA81CBAA07879A102B52FB3996643EC0C7E536D"
+    },
+    "work/native/test_repair_port.cpp": {
+      "bytes": 3097,
+      "sha256": "7BAF7B172E2D0B136846F4697842F224656942AB708AE49415D4314324B3760E"
+    },
+    "work/native/test_runtime.cpp": {
+      "bytes": 8148,
+      "sha256": "3A2B6389DA36D61946299980CDE480B704A54335194F16C4AFA1A2511C8098BC"
+    },
+    "work/BUNDLE.json": {
+      "bytes": 1149,
+      "sha256": "C1C68C17EA07BD1F87785CD4CE14EED8EBEB5368C2860DC91EBF2F40ECAE5EEE"
+    },
+    "check_mutations.py": {
+      "bytes": 4201,
+      "sha256": "7749CAF69DFF4E81F37796271083C30CEC9F5CC2E91099E0D06BF58D5FFEE034"
+    },
+    "check_parent_mutations.py": {
+      "bytes": 5381,
+      "sha256": "0D4C3DBDAED53ADBEC3B2CFAF0E5F5C83FDF12257E899354F1973F994896D21B"
+    },
+    "gen_bundle.py": {
+      "bytes": 1098,
+      "sha256": "6B7B9062D6870F9F20D8150252EFF9A379D31BEE2EC2AE4D2E7DDE153F076A15"
+    },
+    "build_fake.ps1": {
+      "bytes": 1156,
+      "sha256": "F5C7FDC4D90BCF563DED6BBF1BBB8B6EA91C532DFCB532B301EB0249D5ACFA48"
+    }
+  },
+  "excluded": "archive-only orchestration verifiers, absolute archive baselines, task reports, generated outputs and unreviewed entry package"
+}

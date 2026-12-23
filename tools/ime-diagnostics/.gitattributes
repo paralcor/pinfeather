@@ -1,0 +1,5 @@
+# Preserve the exact bytes bound by work/BUNDLE.json and PROVENANCE.json.
+* -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+# These two frozen copies include a final blank line in their accepted digests.
+work/protocol_v4/frozen_registration_reader.py whitespace=-blank-at-eof,cr-at-eol
+work/reference_protocol_v4/frozen_registration_reader.py whitespace=-blank-at-eof,cr-at-eol
