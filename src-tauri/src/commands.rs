@@ -1,4 +1,10 @@
 //! The caller is the Tauri-injected window, never a client-supplied label.
+#[path="lan_commands.rs"]
+pub(crate) mod lan;
+#[path="material_commands.rs"]
+pub(crate) mod materials;
+#[path="history_commands.rs"]
+pub(crate) mod history;
 use std::sync::Arc;
 use crate::{contracts::*,host::HostRuntime};
 use crate::startup_capture::StartupCaptureSnapshot;
@@ -82,7 +88,7 @@ pub async fn apply_excluded_apps(window:tauri::WebviewWindow,runtime:tauri::Stat
 pub(crate) fn get_quick_panel_hotkey_state(
     window: tauri::WebviewWindow, runtime: tauri::State<'_, Arc<HostRuntime>>,
 ) -> ContractResult<HotkeySettingsSnapshot> {
-    authorize_main(&window)?;
+    authorize(&window)?;
     Ok(runtime.hotkey_settings())
 }
 
@@ -225,6 +231,53 @@ pub async fn copy_clip_text(window:tauri::WebviewWindow,runtime:tauri::State<'_,
     tauri::async_runtime::spawn_blocking(move||runtime.copy_clip_text(request)).await.unwrap_or(Ok(uncertain))
 }
 #[tauri::command]
+pub async fn copy_clip_original_text(
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, Arc<HostRuntime>>,
+    request: serde_json::Value,
+) -> ContractResult<CopyClipTextResult> {
+    authorize_main(&window)?;
+    let request = parse_copy_clip_text_request(&request)?;
+    let uncertain = CopyClipTextResult::new(&request, CopyOutcome::Unknown, Some(ErrorCode::CleanupFailed));
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runtime.copy_clip(request, crate::clipboard::origin::WriteFormat::Text))
+        .await.unwrap_or(Ok(uncertain))
+}
+
+#[tauri::command]
+pub(crate) fn get_automatic_cleaning_v1(
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, Arc<HostRuntime>>,
+) -> ContractResult<crate::host::automatic_cleaning::Snapshot> {
+    authorize_main(&window)?;
+    runtime.automatic_cleaning_settings()
+}
+
+#[tauri::command]
+pub(crate) async fn save_automatic_cleaning_v1(
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, Arc<HostRuntime>>,
+    request: serde_json::Value,
+) -> ContractResult<crate::host::automatic_cleaning::Snapshot> {
+    authorize_main(&window)?;
+    let request = serde_json::from_value(request)
+        .map_err(|_| ContractError::invalid_input("invalid automatic cleaning save request"))?;
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runtime.save_automatic_cleaning(request)).await.map_err(|_| join_failed())?
+}
+
+#[tauri::command]
+pub(crate) async fn preview_automatic_cleaning_v1(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> ContractResult<crate::host::automatic_cleaning::Preview> {
+    authorize_main(&window)?;
+    let request: crate::host::automatic_cleaning::PreviewRequest = serde_json::from_value(request)
+        .map_err(|_| ContractError::invalid_input("invalid automatic cleaning preview request"))?;
+    tauri::async_runtime::spawn_blocking(move || request.preview()).await.map_err(|_| join_failed())?
+}
+
+#[tauri::command]
 pub async fn copy_clip_png(
     window: tauri::WebviewWindow,
     runtime: tauri::State<'_, Arc<HostRuntime>>,
@@ -274,7 +327,12 @@ pub async fn ready_manual_panel(window:tauri::WebviewWindow,panel:tauri::State<'
         let panel = panel.inner().clone();
         return tauri::async_runtime::spawn_blocking(move || panel.ready_native(session)).await.map_err(|_| join_failed())?;
     }
-    if panel.sessions.auto_presentation(&session)?.is_none(){return panel.sessions.ready(&session,&panel.window);}
+    if panel.sessions.auto_presentation(&session)?.is_none(){
+        let panel = panel.inner().clone();
+        return tauri::async_runtime::spawn_blocking(move ||
+            panel.sessions.ready_desktop(&session, &panel.window, &panel.auto_paste)
+        ).await.map_err(|_| join_failed())?;
+    }
     let panel=panel.inner().clone();tauri::async_runtime::spawn_blocking(move||panel.ready_auto(session)).await.map_err(|_|join_failed())?
 }
 #[tauri::command]
@@ -297,6 +355,25 @@ pub struct PanelCopyResult {session_id:String,result:CopyClipTextResult}
 pub async fn copy_manual_panel_text(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,runtime:tauri::State<'_,Arc<HostRuntime>>,request:serde_json::Value)->ContractResult<PanelCopyResult>{
     authorize_panel(&window)?;let(session,request)=parse_panel_copy(&request)?;let panel=panel.inner().clone();let runtime=runtime.inner().clone();let original=session.clone();let uncertain=CopyClipTextResult::new(&request,CopyOutcome::Unknown,Some(ErrorCode::CleanupFailed));
     let result=tauri::async_runtime::spawn_blocking(move||runtime.copy_panel_text(&panel.sessions,&session,request)).await.unwrap_or(Ok(uncertain))?;Ok(PanelCopyResult{session_id:original,result})
+}
+
+#[tauri::command]
+pub async fn copy_manual_panel_original_text(
+    window: tauri::WebviewWindow,
+    panel: tauri::State<'_, Arc<crate::manual_panel::PanelHost>>,
+    runtime: tauri::State<'_, Arc<HostRuntime>>,
+    request: serde_json::Value,
+) -> ContractResult<PanelCopyResult> {
+    authorize_panel(&window)?;
+    let (session, request) = parse_panel_copy(&request)?;
+    let panel = panel.inner().clone();
+    let runtime = runtime.inner().clone();
+    let session_id = session.clone();
+    let uncertain = CopyClipTextResult::new(&request, CopyOutcome::Unknown, Some(ErrorCode::CleanupFailed));
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        runtime.copy_panel(&panel.sessions, &session, request, crate::clipboard::origin::WriteFormat::Text)
+    }).await.unwrap_or(Ok(uncertain))?;
+    Ok(PanelCopyResult { session_id, result })
 }
 
 #[tauri::command]
@@ -331,6 +408,26 @@ pub async fn copy_manual_panel_merged_text(
     runtime: tauri::State<'_, Arc<HostRuntime>>,
     request: serde_json::Value,
 ) -> ContractResult<PanelCopyMergedResult> {
+    copy_panel_merged(window, panel, runtime, request, true).await
+}
+
+#[tauri::command]
+pub async fn copy_manual_panel_merged_original_text(
+    window: tauri::WebviewWindow,
+    panel: tauri::State<'_, Arc<crate::manual_panel::PanelHost>>,
+    runtime: tauri::State<'_, Arc<HostRuntime>>,
+    request: serde_json::Value,
+) -> ContractResult<PanelCopyMergedResult> {
+    copy_panel_merged(window, panel, runtime, request, false).await
+}
+
+async fn copy_panel_merged(
+    window: tauri::WebviewWindow,
+    panel: tauri::State<'_, Arc<crate::manual_panel::PanelHost>>,
+    runtime: tauri::State<'_, Arc<HostRuntime>>,
+    request: serde_json::Value,
+    clean: bool,
+) -> ContractResult<PanelCopyMergedResult> {
     authorize_panel(&window)?;
     let (session, request) = parse_panel_merged_copy(&request)?;
     let panel = panel.inner().clone();
@@ -338,7 +435,11 @@ pub async fn copy_manual_panel_merged_text(
     let session_id = session.clone();
     let uncertain = CopyMergedTextResult::new(request.clone(), CopyOutcome::Unknown, Some(ErrorCode::CleanupFailed), None);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        runtime.copy_panel_merged_text(&panel.sessions, &session, request)
+        if clean {
+            runtime.copy_panel_merged_text(&panel.sessions, &session, request)
+        } else {
+            runtime.copy_panel_merged_text_with_policy(&panel.sessions, &session, request, false)
+        }
     }).await.unwrap_or(Ok(uncertain))?;
     Ok(PanelCopyMergedResult { session_id, result })
 }
@@ -500,7 +601,14 @@ pub(crate) fn auto_paste_state_for_window(
 
 #[tauri::command]
 pub async fn request_auto_paste_v1(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,runtime:tauri::State<'_,Arc<HostRuntime>>,request:serde_json::Value)->ContractResult<crate::auto_paste::Snapshot>{
+    run_panel_action(window, panel, runtime, request, false).await
+}
+#[tauri::command]
+pub async fn request_list_enter_v1(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,runtime:tauri::State<'_,Arc<HostRuntime>>,request:serde_json::Value)->ContractResult<crate::auto_paste::Snapshot>{
+    run_panel_action(window, panel, runtime, request, true).await
+}
+async fn run_panel_action(window:tauri::WebviewWindow,panel:tauri::State<'_,Arc<crate::manual_panel::PanelHost>>,runtime:tauri::State<'_,Arc<HostRuntime>>,request:serde_json::Value,list:bool)->ContractResult<crate::auto_paste::Snapshot>{
     authorize_panel(&window)?;let request=crate::auto_paste::parse_request(&request)?;
     let panel=panel.inner().clone();let runtime=runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move||panel.auto_paste.request(&panel,runtime,&request)).await.map_err(|_|join_failed())?
+    tauri::async_runtime::spawn_blocking(move||panel.auto_paste.request(&panel,runtime,&request,list)).await.map_err(|_|join_failed())?
 }

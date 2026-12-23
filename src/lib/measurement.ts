@@ -1,6 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { parseListClipsRequest, parseListClipsResult, type ListCursor, type ListClipsResult } from "./ipc";
 
+export type SearchInput = { input: number; composing: boolean };
+export type SearchSample = [debounce: number, queue: number, ipc: number, render: number, total: number];
+export const searchSampleLimit = 256;
+export function appendSearchSample(previous: SearchSample[], sample: SearchSample) {
+  return [...previous.slice(1 - searchSampleLimit), sample];
+}
+export function searchTimingsTsv(samples: SearchSample[]) {
+  return ["debounce_ms\tqueue_ms\tipc_ms\trender_ms\ttotal_ms", ...samples.map(row => row.join("\t"))].join("\n");
+}
+
 export type Identity = { schema: 1; run_id: string; attempt: string; window: string; session: string | null; model: string };
 export type Receipt = Identity & { generation: string; sequence: string; receipt: string; content: "empty" | "nonempty" };
 const decimal = (x: unknown) => typeof x === "string" && /^(0|[1-9][0-9]{0,19})$/.test(x) && BigInt(x) <= 18446744073709551615n;

@@ -13,9 +13,28 @@ enum SettingsEdit {
 
 struct WritePermit(Arc<AtomicBool>);
 impl Drop for WritePermit {fn drop(&mut self){self.0.store(false,Ordering::Release);}}
+#[path="devices.rs"]
+pub(crate) mod devices;
+#[path="materials.rs"]
+pub(crate) mod materials;
+#[path="daily.rs"]
+pub(crate) mod daily;
+#[path="cleaning.rs"]
+pub(crate) mod cleaning;
+#[path="automatic_cleaning.rs"]
+pub(crate) mod automatic_cleaning;
+#[path="dynamic_template.rs"]
+pub(crate) mod dynamic;
+use crate::store::search::Filters;
 enum CopySource {
     Single(i64, WriteFormat),
-    MergedText(Vec<i64>),
+    ReuseText(i64),
+    MergedText(Vec<i64>, bool),
+    Material {
+        data: Vec<u8>,
+        html: Option<Vec<u8>>,
+        policy_epoch: Option<i64>,
+    },
 }
 
 #[derive(Debug)]
@@ -43,7 +62,7 @@ impl From<MergedTextError> for CopyFailure {
                 ..ContractError::new(ErrorCode::NotFound, "clip not found").into()
             },
             MergedTextError::InvalidInput => ContractError::invalid_input("invalid merged clipboard text").into(),
-            MergedTextError::Storage(error) => error.into(),
+            MergedTextError::Storage(error) | MergedTextError::Transform(error) => error.into(),
         }
     }
 }
@@ -72,12 +91,25 @@ impl Drop for CopyOwnerLease<'_> {
 
 pub type Events=Arc<dyn Fn(&str,u64)+Send+Sync>;
 type FavoriteEvents = Arc<dyn Fn(&FavoriteChange) + Send + Sync>;
+type PrunedEvents = Arc<dyn Fn(&HistoryPruned) + Send + Sync>;
+type TransferEvents = Arc<dyn Fn(Option<&crate::store::transfer::CollectionReceipt>) + Send + Sync>;
+
+#[derive(serde::Serialize)]
+pub(crate) struct HistoryPruned {
+    clip_ids: Vec<String>,
+}
+
 pub struct SharedRuntime {
     pub state:Arc<Mutex<CaptureState>>,
     pub gate:Mutex<()>,
+    dynamic:dynamic::State,
+    sharing: Arc<crate::sharing::Sharing>,
     wake:Condvar,
     events:Events,
     favorite_events: OnceLock<FavoriteEvents>,
+    pruned_events: OnceLock<PrunedEvents>,
+    transfer_events: OnceLock<TransferEvents>,
+    rejected_collection: Arc<Mutex<Option<String>>>,
     _instance:Option<crate::host_activation::InstanceLease>,
     listener_failed:std::sync::atomic::AtomicBool,
     // A completed failed cleanup cannot be cleared by consuming its thread handle.
@@ -92,6 +124,7 @@ pub struct SharedRuntime {
     cleanup_errors:Mutex<Vec<String>>,
     settings_file:Mutex<Option<crate::config::SettingsFile>>,
     startup_capture: Mutex<StartupCapture>,
+    automatic_cleaning: Mutex<automatic_cleaning::Config>,
     // Serializes writes and records the latest manual choice already resolved by a writer.
     startup_capture_writer: Mutex<u64>,
     manual_capture_sequence: AtomicU64,
@@ -109,6 +142,8 @@ pub struct SharedRuntime {
     auto_copy_queued:Mutex<Option<SyncSender<()>>>,
     #[cfg(all(test,feature="test-fixtures"))]
     before_startup_capture_write: Mutex<Option<Arc<dyn Fn()+Send+Sync>>>,
+    #[cfg(all(test,feature="test-fixtures"))]
+    before_device_write: Mutex<Option<Box<dyn FnOnce()+Send>>>,
 }
 enum Target {File(PathBuf),#[cfg(feature="test-fixtures")] Memory,#[cfg(feature="test-fixtures")] Manual{path:PathBuf,product:PathBuf}}
 #[derive(Debug,serde::Deserialize)]
@@ -122,12 +157,17 @@ pub enum HistoryManagement {
 pub struct HistoryManagementResult { pub items:u64, pub favorites:u64, pub deleted:u64, pub backup_path:Option<String> }
 
 enum Query {
+    Device(devices::Work, Instant, SyncSender<ContractResult<devices::Reply>>),
+    MaterialImages(String, Vec<String>, Instant, SyncSender<ContractResult<materials::Images>>),
+    Library(crate::store::library::LibraryRequest, Instant, SyncSender<ContractResult<crate::store::library::Library>>),
     AutoCopy(i64,u32,Arc<crate::auto_paste::Cancellation>,Arc<WritePermit>,SyncSender<Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>>),
     EditorText(i64, Arc<crate::auto_paste::Cancellation>, SyncSender<ContractResult<String>>),
     VerifyStartupCapture(StartupCapture, SyncSender<(StartupCapture, bool)>),
     Manage(HistoryManagement,PathBuf,Instant,SyncSender<ContractResult<HistoryManagementResult>>),
     SetFavorite(SetFavoriteRequest, Instant, SyncSender<ContractResult<SetFavoriteResult>>),
-    List(ListClipsRequest,SyncSender<ContractResult<ListClipsResult>>),
+    CleanBody(i64,SyncSender<ContractResult<String>>),
+    Daily(daily::Request,Instant,SyncSender<ContractResult<daily::Response>>),
+    List(ListClipsRequest,Filters,Instant,SyncSender<ContractResult<ListClipsResult>>),
     Copy(CopySource,Instant,WritePermit,SyncSender<WriteReply>),
     Text(GetClipTextRequest,SyncSender<ContractResult<GetClipTextResult>>),
     Png(i64, Instant, SyncSender<ContractResult<Vec<u8>>>),
@@ -135,6 +175,11 @@ enum Query {
     Fault(bool,SyncSender<ContractResult<()>>),
 }
 pub struct HostRuntime {
+    // The main window alone can designate the quick-panel destination for this run.
+    material_gate: Arc<Mutex<Option<String>>>,
+    devices: devices::Devices,
+    thumbnail_gate: Mutex<()>,
+    clean_preview: Mutex<Option<cleaning::Preview>>,
     pub shared:Arc<SharedRuntime>,
     queries:SyncSender<Query>,
     storage:Mutex<Option<JoinHandle<()>>>,
@@ -148,6 +193,11 @@ pub struct HostRuntime {
 struct StartupCaptureSave<'a>(&'a SharedRuntime);
 enum CaptureChange { Manual(u64), Startup(Instant) }
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+enum StorageStartup {
+    CheckingHistory(StartupCapture),
+    Ready(Option<StartupCapture>),
+}
 
 impl Drop for StartupCaptureSave<'_> {
     fn drop(&mut self) {
@@ -308,6 +358,19 @@ impl SharedRuntime {
         }
         state.reopen_after_recovery();
     }
+    // Storage serializes history changes. Publish exact committed victims before
+    // the revision invalidates selection, without holding either runtime lock.
+    fn history_changed(&self, revision: u64, pruned_ids: Vec<i64>) {
+        if !pruned_ids.is_empty() {
+            if let Some(emit) = self.pruned_events.get() {
+                emit(&HistoryPruned {
+                    clip_ids: pruned_ids.into_iter().map(|id| id.to_string()).collect(),
+                });
+            }
+        }
+        (self.events)("history_changed", revision);
+    }
+
     fn commit_one(&self,store:&mut Store)->bool{
         let gate=self.gate.lock().unwrap_or_else(|e|e.into_inner());
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
@@ -336,20 +399,48 @@ impl SharedRuntime {
         let source=s.queue.front().unwrap().snapshot.response.owner.process.clone();
         if !s.owner_allowed(source.as_deref()){s.pop_queued();s.counters.ignored+=1;drop(s);drop(gate);self.notify_status();return true;}
         let mut item=s.pop_queued().unwrap();
+        let destination = s.transfer_destination(&item.ticket).map(str::to_owned);
+        let transfer_allowed = item.snapshot.response.transfer_allowed
+            && !item.snapshot.response.cloud_marker_anomaly
+            && !item.snapshot.contains_grant && item.snapshot.internal_origin.is_none();
+        let candidate=if s.double_copy_enabled {daily::Candidate::from_capture(&item)} else {None};
+        let previous=s.previous_copy.take();
         let bytes=item.snapshot.payloads.iter().map(|p|p.data.len() as u64).sum::<u64>();
         s.storage_inflight=(1,bytes);drop(s);
         #[cfg(feature="test-fixtures")]if let Some(hook)=self.before_commit.lock().unwrap_or_else(|e|e.into_inner()).clone(){hook();}
         let source=item.snapshot.response.owner.process.clone();
         let mut snapshot=crate::store::Snapshot{capture_id:item.ticket.message.capture_id.clone(),captured_at_ms:item.captured_at_ms,source_confidence:if source.is_some(){crate::store::SourceConfidence::Owner}else{crate::store::SourceConfidence::Unknown},source_process:source,omitted_formats:std::mem::take(&mut item.snapshot.response.omitted_formats),payloads:std::mem::take(&mut item.snapshot.payloads)};
-        let result=store.insert(&snapshot);
+        let repeated=item.favorite_on_retry || matches!((&candidate,&previous),(Some(now),Some(prior)) if now.repeated(prior,store,&snapshot));
+        let result = store.insert_local(&snapshot, repeated, transfer_allowed, destination.as_deref());
+        let mut auto_favorite=None;
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.storage_inflight=(0,0);
         let history=match result {
             Ok(ack)=>{
                 s.history=ack.usage;s.storage_failed=false;
                 if s.admission == Admission::Failed { self.recover_capture_after_storage(&mut s); }
-                if ack.inserted{s.counters.persisted+=1;s.history_revision+=1;Some(s.history_revision)}else{None}
+                if ack.inserted {
+                    if repeated {
+                        auto_favorite = Some(ack.clip_id as u64);
+                    } else {
+                        s.previous_copy = candidate.map(|c| c.committed(ack.clip_id));
+                    }
+                    s.counters.persisted += 1;
+                    s.history_revision += 1;
+                    Some((s.history_revision, ack.pruned_ids))
+                } else {
+                    None
+                }
+            }
+            // A protected or oversized history cannot be fixed by retrying this
+            // capture. Report the refusal without wedging the durable-write queue.
+            Err(e) if e.code == ErrorCode::CapacityExceeded && s.retention_enabled => {
+                s.counters.overloaded += 1;
+                s.admission = Admission::Overloaded;
+                s.notice = Some(Notice::HistoryCapacity);
+                None
             }
             Err(_)=>{
+                item.favorite_on_retry=repeated;
                 item.snapshot.payloads=std::mem::take(&mut snapshot.payloads);item.snapshot.response.omitted_formats=std::mem::take(&mut snapshot.omitted_formats);
                 s.bytes+=bytes;s.queue.push_front(item);s.storage_failed=true;s.admission=Admission::Failed;s.counters.failed+=1;
                 if let Ok(usage)=store.usage(){s.history=usage;}
@@ -358,7 +449,8 @@ impl SharedRuntime {
         };
         self.queue_recovered_capture_save(&mut s);
         drop(s);drop(gate);
-        if let Some(revision)=history{(self.events)("history_changed",revision);}
+        if let Some((revision,ids))=history{self.history_changed(revision,ids);}
+        if let Some(id)=auto_favorite{(self.events)("double_copy_favorite",id);}
         self.notify_status();
         true
     }
@@ -366,6 +458,9 @@ impl SharedRuntime {
 
 impl HostRuntime {
     pub fn auto_paste_writer(self:&Arc<Self>,target:Arc<dyn crate::auto_paste::TargetValidity>)->Option<Box<dyn crate::auto_paste::PasteWrite>> {
+        self.acquire_paste_writer(Some(target))
+    }
+    pub(crate) fn acquire_paste_writer(self:&Arc<Self>,target:Option<Arc<dyn crate::auto_paste::TargetValidity>>)->Option<Box<dyn crate::auto_paste::PasteWrite>> {
         if self.shared.copy_stopping.load(Ordering::Acquire)||self.shared.copy_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){return None;}
         Some(Box::new(AutoPasteWriter{runtime:self.clone(),permit:Arc::new(WritePermit(self.shared.copy_busy.clone())),target}))
     }
@@ -398,13 +493,14 @@ impl HostRuntime {
     ) -> ContractResult<Self> {
         if !RETAINED.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){return Err(cleanup());}
         let state=Arc::new(Mutex::new(CaptureState::new(&uuid::Uuid::new_v4().simple().to_string())));
-        let shared=Arc::new(SharedRuntime{state,gate:Mutex::new(()),wake:Condvar::new(),events,favorite_events:OnceLock::new(),_instance:instance,listener_failed:std::sync::atomic::AtomicBool::new(false),cleanup_failed:std::sync::atomic::AtomicBool::new(false),native_writes:production,
+        let shared=Arc::new(SharedRuntime{state,gate:Mutex::new(()),dynamic:dynamic::State::default(),sharing:Default::default(),wake:Condvar::new(),events,favorite_events:OnceLock::new(),pruned_events:OnceLock::new(),transfer_events:OnceLock::new(),rejected_collection:Default::default(),_instance:instance,listener_failed:std::sync::atomic::AtomicBool::new(false),cleanup_failed:std::sync::atomic::AtomicBool::new(false),native_writes:production,
             copy_busy:Arc::new(AtomicBool::new(false)),copy_stopping:AtomicBool::new(false),
             copy_owner:Mutex::new(CopyOwner{owner:None,borrowers:0}),owner_idle:Condvar::new(),
             closing:Arc::new(crate::runtime::CloseControl::default()),
             cleanup_errors:Mutex::new(Vec::new()),
             settings_file:Mutex::new(None),
             startup_capture:Mutex::new(StartupCapture::without_file(start_paused)),
+            automatic_cleaning: Mutex::default(),
             startup_capture_writer:Mutex::new(0),
             manual_capture_sequence:AtomicU64::new(0),
             #[cfg(all(test,feature="test-fixtures"))]test_cleanup_attempt:Mutex::new(None),
@@ -414,17 +510,20 @@ impl HostRuntime {
             #[cfg(feature="test-fixtures")]before_policy:Mutex::new(None),
             #[cfg(feature="test-fixtures")]before_settings_replace:Mutex::new(None),
             #[cfg(all(test,feature="test-fixtures"))]before_startup_capture_write:Mutex::new(None),
+            #[cfg(all(test,feature="test-fixtures"))]before_device_write:Mutex::new(None),
         });
         let writer_shared = shared.clone();
         let startup_writer = std::thread::Builder::new().name("startup-capture-writer".into())
             .spawn(move || writer_shared.write_recovered_capture()).map_err(|_| cleanup())?;
         #[cfg(feature="test-fixtures")]let test_product=match &target{Target::Manual{product,..}=>Some(product.clone()),_=>None};
-        let(tx,rx)=mpsc::sync_channel(16);let(ready_tx,ready_rx)=mpsc::sync_channel(1);let storage_shared=shared.clone();
+        let(tx,rx)=mpsc::sync_channel(16);let(ready_tx,ready_rx)=mpsc::sync_channel(0);let storage_shared=shared.clone();
         let startup_deadline = Instant::now() + STARTUP_TIMEOUT;
         let storage=std::thread::Builder::new().name("history-storage".into()).spawn(move||{
             let settings_path=match &target{Target::File(path)=>Some(path.with_file_name("settings.json")),#[cfg(feature="test-fixtures")]Target::Manual{path,..}=>Some(path.with_file_name("settings.json")),#[cfg(feature="test-fixtures")]Target::Memory=>None};
             let preference_dir = settings_path.as_deref().and_then(Path::parent);
             let startup = StartupCapture::load(preference_dir, start_paused, &read_preference);
+            *storage_shared.automatic_cleaning.lock().unwrap_or_else(|e| e.into_inner()) =
+                automatic_cleaning::Config::load(preference_dir);
             if let Some(path)=settings_path {
                 let(file,loaded)=crate::config::SettingsFile::load(path);
                 let mut state=storage_shared.state.lock().unwrap_or_else(|e|e.into_inner());
@@ -445,14 +544,40 @@ impl HostRuntime {
             } else {
                 storage_shared.state.lock().unwrap_or_else(|e| e.into_inner()).settings_known = true;
             }
-            let opened=match target{Target::File(path)=>Store::open(&path),#[cfg(feature="test-fixtures")]Target::Memory=>Store::open_in_memory(),#[cfg(feature="test-fixtures")]Target::Manual{path,..}=>Store::open(&path)};
+            let mut startup = Some(startup);
+            // The rendezvous confirms that the host accepted maintenance before
+            // its startup deadline. A timed-out host cannot authorize deletion.
+            let accepted = std::cell::Cell::new(false);
+            let mut open = |path: &std::path::Path| Store::open_while(path, || {
+                if let Some(preference) = startup.take() {
+                    ready_tx.send(StorageStartup::CheckingHistory(preference)).map_err(|_| unavailable())?;
+                    accepted.set(true);
+                }
+                Ok(())
+            }, &|| {
+                let s = storage_shared.state.lock().unwrap_or_else(|e|e.into_inner());
+                accepted.get() && !s.stopping && !s.storage_failed
+            }, &|| {
+                if storage_shared.closing.closing() { return Err(unavailable()); }
+                Ok(())
+            });
+            let opened = match target {
+                Target::File(path) => open(&path),
+                #[cfg(feature="test-fixtures")] Target::Memory => Store::open_in_memory(),
+                #[cfg(feature="test-fixtures")] Target::Manual{path,..} => open(&path),
+            };
             let mut store=opened.ok();
-            let usage = store.as_ref().map(storage_usage);
+            let usage = store.as_ref().map(|db| {
+                let usage=storage_usage(db)?;
+                Ok::<_, ContractError>((usage,db.retention_policy()?.enabled,db.double_copy_enabled()?))
+            });
             {
                 let mut state = storage_shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                // A startup timeout keeps capture blocked for this launch.
-                if !state.storage_failed {
-                    if let Some(Ok(usage)) = usage {
+                // A failed startup or shutdown cannot be undone by a late open.
+                if !state.storage_failed && !state.stopping {
+                    if let Some(Ok((usage,retention,double_copy))) = usage {
+                        state.retention_enabled=retention;
+                        state.double_copy_enabled=double_copy;
                         state.history = usage;
                         state.storage_ready = true;
                     } else {
@@ -461,13 +586,26 @@ impl HostRuntime {
                     }
                 }
             }
-            let _=ready_tx.send(startup);
+            if ready_tx.send(StorageStartup::Ready(startup)).is_err() && accepted.get() {
+                storage_shared.notify_status();
+            }
             storage_loop(&storage_shared,&mut store,rx,read_preference);
             drop(store);
             storage_shared.notify_status();
         });
-        let runtime=Self{shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
-        let Ok(startup) = ready_rx.recv_timeout(startup_deadline.saturating_duration_since(Instant::now())) else {
+        let runtime=Self{clean_preview:Mutex::new(None),material_gate:Default::default(),devices:Default::default(),thumbnail_gate:Mutex::new(()),shared,queries:tx,storage:Mutex::new(storage.ok()),capture:Mutex::new(None),startup_writer:Mutex::new(Some(startup_writer)),data_dir,production,exit_pending:std::sync::atomic::AtomicBool::new(false),exit_ready:std::sync::atomic::AtomicBool::new(false)};
+        let receive = || ready_rx.recv_timeout(startup_deadline.saturating_duration_since(Instant::now()));
+        let initial = match receive() {
+            Ok(StorageStartup::Ready(Some(startup))) => Some((startup, false)),
+            Ok(StorageStartup::CheckingHistory(startup)) => match receive() {
+                Ok(StorageStartup::Ready(None)) => Some((startup, false)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Some((startup, true)),
+                _ => None,
+            },
+            _ => None,
+        };
+        drop(ready_rx);
+        let Some((startup, pending_history)) = initial else {
             if !production { return Err(cleanup()); }
             let mut state = runtime.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.settings_blocked = true;
@@ -480,6 +618,9 @@ impl HostRuntime {
             return Ok(runtime);
         };
         *runtime.shared.startup_capture.lock().unwrap_or_else(|e| e.into_inner()) = startup;
+        if pending_history {
+            runtime.block_startup_restore("正在检查历史记录。检查完成后，请手动开始收录。");
+        }
         if production {
             let shared=runtime.shared.clone();let(ready_tx,ready_rx)=mpsc::sync_channel(1);
             let capture=std::thread::Builder::new().name("clipboard-capture".into()).spawn(move||{
@@ -500,8 +641,9 @@ impl HostRuntime {
                         shared.worker_restart_finished(pipeline.worker_service(), result);
                     }
                     let work=pipeline.poll_capture();
+                    let template=pipeline.listener_healthy() && shared.poll_template(&mut pipeline);
                     if !pipeline.listener_healthy(){shared.listener_failed.store(true,std::sync::atomic::Ordering::Release);break;}
-                    let changed={let mut s=shared.state.lock().unwrap_or_else(|e|e.into_inner());s.worker_service=pipeline.worker_service().into();s.revision!=last_status||!matches!(work,Ok(false))};
+                    let changed={let mut s=shared.state.lock().unwrap_or_else(|e|e.into_inner());s.worker_service=pipeline.worker_service().into();template||s.revision!=last_status||!matches!(work,Ok(false))};
                     if changed{shared.notify_status();last_status=shared.state.lock().unwrap_or_else(|e|e.into_inner()).revision;}
                     shared.wake.notify_all();
                     let s=shared.state.lock().unwrap_or_else(|e|e.into_inner());
@@ -521,6 +663,9 @@ impl HostRuntime {
                 return Ok(runtime);
             }
         }
+        if pending_history {
+            return Ok(runtime);
+        }
         runtime.restore_capture_at_startup(startup_deadline, |startup| {
             let (tx, rx) = mpsc::sync_channel(1);
             runtime.queries.try_send(Query::VerifyStartupCapture(startup.clone(), tx)).ok()?;
@@ -532,7 +677,7 @@ impl HostRuntime {
 
     pub fn status(&self)->StatusResult{
         let s=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());let(items,bytes)=s.queue_usage();
-        StatusResult{revision:s.revision.to_string(),state:if s.storage_failed||s.admission==Admission::Failed{"failed"}else if s.stopping{"stopping"}else{match s.admission{Admission::Active=>"listening",Admission::Overloaded=>"overloaded",_=>"paused"}}.into(),services:ServiceReadiness{listener:if self.shared.listener_failed.load(std::sync::atomic::Ordering::Acquire){"failed"}else if s.listener_ready{"ready"}else if s.stopping{"stopped"}else{"not_started"}.into(),worker:s.worker_service.clone(),storage:if s.storage_failed{"failed"}else if s.storage_ready{"ready"}else{"stopped"}.into(),hotkey:"not_started".into(),target_observer:"not_started".into()},capture:CaptureFlags{user_enabled:s.user_enabled,admission_open:s.admission==Admission::Active,policy_epoch:s.epoch},counters:CaptureCounters{observed:s.counters.observed.to_string(),captured:s.counters.captured.to_string(),persisted:s.counters.persisted.to_string(),ignored:s.counters.ignored.to_string(),superseded:s.counters.superseded.to_string(),failed:s.counters.failed.to_string(),overloaded:s.counters.overloaded.to_string(),cancelled:s.counters.cancelled.to_string()},queue:QueueUsage{items:items as i64,bytes:bytes as i64},history:HistoryStatus{items:s.history.items,payload_bytes:s.history.payload_bytes,favorites:s.history.favorites,revision:s.history_revision.to_string()},data_dir:self.data_dir.clone(),versions:VersionsInfo{app:env!("CARGO_PKG_VERSION").into(),schema:SCHEMA_VERSION,worker_protocol:1},last_paste:None}
+        StatusResult{revision:s.revision.to_string(),state:if s.storage_failed||s.admission==Admission::Failed{"failed"}else if s.stopping{"stopping"}else{match s.admission{Admission::Active=>"listening",Admission::Overloaded=>"overloaded",_=>"paused"}}.into(),services:ServiceReadiness{listener:if self.shared.listener_failed.load(std::sync::atomic::Ordering::Acquire){"failed"}else if s.listener_ready{"ready"}else if s.stopping{"stopped"}else{"not_started"}.into(),worker:s.worker_service.clone(),storage:if s.storage_failed{"failed"}else if s.storage_ready{"ready"}else if s.stopping{"stopped"}else{"starting"}.into(),hotkey:"not_started".into(),target_observer:"not_started".into()},capture:CaptureFlags{user_enabled:s.user_enabled,admission_open:s.admission==Admission::Active,policy_epoch:s.epoch},counters:CaptureCounters{observed:s.counters.observed.to_string(),captured:s.counters.captured.to_string(),persisted:s.counters.persisted.to_string(),ignored:s.counters.ignored.to_string(),superseded:s.counters.superseded.to_string(),failed:s.counters.failed.to_string(),overloaded:s.counters.overloaded.to_string(),cancelled:s.counters.cancelled.to_string()},queue:QueueUsage{items:items as i64,bytes:bytes as i64},history:HistoryStatus{items:s.history.items,payload_bytes:s.history.payload_bytes,favorites:s.history.favorites,revision:s.history_revision.to_string()},data_dir:self.data_dir.clone(),versions:VersionsInfo{app:env!("CARGO_PKG_VERSION").into(),schema:SCHEMA_VERSION,worker_protocol:1},last_paste:None}
     }
     fn change_capture(&self,enabled:bool,change:CaptureChange)->ContractResult<Option<StartupCaptureSave<'_>>>{
         #[cfg(feature="test-fixtures")]if let Some(hook)=self.shared.before_policy.lock().unwrap_or_else(|e|e.into_inner()).clone(){hook();}
@@ -650,6 +795,14 @@ impl HostRuntime {
             Ok(startup.snapshot())
         })
     }
+    pub(crate) fn set_transfer_listener(&self, listener: TransferEvents) {
+        let _ = self.shared.transfer_events.set(listener);
+    }
+
+    pub(crate) fn set_pruned_listener(&self, listener: PrunedEvents) {
+        let _ = self.shared.pruned_events.set(listener);
+    }
+
     pub(crate) fn set_favorite_listener(&self, listener: FavoriteEvents) {
         let _ = self.shared.favorite_events.set(listener);
     }
@@ -685,13 +838,24 @@ impl HostRuntime {
             HistoryManagement::Backup {} => {}
         }
         let(tx,rx)=mpsc::sync_channel(1);
-        self.queries.try_send(Query::Manage(request,PathBuf::from(&self.data_dir),Instant::now()+Duration::from_secs(5),tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;
+        let budget = if matches!(request, HistoryManagement::Backup {}) { 9 } else { 5 };
+        self.queries.try_send(Query::Manage(request,PathBuf::from(&self.data_dir),Instant::now()+Duration::from_secs(budget),tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;
         self.shared.wake.notify_all();
         rx.recv_timeout(Duration::from_secs(10)).map_err(|_|ContractError::new(ErrorCode::Timeout,"management result unknown; refresh before another operation"))?
     }
     pub fn list(&self,request:ListClipsRequest)->ContractResult<ListClipsResult>{
+        self.search(request,Filters::default())
+    }
+    pub fn search(&self,request:ListClipsRequest,filters:Filters)->ContractResult<ListClipsResult>{
         if self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).stopping{return Err(ContractError::new(ErrorCode::Busy,"runtime is stopping"));}
-        let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::List(request,tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();rx.recv_timeout(Duration::from_secs(5)).map_err(|_|ContractError::new(ErrorCode::Timeout,"history query timed out"))?
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.queries
+            .try_send(Query::List(request, filters, deadline, tx))
+            .map_err(|_| ContractError::new(ErrorCode::Busy, "history query queue is full"))?;
+        self.shared.wake.notify_all();
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| ContractError::new(ErrorCode::Timeout, "history query timed out"))?
     }
     pub fn get_clip_text(&self,request:GetClipTextRequest)->ContractResult<GetClipTextResult>{
         let request=parse_get_clip_text_request(&serde_json::json!({"request_id":request.request_id,"clip_id":request.clip_id,"offset":request.offset}))?;
@@ -746,16 +910,26 @@ impl HostRuntime {
     fn copy_with_budget(&self,id:i64,format:WriteFormat,deadline:Instant,wait:Duration)->WriteReply{
         wait_for_copy(self.queue_copy(CopySource::Single(id, format), deadline)?, wait)
     }
-    pub fn copy_clip_text(&self,request:CopyClipTextRequest)->ContractResult<CopyClipTextResult>{
-        self.copy_clip(request, WriteFormat::Text)
+    pub fn copy_clip_text(&self, request: CopyClipTextRequest) -> ContractResult<CopyClipTextResult> {
+        let request = parse_copy_clip_text_request(&serde_json::json!({
+            "request_id": request.request_id, "clip_id": request.clip_id,
+        }))?;
+        let deadline = Instant::now() + COPY_BUDGET;
+        let result = self.queue_copy(CopySource::ReuseText(positive_id_as_i64(&request.clip_id)), deadline)
+            .and_then(|reply| wait_for_copy(reply, COPY_BUDGET));
+        Ok(copy_result(&request, result))
     }
     pub(crate) fn copy_clip(&self,request:CopyClipTextRequest,format:WriteFormat)->ContractResult<CopyClipTextResult>{
         let request=parse_copy_clip_text_request(&serde_json::json!({"request_id":request.request_id,"clip_id":request.clip_id}))?;
         let result=self.copy_with_budget(positive_id_as_i64(&request.clip_id),format,Instant::now()+Duration::from_secs(3),Duration::from_secs(3));
         Ok(copy_result(&request,result))
     }
-    pub fn copy_panel_text(&self,panel:&crate::manual_panel::PanelSessions,session:&str,request:CopyClipTextRequest)->ContractResult<CopyClipTextResult>{
-        self.copy_panel(panel, session, request, WriteFormat::Text)
+    pub fn copy_panel_text(&self, panel: &crate::manual_panel::PanelSessions, session: &str, request: CopyClipTextRequest) -> ContractResult<CopyClipTextResult> {
+        let request = parse_copy_clip_text_request(&serde_json::json!({
+            "request_id": request.request_id, "clip_id": request.clip_id,
+        }))?;
+        let source = CopySource::ReuseText(positive_id_as_i64(&request.clip_id));
+        Ok(copy_result(&request, self.copy_panel_source(panel, session, source)))
     }
     pub(crate) fn copy_panel(&self,panel:&crate::manual_panel::PanelSessions,session:&str,request:CopyClipTextRequest,format:WriteFormat)->ContractResult<CopyClipTextResult>{
         let request=parse_copy_clip_text_request(&serde_json::json!({"request_id":request.request_id,"clip_id":request.clip_id}))?;
@@ -766,11 +940,18 @@ impl HostRuntime {
     pub(crate) fn copy_panel_merged_text(
         &self, panel: &crate::manual_panel::PanelSessions, session: &str, request: CopyMergedTextRequest,
     ) -> ContractResult<CopyMergedTextResult> {
+        self.copy_panel_merged_text_with_policy(panel, session, request, true)
+    }
+
+    pub(crate) fn copy_panel_merged_text_with_policy(
+        &self, panel: &crate::manual_panel::PanelSessions, session: &str, request: CopyMergedTextRequest,
+        clean: bool,
+    ) -> ContractResult<CopyMergedTextResult> {
         let request = parse_copy_merged_text_request(&serde_json::json!({
             "request_id": request.request_id, "clip_ids": request.clip_ids,
         }))?;
         let ids = request.clip_ids.iter().map(|id| positive_id_as_i64(id)).collect();
-        let result = self.copy_panel_source(panel, session, CopySource::MergedText(ids));
+        let result = self.copy_panel_source(panel, session, CopySource::MergedText(ids, clean));
         Ok(match result {
             Ok(_) => CopyMergedTextResult::new(request, CopyOutcome::Copied, None, None),
             Err(failure) => CopyMergedTextResult::new(request, failure.outcome(), Some(failure.error.code),
@@ -908,7 +1089,7 @@ impl HostRuntime {
         result
     }
     #[cfg(feature="test-fixtures")]
-    pub fn queue_test_query(&self,request:ListClipsRequest)->ContractResult<Receiver<ContractResult<ListClipsResult>>>{let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::List(request,tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();Ok(rx)}
+    pub fn queue_test_query(&self,request:ListClipsRequest)->ContractResult<Receiver<ContractResult<ListClipsResult>>>{let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::List(request,Filters::default(),Instant::now()+Duration::from_secs(5),tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();Ok(rx)}
     #[cfg(feature="test-fixtures")]
     pub fn queue_test_text_query(&self,request:GetClipTextRequest)->ContractResult<Receiver<ContractResult<GetClipTextResult>>>{let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::Text(request,tx)).map_err(|_|ContractError::new(ErrorCode::Busy,"history query queue is full"))?;self.shared.wake.notify_all();Ok(rx)}
     #[cfg(feature="test-fixtures")]
@@ -921,6 +1102,9 @@ impl HostRuntime {
     pub fn set_test_fault(&self,enabled:bool)->ContractResult<()> {let(tx,rx)=mpsc::sync_channel(1);self.queries.try_send(Query::Fault(enabled,tx)).map_err(|_|unavailable())?;self.shared.wake.notify_all();rx.recv_timeout(Duration::from_secs(3)).map_err(|_|unavailable())?}
     pub fn begin_shutdown(&self,deadline:Instant){
         {let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.closing.publish(deadline);state.stop_observing();}
+        self.devices.begin_close();
+        self.shared.sharing.seal();
+        self.shared.dynamic.clear();
         self.shared.revoke_copy_owner();
         self.shared.wake.notify_all();
         self.shared.notify_settings();
@@ -935,20 +1119,25 @@ impl HostRuntime {
     pub fn shutdown_until(&self,deadline:Instant)->ContractResult<()> {
         if self.shared.closing.current().1!=Some(deadline){self.begin_shutdown(deadline);}
         let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
-        while state.settings_saving || state.startup_capture_writes.saving != 0 {
+        while state.settings_saving || state.startup_capture_writes.saving != 0 || state.automatic_cleaning_saving {
             let remaining=deadline.saturating_duration_since(Instant::now());if remaining.is_zero(){break;}
             state=self.shared.wake.wait_timeout(state,remaining).unwrap_or_else(|e|e.into_inner()).0;
         }
         let settings_pending=state.settings_saving;
-        let startup_pending=state.startup_capture_writes.saving != 0;drop(state);
+        let startup_pending=state.startup_capture_writes.saving != 0;
+        let automatic_cleaning_pending=state.automatic_cleaning_saving;
+        drop(state);
+        let devices = self.devices.shutdown(deadline, &self.shared);
         let capture=finish_thread(&self.capture,deadline,&self.shared.cleanup_failed);
         let storage=finish_thread(&self.storage,deadline,&self.shared.cleanup_failed);
         let writer = finish_thread(&self.startup_writer, deadline, &self.shared.cleanup_failed);
         let terminal=self.shared.cleanup_failed.load(Ordering::Acquire);
-        if capture.is_err()||storage.is_err()||writer.is_err()||terminal||settings_pending||startup_pending{
+        if devices.is_err()||capture.is_err()||storage.is_err()||writer.is_err()||terminal||settings_pending||startup_pending||automatic_cleaning_pending{
             let mut errors=self.shared.cleanup_errors.lock().unwrap_or_else(|e|e.into_inner()).clone();
             if capture.is_err(){errors.push("抓取资源仍在回收或已失败".into());}if storage.is_err(){errors.push("存储资源仍在回收或已失败".into());}
+            if devices.is_err(){errors.push("局域网同步资源仍在回收或已失败".into());}
             if settings_pending{errors.push("设置保存仍在结束；尚不能退出".into());}
+            if automatic_cleaning_pending{errors.push("自动清洗设置仍在保存；尚不能退出".into());}
             if startup_pending{errors.push("启动恢复设置仍在保存；尚不能退出".into());}
             else if writer.is_err(){errors.push("启动恢复设置写入线程仍在回收或已失败".into());}
             if self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).storage_failed{errors.push("保存失败，已接纳队列仍保留".into());}
@@ -986,25 +1175,49 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySo
     let synthetic=false;
     if !shared.native_writes&&!synthetic{return Err(ContractError::new(ErrorCode::PermissionUnknown,"native clipboard writes are disabled in synthetic tests").into());}
     let store = store.as_ref().ok_or_else(unavailable)?;
+    use crate::clipboard::origin::PreparedFormat;
+    let policy_epoch = match &source {
+        CopySource::Material { policy_epoch, .. } => *policy_epoch,
+        _ => None,
+    };
     let (format, data) = match source {
-        CopySource::Single(id, WriteFormat::Text) => {
+        CopySource::Single(id, WriteFormat::Text) | CopySource::ReuseText(id) => {
             let clip = store.get(id)?.ok_or_else(|| ContractError::new(ErrorCode::NotFound, "clip not found"))?;
             let text = clip.snapshot.payloads.into_iter().find(|payload| payload.format_name == "CF_UNICODETEXT")
                 .ok_or_else(|| ContractError::invalid_input("clip has no Unicode text"))?;
             crate::clipboard::capture::validate_payloads(std::slice::from_ref(&text))
                 .map_err(|_| ContractError::invalid_input("invalid clipboard text"))?;
-            (WriteFormat::Text, text.data)
+            let data = if matches!(source, CopySource::ReuseText(_)) {
+                let body = clip.text_full.as_deref().ok_or_else(|| ContractError::invalid_input("clip has no Unicode text"))?;
+                let cleaned = match shared.cleaning_policy()? {
+                    Some(rules) => rules.reuse(store, id, body, deadline)?,
+                    None => None,
+                };
+                cleaned.map_or(text.data, |clean| automatic_cleaning::encode(&clean))
+            } else {
+                text.data
+            };
+            (PreparedFormat::Text, data)
         }
         CopySource::Single(id, WriteFormat::Png) => {
             let data = store.get_png(id)?;
-            crate::png_clip::validate(&data)?;
-            (WriteFormat::Png, data)
+            let dib = crate::png_clip::dib::from_png(&data)?;
+            (PreparedFormat::Png { dib }, data)
         }
-        CopySource::MergedText(ids) => {
+        CopySource::Material { data, html: Some(html), .. } => (PreparedFormat::Html { fallback: data }, html),
+        CopySource::Material { data, html: None, .. } => (PreparedFormat::Text, data),
+        CopySource::MergedText(ids, clean) => {
             if shared.state.lock().unwrap_or_else(|e| e.into_inner()).storage_failed {
                 return Err(unavailable().into());
             }
-            (WriteFormat::Text, store.get_merged_utf16_text(&ids)?)
+            let policy = if clean { shared.cleaning_policy()? } else { None };
+            let data = match policy {
+                Some(rules) => store.get_merged_utf16_text_with(&ids, |id, text| {
+                    rules.reuse(store, id, text, deadline)
+                })?,
+                None => store.get_merged_utf16_text(&ids)?,
+            };
+            (PreparedFormat::Text, data)
         }
     };
     before_write()?;
@@ -1031,7 +1244,15 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySo
             Ok(())
         },true)
     } else {
-        crate::clipboard::origin::write_registered_payload(writer.as_mut(),owner.owner,counter,&marker,format,&data,before_write)
+        crate::clipboard::origin::write_registered_payload(writer.as_mut(),owner.owner,counter,&marker,format,&data,||{
+            // OpenClipboard can block. Revalidate a clipboard-derived preview at
+            // the last reversible step, after waiting for the native handle.
+            if let Some(epoch)=policy_epoch {
+                let state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+                dynamic::check_state(&state,epoch)?;
+            }
+            before_write()
+        })
     };
     // Native writer Drop may finish a failed close. Keep the listener borrowed
     // through that cleanup and the final origin-registry transition.
@@ -1041,11 +1262,11 @@ fn execute_copy_checked(shared:&SharedRuntime,store:&Option<Store>,source:CopySo
     receipt=attempt.receipt;attempt.result.map_err(CopyFailure::from)
     })();(result,receipt)
 }
-struct AutoPasteWriter {runtime:Arc<HostRuntime>,permit:Arc<WritePermit>,target:Arc<dyn crate::auto_paste::TargetValidity>}
+struct AutoPasteWriter {runtime:Arc<HostRuntime>,permit:Arc<WritePermit>,target:Option<Arc<dyn crate::auto_paste::TargetValidity>>}
 impl crate::auto_paste::PasteWrite for AutoPasteWriter {
     fn write(&mut self,clip:&str,baseline:u32,cancel:Arc<crate::auto_paste::Cancellation>)->Result<crate::auto_paste::Receipt,crate::auto_paste::ClipboardFact>{
         use crate::auto_paste::ClipboardFact;
-        if !cancel.bind_target(self.target.clone())||!cancel.write_valid(){return Err(ClipboardFact::NotWritten);}
+        if self.target.as_ref().is_some_and(|target| !cancel.bind_target(target.clone())) || !cancel.write_valid(){return Err(ClipboardFact::NotWritten);}
         let request=parse_copy_clip_text_request(&serde_json::json!({"request_id":"auto-paste","clip_id":clip})).map_err(|_|ClipboardFact::NotWritten)?;
         let(tx,rx)=mpsc::sync_channel(1);
         let deadline=cancel.deadline();
@@ -1105,7 +1326,6 @@ fn manage_on_storage(shared:&SharedRuntime,store:&mut Option<Store>,request:Hist
     let db=store.as_mut().ok_or_else(unavailable)?;
     let usage = db.usage()?;
     let changed = || ContractError::new(ErrorCode::Busy, "history changed; refresh before confirming");
-    let mut backup_path = None;
     let (deleted, usage) = match request {
         HistoryManagement::Delete { clip_id, expected_items } => {
             if usage.items as u64 != expected_items { return Err(changed()); }
@@ -1119,15 +1339,33 @@ fn manage_on_storage(shared:&SharedRuntime,store:&mut Option<Store>,request:Hist
             db.clear_history()?
         }
         HistoryManagement::Backup {} => {
+            // The storage thread still owns SQLite. Let closing and capture
+            // policy changes publish while it validates and copies the snapshot.
+            let epoch = state.epoch;
+            drop(state);
+            drop(_gate);
+            let checkpoint = || {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.stopping || shared.closing.closing() || state.epoch != epoch
+                    || state.storage_failed || state.user_enabled || state.queue_usage().0 != 0 {
+                    return Err(ContractError::new(ErrorCode::Busy, "backup cancelled"));
+                }
+                if Instant::now() >= deadline {
+                    return Err(ContractError::new(ErrorCode::Timeout, "backup deadline reached"));
+                }
+                Ok(())
+            };
             let backups = directory.join("backups");
             std::fs::create_dir_all(&backups).map_err(|_| unavailable())?;
             let path = backups.join(format!("history-{}.sqlite3", uuid::Uuid::new_v4()));
-            db.backup_to(&path)?;
-            backup_path = Some(path.display().to_string());
-            (0, usage)
+            db.backup_while(&path, &checkpoint)?;
+            return Ok(HistoryManagementResult {
+                items: usage.items as u64, favorites: usage.favorites as u64,
+                deleted: 0, backup_path: Some(path.display().to_string()),
+            });
         }
     };
-    let result = HistoryManagementResult { items: usage.items as u64, favorites: usage.favorites as u64, deleted, backup_path };
+    let result = HistoryManagementResult { items: usage.items as u64, favorites: usage.favorites as u64, deleted, backup_path: None };
     state.history = usage;
     let revision = if deleted != 0 {
         state.history_revision += 1;
@@ -1174,11 +1412,30 @@ fn favorite_on_storage(
 fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<Query>,read_preference:impl Fn(&Path)->std::io::Result<Option<Vec<u8>>>){
     loop {
         for _ in 0..4 {match queries.try_recv(){
+            Ok(Query::Device(work, deadline, reply)) => {
+                let _ = reply.send(devices::on_storage(shared, store, work, deadline));
+            }
             Ok(Query::AutoCopy(id,baseline,cancel,permit,reply))=>{
                 use crate::auto_paste::ClipboardFact;
-                let(result,receipt)=execute_copy_checked(shared,store,CopySource::Single(id, WriteFormat::Text),cancel.deadline(),Some((baseline,cancel)));
+                let(result,receipt)=execute_copy_checked(shared,store,CopySource::ReuseText(id),cancel.deadline(),Some((baseline,cancel.clone())));
+                if matches!(&result, Err(f) if !f.may_have_written && f.error.code == ErrorCode::CleaningFailed) {
+                    cancel.mark_cleaning_failure();
+                }
                 let result=match result{Ok(_)=>receipt.ok_or(ClipboardFact::Unknown),Err(f)=>Err(if f.error.code==ErrorCode::ClipboardChanged{ClipboardFact::Changed}else if f.may_have_written{ClipboardFact::Unknown}else{ClipboardFact::NotWritten})};
                 drop(permit);let _=reply.send(result);shared.wake.notify_all();
+            }
+            Ok(Query::MaterialImages(revision, ids, deadline, reply)) => {
+                let result = materials::storage(shared, store, deadline).and_then(|db| {
+                    if let [id] = ids.as_slice() {
+                        db.material_png(&revision, id).map(|data| materials::Images::from([(id.clone(), data)]))
+                    } else {
+                        db.material_images(&revision, &ids)
+                    }
+                });
+                let _ = reply.send(result);
+            }
+            Ok(Query::Library(request, deadline, reply)) => {
+                let _ = reply.send(materials::on_storage(shared,store,request,deadline));
             }
             Ok(Query::VerifyStartupCapture(mut startup, reply)) => {
                 let current = startup.startup_file_current(&read_preference);
@@ -1193,14 +1450,39 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
                 let result = favorite_on_storage(shared, store, request, deadline);
                 let _ = reply.send(result);
             }
-            Ok(Query::List(request,reply))=>{let _=reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s|s.list_recent(&request)));}
+            Ok(Query::CleanBody(id,reply))=>{
+                let result=store.as_ref().ok_or_else(unavailable)
+                    .and_then(|db|db.stored_unicode_text(id))
+                    .and_then(|body|body.ok_or_else(||ContractError::invalid_input("no Unicode text")));
+                let _=reply.send(result);
+            }
+            Ok(Query::Daily(request,deadline,reply))=>{let _=reply.send(daily::on_storage(shared,store,request,deadline));}
+            Ok(Query::List(request, filters, deadline, reply)) => {
+                let _ = reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s| {
+                    s.search_while_current(&request, &filters, move || Instant::now() >= deadline)
+                }));
+            }
             Ok(Query::Text(request,reply))=>{let _=reply.send(store.as_ref().ok_or_else(unavailable).and_then(|s|s.get_clip_text(&request)));}
             Ok(Query::EditorText(id, cancel, reply)) => {
                 let result = if cancel.valid() {
-                    store.as_ref().ok_or_else(unavailable).and_then(|s| s.editor_paste_text(id))
+                    (|| {
+                        let store = store.as_ref().ok_or_else(unavailable)?;
+                        let original = store.editor_paste_text(id)?;
+                        let cleaned = match shared.cleaning_policy()? {
+                            Some(rules) => rules.reuse(store, id, &original, cancel.deadline())?,
+                            None => None,
+                        };
+                        if !cancel.valid() {
+                            return Err(ContractError::new(ErrorCode::TargetChanged, "editor paste no longer active"));
+                        }
+                        Ok(cleaned.unwrap_or(original))
+                    })()
                 } else {
                     Err(ContractError::new(ErrorCode::TargetChanged, "editor paste no longer active"))
                 };
+                if matches!(&result, Err(e) if e.code == ErrorCode::CleaningFailed) {
+                    cancel.mark_cleaning_failure();
+                }
                 let _ = reply.send(result);
             }
             Ok(Query::Png(id, deadline, reply)) => {
@@ -1219,6 +1501,7 @@ fn storage_loop(shared:&SharedRuntime,store:&mut Option<Store>,queries:Receiver<
             Ok(Query::Fault(enabled,reply))=>{let _=reply.send(store.as_mut().ok_or_else(unavailable).and_then(|s|s.set_test_commit_fault(enabled)));}
             Err(_)=>break,
         }}
+        shared.dynamic.expire(Instant::now());
         let wrote=store.as_mut().is_some_and(|s|shared.commit_one(s));
         let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
         if state.stopping&&state.queue_usage().0==0{state.storage_ready=false;break;}

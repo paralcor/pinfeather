@@ -1,0 +1,75 @@
+.lan-settings > summary,
+.lan-relocate > summary {
+  width: fit-content;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.lan-settings .lan-panel,
+.lan-pair,
+.lan-settings fieldset,
+.lan-verification,
+.lan-revoke,
+.lan-send,
+.lan-confirmation {
+  display: grid;
+  gap: var(--gap);
+  min-width: 0;
+}
+.lan-panel,
+.lan-relocate[open] > form { margin-block-start: var(--gap); }
+.lan-settings :is(p, h3), .lan-send p { margin: 0; overflow-wrap: anywhere; }
+.lan-settings h3 { font-size: 14px; }
+.lan-settings fieldset {
+  margin-inline: 0;
+  padding: var(--gap);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.lan-settings legend { padding-inline: 4px; }
+.lan-settings fieldset button,
+.lan-verification button,
+.lan-revoke > button,
+.lan-send > button { justify-self: start; }
+.lan-address-fields,
+.lan-settings .lan-queue {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 152px), 1fr));
+  gap: var(--gap);
+}
+.lan-address-fields label { display: grid; gap: 4px; min-width: 0; }
+.lan-address-fields :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 6px;
+  color: var(--foreground);
+  background: var(--card);
+  border: 1px solid var(--input);
+  border-radius: var(--radius-sm);
+  font: inherit;
+}
+.lan-settings :is(summary, input, select, button):focus-visible,
+.lan-send button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.lan-verification samp {
+  padding: var(--gap);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--muted);
+  font: 600 1rem "Cascadia Code", Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+.lan-actions { display: flex; flex-wrap: wrap; gap: var(--gap); }
+.lan-actions:empty { display: none; }
+.lan-settings .lan-queue { margin: 0; }
+.lan-settings .lan-queue div { min-width: 0; }
+.lan-settings .lan-queue dd { margin: 0; font-weight: 600; }
+.lan-confirmation {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: var(--gap);
+  background: var(--muted);
+}

@@ -1,0 +1,69 @@
+/* Keep the native dialog's single vertical scrollbar and scroll columns independently. */
+.library:has(.collection-board) { width: min(1140px, calc(100vw - 32px)); }
+.collection-board, .board-selection { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.collection-board .library-actions button { padding: 5px 8px; }
+.board-track {
+  display: flex;
+  align-items: stretch;
+  gap: var(--gap);
+  overflow-x: auto;
+  padding: 2px 2px 8px;
+  scroll-padding: 6px;
+}
+.board-column {
+  flex: 1 0 min(224px, 100%);
+  min-width: 0;
+  padding: var(--pad);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--muted);
+}
+.board-column[data-current="true"] { border-color: var(--primary); }
+.board-column button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  text-align: start;
+  width: 100%;
+  padding: var(--pad);
+  border-color: var(--border);
+}
+.board-column button:focus-visible { outline-offset: 1px; }
+.board-column .board-title {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  background: transparent;
+  border-color: transparent;
+  font-weight: 600;
+  padding: 4px;
+}
+.board-title[aria-pressed="true"] { color: var(--primary); }
+.board-title bdi { overflow-wrap: anywhere; }
+.board-count, .board-column .library-number {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.board-items {
+  display: grid;
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  gap: 6px;
+  max-height: clamp(126px, 34dvh, 380px);
+  overflow-y: auto;
+  scroll-padding: 6px;
+}
+.board-items button[aria-pressed="true"] { border-color: var(--primary); background: var(--selected); }
+.board-column > .library-hint { text-align: center; padding: 20px 0; }
+.board-selection { gap: var(--gap); }
+.board-selection .preview-body { min-height: 54px; max-height: clamp(96px, 20dvh, 220px); }
+.board-transfer label { max-width: 400px; }
+@container (max-width: 430px) {
+  .library:has(.collection-board) .library-content { padding: 8px; }
+  .board-transfer label { flex-basis: 100%; }
+  .board-column { flex-basis: min(190px, 100%); }
+  .board-column .board-title { grid-template-columns: auto minmax(0, 1fr); }
+  .board-count { grid-column: 2; }
+}

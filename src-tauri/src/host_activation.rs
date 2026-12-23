@@ -159,12 +159,22 @@ pub(crate) fn launch(args: &HostArgs) -> Result<Launch, String> {
         || args.editor_observation.is_some()
         || args.enable_auto_paste_p1
         || args.native_editor.is_some();
-    start(&args.data_dir, special, BUDGET).map_err(|error| format!("host activation: {error}"))
+    let profile = if args.isolated_preview {
+        Profile::open_preview(&args.data_dir)
+    } else {
+        Profile::open(&args.data_dir)
+    }.map_err(|e|format!("--data-dir {}: {e}", args.data_dir.display()))?;
+    start_profile(profile, special, BUDGET).map_err(|error| format!("host activation: {error}"))
 }
 
+#[cfg(test)]
 fn start(path: &Path, special: bool, budget: Duration) -> io::Result<Launch> {
     let profile = Profile::open(path)
         .map_err(|error| io::Error::other(format!("--data-dir {}: {error}", path.display())))?;
+    start_profile(profile, special, budget)
+}
+
+fn start_profile(profile: Profile, special: bool, budget: Duration) -> io::Result<Launch> {
     let deadline = Deadline::after(budget)?;
     let gate = ElectionGate::acquire(&profile.digest, deadline)?;
     deadline.remaining()?;

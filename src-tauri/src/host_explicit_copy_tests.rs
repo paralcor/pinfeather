@@ -1,4 +1,6 @@
 //! Only synthetic handles and memory SQLite. The unit under test is the host queue.
+#[path = "delivery_tests.rs"]
+mod delivery_tests;
 use super::*;
 use crate::clipboard::{capture::*,origin::Classification,protocol::WorkerMessage};
 use base64::{Engine,engine::general_purpose::STANDARD};
@@ -7,7 +9,10 @@ use std::{collections::BTreeMap,sync::atomic::{AtomicUsize,AtomicU32}};
 #[derive(Default)]
 struct Written { calls:usize,created:usize,next:usize,owned:BTreeMap<usize,Vec<u8>>,transferred:Vec<(String,Vec<u8>)>,freed:usize,closed:usize,dropped:usize,emptied:usize }
 struct Control { fail:AtomicUsize,block:AtomicUsize,sequence:AtomicU32,entered:mpsc::SyncSender<()>,release:Mutex<mpsc::Receiver<()>>,written:Mutex<Written>,owner_alive:Arc<AtomicBool>,owner_violation:AtomicBool,target_valid:AtomicBool,stamp_fail:AtomicBool,write_close_advance:AtomicBool,external_on_close:AtomicUsize,clipboard_owner:AtomicUsize,confirm_close_advance:AtomicBool,receipt_open_barrier:AtomicBool,attest_fail:AtomicBool }
-impl crate::auto_paste::TargetValidity for Control {fn valid(&self)->bool{self.target_valid.load(Ordering::Acquire)}}
+impl crate::auto_paste::TargetValidity for Control {
+    fn valid(&self)->bool{self.target_valid.load(Ordering::Acquire)}
+    fn desktop_ime_epoch(&self) -> Option<u32> { Some(1) }
+}
 struct MockWriter {control:Arc<Control>,step:usize}
 impl MockWriter {
     fn check(&mut self)->ContractResult<()> {
@@ -79,9 +84,58 @@ impl Drop for MockWriter {
 }
 struct Fixture {runtime:Arc<HostRuntime>,control:Arc<Control>,entered:mpsc::Receiver<()>,release:mpsc::SyncSender<()>,committed:mpsc::Receiver<()>}
 impl Drop for Fixture {fn drop(&mut self){let _=self.release.try_send(());let _=self.runtime.shutdown(Duration::from_secs(2));}}
+#[test]
+fn material_copy_uses_validated_history_and_origin_writer() {
+    use crate::store::library::{LibraryRequest,Collection};
+    use super::materials::{Action,Delivery};
+    let f=fixture(vec![text("原文📌")]);
+    let mut library=f.runtime.materials(LibraryRequest::Load).unwrap();
+    let id=uuid::Uuid::new_v4().to_string();
+    library.collections.push(Collection{id:id.clone(),name:"示例".into(),items:vec![]});
+    let saved=f.runtime.materials(LibraryRequest::Save{library}).unwrap();
+    let appended=f.runtime.materials(LibraryRequest::Append{revision:saved.revision,collection_id:id.clone(),clip_ids:vec!["1".into()]}).unwrap();
+    let req=Delivery{op:Action::Copy,revision:appended.revision,collection_id:id,template_id:None,params:Default::default(),share_generation:None};
+    assert_eq!(f.runtime.deliver(req).unwrap().text,"原文📌");
+    let result=f.control.written.lock().unwrap();
+    assert_eq!(result.emptied,1);
+    let data=&result.transferred.iter().find(|(name,_)|name=="CF_UNICODETEXT").unwrap().1;
+    assert_eq!(data,&"原文📌".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    assert!(result.transferred.len()>=2);
+}
+
+#[test]
+fn grants_in_any_text_format_never_reach_history() {
+    let token = "0123456789ab4def8123456789abcdef.0123456789ab4defa123456789abcdef";
+    let html = || WireFormat{name:"HTML Format".into(),data:STANDARD.encode(format!("<i>{token}</i>"))};
+    let rich=|body:String|WireFormat{name:"HTML Format".into(),data:STANDARD.encode(body)};
+    for formats in [vec![html()],vec![text("unrelated"),html()],vec![text(token)],
+        vec![rich(token.replace('.', "&#46;"))],vec![rich(token.replace('.', "&#x2E;"))],
+        vec![rich(token.replace('.', "</span><span>.</span><b>"))],
+        vec![rich(format!(r#"<a title="{}">link</a>"#,token.replace('.', "&period;")))],
+        vec![rich(token.replace('4', "&#52;"))],
+        vec![rich(token.replace('.', "<span hidden>x</span>&#46;"))],
+        vec![rich(token.replacen("ab", "a<span style='display: none'><span>x</span></span>b", 1))],
+        vec![rich(token.replace('.', "<style>strong{color:red}</style>&period;"))]] {
+        let rt=HostRuntime::for_test_memory(Arc::new(|_,_|{})).unwrap();
+        rt.set_enabled(true).unwrap();
+        rt.inject_response(1,response(formats)).unwrap();
+        let status=rt.status();
+        assert_eq!(status.counters.ignored,"1");
+        assert_eq!((status.history.items,status.queue.items),(0,0));
+        rt.shutdown(Duration::from_secs(2)).unwrap();
+    }
+}
+
 fn fixture(formats:Vec<WireFormat>)->Fixture {
+    copy_fixture(formats, None)
+}
+fn copy_fixture(formats: Vec<WireFormat>, directory: Option<&Path>) -> Fixture {
     let(tx,rx)=mpsc::sync_channel(8);
-    let runtime=Arc::new(HostRuntime::for_test_memory(Arc::new(move|name,_|{if name=="history_changed"{let _=tx.try_send(());}})).unwrap());
+    let events: Events = Arc::new(move|name,_|{if name=="history_changed"{let _=tx.try_send(());}});
+    let runtime = Arc::new(match directory {
+        Some(dir) => HostRuntime::for_test_file(dir.join("history.sqlite3"), events),
+        None => HostRuntime::for_test_memory(events),
+    }.unwrap());
     let(entered_tx,entered)=mpsc::sync_channel(1);let(release,release_rx)=mpsc::sync_channel(1);
     let control=Arc::new(Control{fail:AtomicUsize::new(0),block:AtomicUsize::new(0),sequence:AtomicU32::new(50),entered:entered_tx,release:Mutex::new(release_rx),written:Mutex::new(Written::default()),owner_alive:Arc::new(AtomicBool::new(true)),owner_violation:AtomicBool::new(false),target_valid:AtomicBool::new(true),stamp_fail:AtomicBool::new(false),write_close_advance:AtomicBool::new(false),external_on_close:AtomicUsize::new(0),clipboard_owner:AtomicUsize::new(99),confirm_close_advance:AtomicBool::new(false),receipt_open_barrier:AtomicBool::new(false),attest_fail:AtomicBool::new(false)});
     let c=control.clone();*runtime.shared.test_writer.lock().unwrap()=Some(Arc::new(move||{c.written.lock().unwrap().created+=1;Ok(Box::new(MockWriter{control:c.clone(),step:0}))}));
@@ -126,6 +180,85 @@ mod editor_paste {
         fn publish(&self, _: &PanelSnapshot) -> Result<(), String> { Ok(()) }
     }
 
+    #[test]
+    fn followup_quick_collection_checks_the_body_and_reports_what_was_saved() {
+        use crate::store::library::{Collection, LibraryRequest};
+        let png = crate::png_clip::sample_png(3, 2);
+        for (body, with_png) in [("", true), (" \t\r\n　", true), ("正文", true), ("  ", false)] {
+            let mut formats = vec![text(body)];
+            if with_png { formats.push(png_wire(&png)); }
+            let data = fixture(formats);
+            let rt = &data.runtime;
+            let mut library = rt.materials(LibraryRequest::Load).unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            library.collections.push(Collection { id: id.clone(), name: "示例".into(), items: vec![] });
+            let before = rt.materials(LibraryRequest::Save { library }).unwrap();
+            let panel = PanelSessions::new(true);
+            let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+            panel.ready(&session, &TestWindow).unwrap();
+            if with_png {
+                let explicit = rt.materials(LibraryRequest::AppendMixed {
+                    revision: before.revision.clone(), collection_id: id.clone(),
+                    clip_ids: vec!["1".into()], png_ids: vec![],
+                });
+                if body.trim().is_empty() {
+                    assert_eq!(explicit.unwrap_err().code, ErrorCode::InvalidInput);
+                    assert_eq!(rt.materials(LibraryRequest::Load).unwrap(), before);
+                } else {
+                    let explicit = explicit.expect("explicit text choice must work without any PNG selections");
+                    assert!(explicit.collections[0].items[0].png.is_none());
+                    assert_eq!(explicit.collections[0].items[0].text, body);
+                }
+            }
+            let before = rt.materials(LibraryRequest::Load).unwrap();
+            rt.choose_collection(&before.revision, Some(id)).unwrap();
+            let result = rt.append_to_current(&panel, &session, "1".into());
+            let after = rt.materials(LibraryRequest::Load).unwrap();
+            if !with_png {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, ErrorCode::InvalidInput);
+                assert!(error.message.contains("neither nonblank Unicode text nor a valid PNG"));
+                assert_eq!(after, before);
+                continue;
+            }
+            let kind = if body.trim().is_empty() { "png" } else { "text" };
+            assert_eq!(serde_json::json!(result.unwrap()), serde_json::json!(["示例", kind]));
+            assert_eq!(after.collections[0].items.len(), before.collections[0].items.len() + 1);
+            let saved = after.collections[0].items.last().unwrap();
+            assert_eq!(saved.png.is_some(), body.trim().is_empty());
+            assert_eq!(saved.text, if body.trim().is_empty() { "" } else { body });
+            assert_eq!(data.control.written.lock().unwrap().emptied, 0);
+        }
+    }
+
+    #[test]
+    fn quick_collection_requires_a_current_selection_and_live_panel() {
+        use crate::store::library::{Collection, LibraryRequest};
+        let data = fixture(vec![text("保留历史原文")]);
+        let rt = &data.runtime;
+        let mut library = rt.materials(LibraryRequest::Load).unwrap();
+        let uuid = uuid::Uuid::new_v4().to_string();
+        library.collections.push(Collection { id: uuid.clone(), name: "项目".into(), items: vec![] });
+        let before = rt.materials(LibraryRequest::Save { library }).unwrap();
+        let panel = PanelSessions::new(true);
+        let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+        panel.ready(&session, &TestWindow).unwrap();
+        assert_eq!(rt.append_to_current(&panel, &session, "1".into()).unwrap(), None);
+        assert!(rt.choose_collection("0", Some(uuid.clone())).is_err());
+        rt.choose_collection(&before.revision, Some(uuid.clone())).unwrap();
+        assert!(rt.append_to_current(&panel, "expired", "1".into()).is_err());
+        assert_eq!(rt.materials(LibraryRequest::Load).unwrap(), before);
+        assert_eq!(rt.append_to_current(&panel, &session, "1".into()).unwrap(),
+            Some(("项目".into(), materials::AppendedMaterial::Text)));
+        let mut saved = rt.materials(LibraryRequest::Load).unwrap();
+        assert_eq!(saved.collections[0].items.len(), 1);
+        assert_eq!(saved.collections[0].items[0].text, "保留历史原文");
+        saved.collections.clear();
+        rt.materials(LibraryRequest::Save { library: saved }).unwrap();
+        assert_eq!(rt.append_to_current(&panel, &session, "1".into()).unwrap(), None);
+        assert_eq!(data.control.written.lock().unwrap().emptied, 0);
+    }
+
     struct Editor {
         commits: Mutex<Vec<(String, String, String)>>,
         reply: Option<EditorResult>,
@@ -153,6 +286,372 @@ mod editor_paste {
         host.bind_editor_fixture(&session_id, target);
         panel.ready(&session_id, &TestWindow).unwrap();
         Request { session_id, request_id: "editor-1".into(), clip_id: "1".into() }
+    }
+
+    struct DesktopFixturePorts {
+        io: Arc<AutoPorts>,
+        panel: Arc<PanelSessions>,
+        boundary: Box<dyn Fn(&str) + Send + Sync>,
+        held_trigger: bool,
+    }
+    impl crate::auto_paste::Ports for DesktopFixturePorts {
+        fn sequence(&self) -> Option<u32> { self.io.sequence() }
+        fn writer(&self) -> Option<Box<dyn crate::auto_paste::PasteWrite>> { self.io.runtime.acquire_paste_writer(None) }
+        fn observe(&self, _: &crate::auto_paste::Target, _: &Cancellation) -> Option<crate::auto_paste::Observation> {
+            Some(desktop_observation())
+        }
+        fn hide(&self, session: &str, cancel: &Cancellation) -> bool {
+            self.hide_copied(session, cancel)
+        }
+        fn hide_copied(&self, session: &str, _: &Cancellation) -> bool {
+            self.panel.hide(session, &TestWindow, false).is_ok()
+        }
+        fn restore(&self, _: &crate::auto_paste::Target, _: &Cancellation) -> bool {
+            (self.boundary)("after_hide"); true
+        }
+        fn released(&self, cancel: &Cancellation) -> bool {
+            use crate::platform::auto_paste::{relevant_keys_released, wait_release};
+            let start = std::time::Instant::now();
+            let elapsed = std::cell::Cell::new(0);
+            let released = || relevant_keys_released(u32::from(b'K'), |key| self.held_trigger && key == i32::from(b'K'));
+            wait_release(cancel, || start + Duration::from_millis(elapsed.get()), released, || elapsed.set(elapsed.get()+1))
+        }
+        fn ready_to_send(&self, _: &crate::auto_paste::Target, _: &Cancellation) -> bool {
+            (self.boundary)("before_dispatch"); true
+        }
+        fn send(&self) -> u32 { self.io.send() }
+    }
+    fn desktop_observation() -> crate::auto_paste::Observation {
+        crate::auto_paste::Observation { editable_edge: false, ime: crate::auto_paste::Ime::Idle, ..auto_observation() }
+    }
+
+    #[test]
+    fn followup_hotkey_target_changed_click_allows_only_a_fresh_enter_copy() {
+        struct ChangedIme;
+        impl crate::auto_paste::TargetValidity for ChangedIme {
+            fn valid(&self) -> bool { true }
+            fn desktop_ime_epoch(&self) -> Option<u32> { Some(2) }
+        }
+        let data = fixture(vec![text("copy after target change")]);
+        let host = Host::new(true);
+        let panel = Arc::new(PanelSessions::new(true));
+        let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+        assert!(host.coordinator.bind_desktop(&session, &desktop_observation()));
+        panel.ready(&session, &TestWindow).unwrap();
+        let io = auto_ports(&data);
+        let request = |id: &str, list: bool| host.desktop_action_with(&panel, &Request {
+            session_id: session.clone(), request_id: id.into(), clip_id: "1".into(),
+        }, list, |_| (DesktopFixturePorts {
+            io: io.clone(), panel: panel.clone(), held_trigger: false,
+            boundary: Box::new(|_| panic!("spent target cannot restore or dispatch")),
+        }, (!list).then(|| Arc::new(ChangedIme) as Arc<dyn crate::auto_paste::TargetValidity>)));
+
+        let click = request("click", false).unwrap();
+        assert_eq!(click.reason.as_deref(), Some("target_changed"));
+        assert_eq!(click.clipboard, ClipboardFact::NotWritten);
+        assert_eq!(click.input, InputFact::NotSent);
+        assert!(!click.eligible);
+        assert_eq!(panel.snapshot().phase, "ready");
+        assert_eq!(request("click", true).unwrap().operation_id, click.operation_id);
+        assert!(request("another-click", false).is_err());
+        assert_eq!(data.control.written.lock().unwrap().calls, 0);
+        assert_eq!(io.sends.load(Ordering::Acquire), 0);
+
+        let copied = request("enter", true).unwrap();
+        assert_ne!(click.operation_id, copied.operation_id);
+        assert_eq!(copied.reason.as_deref(), Some("copied"));
+        assert_eq!(copied.clipboard, ClipboardFact::Written);
+        assert_eq!(copied.input, InputFact::NotSent);
+        assert_eq!(panel.snapshot().phase, "hidden");
+        assert_eq!(request("enter", true).unwrap().operation_id, copied.operation_id);
+        assert!(request("click", true).is_err());
+        assert!(request("click", false).is_err());
+        assert_eq!(data.control.written.lock().unwrap().emptied, 1);
+        assert_eq!(io.sends.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn panel_revision_busy_then_new_enter_can_only_copy() {
+        let data = fixture(vec![text("copy after busy")]);
+        let host = Host::new(true);
+        let panel = Arc::new(PanelSessions::new(true));
+        let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+        assert!(host.coordinator.bind_desktop(&session, &desktop_observation()));
+        panel.ready(&session, &TestWindow).unwrap();
+        let io = auto_ports(&data);
+        let request = |id: &str, list| host.desktop_action_with(&panel, &Request {
+            session_id: session.clone(), request_id: id.into(), clip_id: "1".into(),
+        }, list, |_| (DesktopFixturePorts {
+            io: io.clone(), panel: panel.clone(), boundary: Box::new(|_| {}), held_trigger: false,
+        }, Some(data.control.clone() as Arc<dyn crate::auto_paste::TargetValidity>)));
+        let lease = data.runtime.acquire_paste_writer(None).unwrap();
+        let busy = request("first", true).unwrap();
+        assert_eq!(busy.reason.as_deref(), Some("busy"));
+        drop(lease);
+        assert_eq!(request("first", true).unwrap().operation_id, busy.operation_id);
+        assert!(request("other", false).is_err());
+        assert!(request("second", true).unwrap().reason.as_deref() == Some("copied"));
+        assert!(request("first", true).is_err());
+        assert_eq!(panel.snapshot().phase, "hidden");
+        assert_eq!(io.sends.load(Ordering::Acquire), 0);
+        assert_eq!(data.control.written.lock().unwrap().emptied, 1);
+    }
+
+    #[test]
+    fn panel_revision_editor_buttons_refuse_unsupported_text_before_hiding() {
+        for value in ["a\nb".to_string(), "🪶".repeat(257)] {
+            let data = fixture(vec![text(&value)]);
+            let host = Host::new(true);
+            let panel = PanelSessions::new(true);
+            let target = Arc::new(Editor::new(Some(EditorResult::Committed)));
+            let request = open(&panel, &host, target.clone());
+            let hidden = AtomicBool::new(false);
+            let result = host.request_native_editor_fixture::<AutoPorts>(&panel, &data.runtime, &request, |_| {
+                hidden.store(true, Ordering::Release);
+                true
+            }).unwrap();
+            assert_eq!(result.editor_result, Some(EditorResult::Refused));
+            assert!(!hidden.load(Ordering::Acquire));
+            assert!(target.commits.lock().unwrap().is_empty());
+            assert_eq!(data.control.written.lock().unwrap().calls, 0);
+        }
+    }
+
+    #[test]
+    fn panel_revision_editor_preflight_failure_allows_a_fresh_list_copy_only() {
+        for list in [false, true] {
+            let data = fixture(vec![text("first\nsecond")]);
+            let host = Host::new(true);
+            let panel = Arc::new(PanelSessions::new(true));
+            let target = Arc::new(Editor::new(Some(EditorResult::Committed)));
+            let mut request = open(&panel, &host, target.clone());
+            let ports = DesktopFixturePorts {
+                io: auto_ports(&data), panel: panel.clone(), boundary: Box::new(|_| panic!()), held_trigger: false,
+            };
+            if list {
+                let lease = data.runtime.acquire_paste_writer(None).unwrap();
+                let result = host.request_editor_list_fixture(&panel, &data.runtime, &request, &ports).unwrap();
+                assert_eq!(result.reason.as_deref(), Some("busy"));
+                drop(lease);
+            } else {
+                let result = host.request_native_editor_fixture::<AutoPorts>(&panel, &data.runtime, &request, |_| true).unwrap();
+                assert_eq!(result.editor_result, Some(EditorResult::Refused));
+            }
+            assert_eq!(panel.snapshot().phase, "ready");
+            request.request_id = "next-enter".into();
+            assert!(!host.coordinator.editor_request(&request));
+            let result = host.desktop_action_with(&panel, &request, true, |_| (ports, None)).unwrap();
+            assert_eq!(result.reason.as_deref(), Some("copied"));
+            assert_eq!(result.editor_result, None);
+            assert!(target.commits.lock().unwrap().is_empty());
+            assert_eq!(data.control.written.lock().unwrap().emptied, 1);
+        }
+    }
+
+    #[test]
+    fn panel_revision_editor_enter_copies_only_definitely_unsupported_text() {
+        for value in ["one\ntwo".to_string(), "🪶".repeat(257)] {
+            let data = fixture(vec![text(&value)]);
+            let host = Host::new(true);
+            let panel = Arc::new(PanelSessions::new(true));
+            let target = Arc::new(Editor::new(Some(EditorResult::Committed)));
+            let request = open(&panel, &host, target.clone());
+            let ports = DesktopFixturePorts {
+                io: auto_ports(&data), panel: panel.clone(), boundary: Box::new(|_| panic!()), held_trigger: false,
+            };
+            let result = host.request_editor_list_fixture(&panel, &data.runtime, &request, &ports).unwrap();
+            assert_eq!(result.reason.as_deref(), Some("copied"));
+            assert_eq!(result.input, InputFact::NotSent);
+            assert!(target.commits.lock().unwrap().is_empty());
+            assert_eq!(panel.snapshot().phase, "hidden");
+            assert_eq!(last_written_text(&data), STANDARD.decode(text(&value).data).unwrap());
+        }
+    }
+
+    #[test]
+    fn panel_revision_cleaning_failure_is_specific_without_body_or_dispatch() {
+        let invalid = br#"{"schema_version":2,"enabled":true,"rules":[]}"#;
+        let empty = br#"{"schema_version":1,"enabled":true,"rules":[
+            {"enabled":true,"source":"","kind":"any","contains":"","action":"html_to_text"}
+        ]}"#;
+        for config in [&invalid[..], &empty[..]] {
+            for editor in [false, true] {
+                let data = automatic_cleaning_fixture(config, "<script>synthetic_secret</script>");
+                let host = Host::new(true);
+                let panel = Arc::new(PanelSessions::new(true));
+                let target = Arc::new(Editor::new(Some(EditorResult::Committed)));
+                let io = auto_ports(&data);
+                let ports = DesktopFixturePorts {
+                    io: io.clone(), panel: panel.clone(), boundary: Box::new(|_| {}), held_trigger: false,
+                };
+                let result = if editor {
+                    let request = open(&panel, &host, target.clone());
+                    host.request_editor_list_fixture(&panel, &data.runtime, &request, &ports).unwrap()
+                } else {
+                    let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+                    assert!(host.coordinator.bind_desktop(&session, &desktop_observation()));
+                    panel.ready(&session, &TestWindow).unwrap();
+                    let request = Request { session_id: session, request_id: "paste".into(), clip_id: "1".into() };
+                    host.desktop_action_with(&panel, &request, true, |_| (ports,
+                        Some(data.control.clone() as Arc<dyn crate::auto_paste::TargetValidity>))).unwrap()
+                };
+                assert_eq!(result.reason.as_deref(), Some("cleaning_failed"));
+                assert_eq!(result.editor_result, None);
+                assert!(!serde_json::to_string(&result).unwrap().contains("synthetic_secret"));
+                assert_eq!((result.clipboard, result.input), (ClipboardFact::NotWritten, InputFact::NotSent));
+                assert_eq!(io.sends.load(Ordering::Acquire), 0);
+                assert!(target.commits.lock().unwrap().is_empty());
+                assert_eq!(data.control.written.lock().unwrap().calls, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn review_disabled_list_enter_returns_busy_without_side_effects() {
+        let host = Host::new(false);
+        let panel = Arc::new(PanelSessions::new(true));
+        let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+        host.coordinator.bind(&session, None);
+        panel.ready(&session, &TestWindow).unwrap();
+        let request = Request { session_id: session, request_id: "enter".into(), clip_id: "1".into() };
+        let data = fixture(vec![text("clip")]);
+        let io = auto_ports(&data);
+        let result = host.desktop_action_with(&panel, &request, true, |_| (DesktopFixturePorts {
+            io: io.clone(), panel: panel.clone(), boundary: Box::new(|_| {}), held_trigger: false,
+        }, None));
+        assert_eq!(result.unwrap_err(), ContractError::new(ErrorCode::Busy, "desktop paste disabled"));
+        assert!(host.coordinator.snapshot().operation_id.is_none());
+        assert_eq!(panel.snapshot().phase, "ready");
+        assert_eq!(io.sends.load(Ordering::Acquire), 0);
+        assert_eq!(data.control.written.lock().unwrap().calls, 0);
+    }
+
+    #[test]
+    fn automatic_cleaning_applies_to_desktop_gestures_and_copy_only_fallback() {
+        let config = br#"{"schema_version":1,"enabled":true,"rules":[
+            {"enabled":true,"source":"","kind":"any","contains":"","action":"trim"}
+        ]}"#;
+        for (list, copy_only) in [(false, false), (true, false), (true, true)] {
+            let data = automatic_cleaning_fixture(config, "  原文  ");
+            let panel = Arc::new(PanelSessions::new(true));
+            let host = Host::new(true);
+            let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+            if copy_only {
+                host.coordinator.bind(&session, None);
+            } else {
+                assert!(host.coordinator.bind_desktop(&session, &desktop_observation()));
+            }
+            panel.ready(&session, &TestWindow).unwrap();
+            let request = Request { session_id: session, request_id: "reuse".into(), clip_id: "1".into() };
+            let ports = DesktopFixturePorts {
+                io: auto_ports(&data), panel: panel.clone(), boundary: Box::new(|_| {}), held_trigger: false,
+            };
+            let result = host.desktop_action_with(&panel, &request, list, |_| {
+                (ports, (!copy_only).then(|| data.control.clone() as Arc<dyn crate::auto_paste::TargetValidity>))
+            }).unwrap();
+            assert_eq!(result.input, if copy_only { InputFact::NotSent } else { InputFact::Complete });
+            assert_eq!(last_written_text(&data), STANDARD.decode(text("原文").data).unwrap());
+            data.runtime.write_stored_text(1).unwrap();
+            assert_eq!(last_written_text(&data), STANDARD.decode(text("  原文  ").data).unwrap());
+        }
+    }
+
+    #[test]
+    fn desktop_panel_enter_and_button_share_admission_writer_receipt_and_dispatch() {
+        let contract: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/contracts/list_enter_v1.json")).unwrap();
+        for case in ["button", "list", "copy_only", "invalid_at_admission", "invalid_after_hide",
+            "invalid_after_write", "external_before_write", "external_after_write", "seal", "replace", "unknown_write", "copy_missing", "copy_unknown", "held_trigger", "writer_invalidation"] {
+            let full = "完整正文😀".repeat(3000);
+            let data = fixture(vec![text(&full)]);
+            let io = auto_ports(&data);
+            let panel = Arc::new(PanelSessions::new(true));
+            let host = Arc::new(Host::new(true));
+            let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+            let copy_only = matches!(case, "copy_only" | "copy_missing" | "copy_unknown");
+            if copy_only { host.coordinator.bind(&session, None); }
+            else { assert!(host.coordinator.bind_desktop(&session, &desktop_observation())); }
+            panel.ready(&session, &TestWindow).unwrap();
+            let request = Request { session_id: session.clone(), request_id: "action".into(), clip_id:if case == "copy_missing" {"99"} else {"1"}.into() };
+            if case == "invalid_at_admission" { data.control.target_valid.store(false, Ordering::Release); }
+            if matches!(case,"unknown_write" | "copy_unknown") { data.control.attest_fail.store(true, Ordering::Release); }
+            let boundary = {
+                let host = host.clone();
+                let panel = panel.clone();
+                let session = session.clone();
+                let control = data.control.clone();
+                move |stage: &str| {
+                    let concurrent = Request { session_id: session.clone(), request_id:"other".into(), clip_id:"1".into() };
+                    assert!(host.desktop_action_with::<DesktopFixturePorts>(&panel, &concurrent, false,
+                        |_| panic!("second gesture acquired ports")).is_err());
+                    match (case, stage) {
+                        ("invalid_after_hide","after_hide") | ("invalid_after_write","before_dispatch") =>
+                            control.target_valid.store(false, Ordering::Release),
+                        ("external_before_write","after_hide") | ("external_after_write","before_dispatch") =>
+                            { control.sequence.fetch_add(1, Ordering::AcqRel); }
+                        ("seal","after_hide") => host.seal(),
+                        ("replace","after_hide") => {
+                            host.cancel();
+                            let next = panel.open(&TestWindow).unwrap().session_id.unwrap();
+                            host.coordinator.bind(&next, None);
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            let ports = DesktopFixturePorts { io:io.clone(), panel:panel.clone(), boundary:Box::new(boundary), held_trigger:case=="held_trigger" };
+            let run = || host.desktop_action_with(&panel, &request, case != "button",
+                |_| (ports, (!copy_only).then(|| data.control.clone() as Arc<dyn crate::auto_paste::TargetValidity>))).unwrap();
+            let result = if case == "writer_invalidation" {
+                data.control.block.store(13,Ordering::Release);
+                std::thread::scope(|scope| {
+                    let task=scope.spawn(run);
+                    data.entered.recv_timeout(Duration::from_secs(2)).unwrap();
+                    data.control.target_valid.store(false,Ordering::Release);
+                    data.control.block.store(0,Ordering::Release);
+                    data.release.send(()).unwrap();
+                    task.join().unwrap()
+                })
+            } else { run() };
+            let expected_write = !matches!(case, "held_trigger" | "copy_missing" | "external_before_write" | "replace" | "seal");
+            let sent = matches!(case,"list" | "button");
+            let copy = matches!(case,"writer_invalidation" | "copy_only" | "invalid_at_admission" | "invalid_after_hide");
+            assert_eq!(io.sends.load(Ordering::Acquire), usize::from(sent), "{case}");
+            assert_eq!(result.reason.as_deref()==Some("copied"), copy, "{case}");
+            assert_eq!(result.clipboard, match case {
+                "unknown_write" | "copy_unknown" => ClipboardFact::Unknown,
+                "copy_missing" | "held_trigger" => ClipboardFact::NotWritten,
+                "external_before_write" | "external_after_write" => ClipboardFact::Changed,
+                "replace" | "seal" => ClipboardFact::NotWritten,
+                _ => ClipboardFact::Written,
+            }, "{case}");
+            let written = data.control.written.lock().unwrap();
+            assert_eq!(written.emptied, usize::from(expected_write), "{case}");
+            if expected_write {
+                let payloads:Vec<_> = written.transferred.iter().filter(|(name,_)| name=="CF_UNICODETEXT").collect();
+                assert_eq!(payloads.len(),1);
+                assert_eq!(payloads[0].1, full.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+            }
+            drop(written);
+            assert_eq!(host.coordinator.latest_receipt_or_snapshot().operation_id, result.operation_id);
+            if case != "replace" {
+                let replay = host.desktop_action_with::<DesktopFixturePorts>(&panel, &request, true, |_| panic!("duplicate acquired ports")).unwrap();
+                assert_eq!(replay.operation_id, result.operation_id);
+            }
+            let example = match case {
+                "list" | "button" => Some("sent"),
+                "writer_invalidation" | "invalid_after_hide" | "invalid_at_admission" | "copy_only" => Some("copied"),
+                "external_before_write" | "external_after_write" => Some("external_change"),
+                "unknown_write" | "copy_unknown" => Some("unknown_write"), "copy_missing" => Some("not_written"), _ => None,
+            };
+            if let Some(example) = example {
+                let mut expected = contract["terminal"][example].clone();
+                let actual = serde_json::to_value(&result).unwrap();
+                for field in ["revision","session_id","request_id","clip_id","operation_id"] { expected[field] = actual[field].clone(); }
+                assert_eq!(actual, expected, "{case}");
+            }
+            if copy { assert_eq!(panel.snapshot().phase, "hidden"); }
+            if matches!(case, "copy_missing" | "copy_unknown") { assert_eq!(panel.snapshot().phase, "ready"); }
+        }
     }
 
     #[test]
@@ -397,6 +896,37 @@ mod editor_paste {
         assert_eq!(serde_json::to_value(latest).unwrap(), serde_json::to_value(expected).unwrap());
         assert_outcome(data.runtime.copy_panel_text(&panel, &copy_session, super::request()).unwrap(),
             CopyOutcome::Copied, None);
+    }
+
+    #[test]
+    fn review_main_query_keeps_unknown_after_completed_desktop_copy() {
+        let data = fixture(vec![text("clip")]);
+        let panel = Arc::new(PanelSessions::new(true));
+        let host = Host::new(true);
+        let editor = open(&panel, &host, Arc::new(Editor::new(None)));
+        let unknown = host.request_native_editor_fixture::<AutoPorts>(&panel, &data.runtime, &editor, |_| true).unwrap();
+        assert_eq!(unknown.editor_result, Some(EditorResult::Unknown));
+
+        host.cancel();
+        let session = panel.open(&TestWindow).unwrap().session_id.unwrap();
+        host.coordinator.bind(&session, None);
+        panel.ready(&session, &TestWindow).unwrap();
+        let copy = Request { session_id: session, request_id: "copy".into(), clip_id: "1".into() };
+        let copied = host.desktop_action_with(&panel, &copy, true, |_| (DesktopFixturePorts {
+            io: auto_ports(&data), panel: panel.clone(), boundary: Box::new(|_| {}), held_trigger: false,
+        }, None)).unwrap();
+        assert_eq!(copied.reason.as_deref(), Some("copied"));
+        assert_ne!(copied.operation_id, unknown.operation_id);
+        let url = tauri::Url::parse("http://tauri.localhost/").unwrap();
+        let query = |window| crate::commands::auto_paste_state_for_window(window, &url, &host.coordinator).unwrap();
+        assert_eq!(query("quick-panel").operation_id, copied.operation_id);
+        let main = query("main");
+        assert_eq!(main.operation_id, copied.operation_id);
+        assert_eq!(main.editor_result, None);
+        assert_eq!(main.reason.as_deref(), Some("copied"));
+        assert_eq!(serde_json::to_value(&main).unwrap()["unresolved_editor"], true);
+        assert_eq!(host.coordinator.unknown_editor_receipt().unwrap().operation_id, unknown.operation_id);
+        assert_eq!(main.revision, copied.revision);
     }
 
     #[test]
@@ -781,6 +1311,132 @@ fn m2_pipeline_timeout_retains_borrowed_listener_and_same_capture_owner_on_retry
     assert!(!f.control.owner_violation.load(Ordering::Acquire));
 }
 fn copied(f:&Fixture)->CopyClipTextResult{f.runtime.copy_clip_text(request()).unwrap()}
+
+fn automatic_cleaning_fixture(config: &[u8], body: &str) -> Fixture {
+    automatic_cleaning_fixture_formats(config, vec![text(body)])
+}
+
+fn automatic_cleaning_fixture_formats(config: &[u8], formats: Vec<WireFormat>) -> Fixture {
+    let root = PathBuf::from(std::env::var_os("PINFEATHER_TEST_DATA_ROOT").expect("isolated test root required"));
+    assert!(root.is_absolute());
+    let dir = root.join(format!("automatic-cleaning-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("automatic-cleaning.json"), config).unwrap();
+    copy_fixture(formats, Some(&dir))
+}
+
+fn last_written_text(f: &Fixture) -> Vec<u8> {
+    f.control.written.lock().unwrap().transferred.iter().rev()
+        .find(|(format, _)| format == "CF_UNICODETEXT").unwrap().1.clone()
+}
+
+#[test]
+fn safe_automatic_cleaning_rejects_hidden_or_reordered_text_in_all_reuse_queues() {
+    use crate::auto_paste::{Cancellation, ClipboardFact, InputFact};
+    let config = br#"{"schema_version":1,"enabled":true,"rules":[
+        {"enabled":true,"source":"","kind":"html","contains":"","action":"html_to_text"}
+    ]}"#;
+    let original = "会议 安排";
+    for html in [
+        r#"<span>会议 安排</span><span hidden>内部备注</span>"#,
+        r#"<span style="display:none">内部备注</span><span>会议 安排</span>"#,
+        r#"<span style="visibility:hidden">内部备注</span><span>会议 安排</span>"#,
+        r#"<link rel="stylesheet" href="/style.css"><span>会议 安排</span><span class="hidden">内部备注</span>"#,
+        r#"<span>安排</span><span>会议</span>"#,
+        r#"<span>会议&#x200b; 安排</span>"#,
+    ] {
+        let f = automatic_cleaning_fixture_formats(config, vec![
+            text(original), WireFormat { name: "HTML Format".into(), data: STANDARD.encode(html) },
+        ]);
+        assert_outcome(copied(&f), CopyOutcome::NotWritten, Some(ErrorCode::CleaningFailed));
+        let token = Arc::new(Cancellation::new(Instant::now() + Duration::from_secs(3)));
+        assert_eq!(f.runtime.read_editor_paste_text("1", &token).unwrap_err().code, ErrorCode::CleaningFailed);
+        let ports = auto_ports(&f);
+        let result = auto_coordinator().execute("a", "r", "1", &*ports);
+        assert_eq!((result.clipboard, result.input), (ClipboardFact::NotWritten, InputFact::NotSent));
+        assert_eq!(ports.sends.load(Ordering::Acquire), 0);
+        assert_eq!(f.control.written.lock().unwrap().created, 0);
+
+        let raw = f.runtime.copy_clip(request(), WriteFormat::Text).unwrap();
+        assert_eq!(raw.outcome, CopyOutcome::Copied);
+        assert_eq!(last_written_text(&f), STANDARD.decode(text(original).data).unwrap());
+    }
+}
+
+#[test]
+fn safe_automatic_cleaning_copies_verified_html_layout_and_text_normally() {
+    let f = automatic_cleaning_fixture_formats(
+        br#"{"schema_version":1,"enabled":true,"rules":[
+            {"enabled":true,"source":"","kind":"html","contains":"","action":"html_to_text"}
+        ]}"#,
+        vec![
+            text("A & B\r\nC"),
+            WireFormat { name: "HTML Format".into(), data: STANDARD.encode(b"<p>A &amp; B</p><p>C</p>") },
+        ],
+    );
+    assert_eq!(copied(&f).outcome, CopyOutcome::Copied);
+    assert_eq!(last_written_text(&f), STANDARD.decode(text("A & B\nC").data).unwrap());
+}
+
+#[test]
+fn automatic_cleaning_uses_persisted_rules_only_for_normal_reuse() {
+    let body = " \t正文 https://e.test/?utm_source=example&a=1 \r\n";
+    let config = br#"{"schema_version":1,"enabled":true,"rules":[
+        {"enabled":true,"source":"","kind":"any","contains":"utm_source","action":"strip_tracking"},
+        {"enabled":true,"source":"","kind":"text","contains":"","action":"trim"}
+    ]}"#;
+    let f = automatic_cleaning_fixture(config, body);
+    assert_eq!(copied(&f).outcome, CopyOutcome::Copied);
+    assert_eq!(last_written_text(&f), STANDARD.decode(text("正文 https://e.test/?a=1").data).unwrap());
+    f.runtime.write_stored_text(1).unwrap();
+    assert_eq!(last_written_text(&f), STANDARD.decode(text(body).data).unwrap());
+}
+
+#[test]
+fn automatic_cleaning_runs_inside_both_paste_queues_before_any_write() {
+    use crate::auto_paste::{Cancellation, ClipboardFact, InputFact};
+    let f = automatic_cleaning_fixture(
+        br#"{"schema_version":1,"enabled":true,"rules":[
+            {"enabled":true,"source":"","kind":"any","contains":"","action":"trim"}
+        ]}"#,
+        "  clear paste  ",
+    );
+    let token = Arc::new(Cancellation::new(Instant::now() + Duration::from_secs(3)));
+    assert_eq!(f.runtime.read_editor_paste_text("1", &token).unwrap(), "clear paste");
+    assert_eq!(f.control.written.lock().unwrap().created, 0);
+    let ports = auto_ports(&f);
+    let result = auto_coordinator().execute("a", "r", "1", &*ports);
+    assert_eq!((result.clipboard, result.input), (ClipboardFact::Written, InputFact::Complete));
+    assert_eq!(last_written_text(&f), STANDARD.decode(text("clear paste").data).unwrap());
+}
+
+#[test]
+fn automatic_cleaning_empty_result_blocks_copy_and_paste() {
+    use crate::auto_paste::{Cancellation, ClipboardFact, InputFact};
+    let f = automatic_cleaning_fixture(
+        br#"{"schema_version":1,"enabled":true,"rules":[
+            {"enabled":true,"source":"","kind":"any","contains":"","action":"html_to_text"}
+        ]}"#,
+        "<script>hidden</script>",
+    );
+    assert_eq!(copied(&f).outcome, CopyOutcome::NotWritten);
+    let token = Arc::new(Cancellation::new(Instant::now() + Duration::from_secs(3)));
+    assert!(f.runtime.read_editor_paste_text("1", &token).is_err());
+    let ports = auto_ports(&f);
+    let result = auto_coordinator().execute("a", "r", "1", &*ports);
+    assert_eq!((result.clipboard, result.input), (ClipboardFact::NotWritten, InputFact::NotSent));
+    assert_eq!(ports.sends.load(Ordering::Acquire), 0);
+    assert_eq!(f.control.written.lock().unwrap().created, 0);
+}
+
+#[test]
+fn automatic_cleaning_invalid_config_never_constructs_a_writer() {
+    let config = br#"{"schema_version":2,"enabled":true,"rules":[]}"#;
+    let f = automatic_cleaning_fixture(config, "保留");
+    assert_eq!(copied(&f).outcome, CopyOutcome::NotWritten);
+    assert_eq!(f.control.written.lock().unwrap().created, 0);
+    assert_eq!(std::fs::read(Path::new(&f.runtime.data_dir).join("automatic-cleaning.json")).unwrap(), config);
+}
 fn list()->ListClipsRequest{parse_list_clips_request(&serde_json::json!({"request_id":"list","query":""})).unwrap()}
 struct ManualPanelWindow;
 impl crate::manual_panel::PanelWindow for ManualPanelWindow {
@@ -834,8 +1490,13 @@ fn png_copy_writes_the_original_registered_format_and_remains_internal() {
     assert_outcome(f.runtime.copy_panel(&panel, &session, request(), WriteFormat::Png).unwrap(), CopyOutcome::Copied, None);
     let written = f.control.written.lock().unwrap();
     assert_eq!(written.transferred.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
-        vec![INTERNAL, HISTORY, CLOUD, "PNG"]);
+        vec![INTERNAL, HISTORY, CLOUD, "PNG", "CF_DIB"]);
     assert_eq!(written.transferred[3].1, png);
+    let dib = &written.transferred[4].1;
+    assert_eq!(dib.len(), 40 + 400 * 3);
+    assert_eq!(&dib[..4], &40u32.to_le_bytes());
+    assert_eq!(&dib[14..16], &24u16.to_le_bytes());
+    assert_eq!(&dib[40..], [66, 44, 22].repeat(400));
     assert_eq!(written.created, 1);
     let marker = written.transferred[0].1.clone();
     drop(written);
@@ -868,6 +1529,26 @@ fn png_copy_reports_prewrite_rejection_and_postwrite_uncertainty() {
     assert_eq!(written.closed, 1);
     assert_eq!(written.freed, 1);
     assert!(written.owned.is_empty());
+}
+
+#[test]
+fn png_copy_reports_partial_write_and_releases_untransferred_dib() {
+    for (step, freed) in [(11, 0), (12, 1)] {
+        let png = crate::png_clip::sample_png(2, 1);
+        let f = fixture(vec![png_wire(&png)]);
+        f.control.fail.store(step, Ordering::Release);
+        assert_outcome(
+            f.runtime.copy_clip(request(), WriteFormat::Png).unwrap(),
+            CopyOutcome::Unknown,
+            Some(ErrorCode::InjectionFailed),
+        );
+        let written = f.control.written.lock().unwrap();
+        assert_eq!(written.transferred.len(), 4);
+        assert_eq!(written.transferred[3].1, png);
+        assert_eq!(written.closed, 1);
+        assert_eq!(written.freed, freed);
+        assert!(written.owned.is_empty());
+    }
 }
 
 #[test]
@@ -1332,6 +2013,58 @@ fn merged_copy_contract_fixtures() {
 
 fn merged_request(ids: &[&str]) -> CopyMergedTextRequest {
     CopyMergedTextRequest { request_id: "merged".into(), clip_ids: ids.iter().map(|id| (*id).into()).collect() }
+}
+
+#[test]
+fn automatic_cleaning_panel_merges_each_body_and_gives_original_copy_the_same_session_gate() {
+    let config = br#"{"schema_version":1,"enabled":true,"rules":[
+        {"enabled":true,"source":"","kind":"text","contains":"","action":"trim"}
+    ]}"#;
+    let f = automatic_cleaning_fixture(config, "  first \t ");
+    f.runtime.set_enabled(true).unwrap();
+    f.runtime.inject_response(2, response(vec![text("  second  ")])).unwrap();
+    f.committed.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let panel = crate::manual_panel::PanelSessions::new(true);
+    let window = ManualPanelWindow;
+    let session = panel.open(&window).unwrap().session_id.unwrap();
+    let denied = f.runtime.copy_panel_merged_text_with_policy(&panel, &session, merged_request(&["2", "1"]), false).unwrap();
+    assert_eq!((denied.outcome, denied.reason), (CopyOutcome::NotWritten, Some(ErrorCode::PermissionUnknown)));
+    assert_eq!(f.control.written.lock().unwrap().created, 0);
+    panel.ready(&session, &window).unwrap();
+    let result = f.runtime.copy_panel_merged_text(&panel, &session, merged_request(&["2", "1"])).unwrap();
+    assert_eq!(result.outcome, CopyOutcome::Copied);
+    assert_eq!(last_written_text(&f), STANDARD.decode(text("second\r\n\r\nfirst").data).unwrap());
+
+    let raw = f.runtime.copy_panel_merged_text_with_policy(&panel, &session, merged_request(&["2", "1"]), false).unwrap();
+    assert_eq!(raw.outcome, CopyOutcome::Copied);
+    assert_eq!(last_written_text(&f), STANDARD.decode(text("  second  \r\n\r\n  first \t ").data).unwrap());
+    assert_eq!(f.runtime.copy_panel_text(&panel, &session, request()).unwrap().outcome, CopyOutcome::Copied);
+    assert_eq!(last_written_text(&f), STANDARD.decode(text("first").data).unwrap());
+    assert_eq!(f.runtime.copy_panel(&panel, &session, request(), WriteFormat::Text).unwrap().outcome, CopyOutcome::Copied);
+    assert_eq!(last_written_text(&f), STANDARD.decode(text("  first \t ").data).unwrap());
+}
+
+#[test]
+fn automatic_cleaning_panel_merge_rejects_whole_write_after_one_body_fails() {
+    let config = br#"{"schema_version":1,"enabled":true,"rules":[
+        {"enabled":true,"source":"","kind":"any","contains":"","action":"html_to_text"}
+    ]}"#;
+    let f = automatic_cleaning_fixture(config, "<p>first</p>");
+    f.runtime.set_enabled(true).unwrap();
+    f.runtime.inject_response(2, response(vec![text("<script>hidden</script>")])).unwrap();
+    f.committed.recv_timeout(Duration::from_secs(2)).unwrap();
+    let panel = crate::manual_panel::PanelSessions::new(true);
+    let window = ManualPanelWindow;
+    let session = panel.open(&window).unwrap().session_id.unwrap();
+    panel.ready(&session, &window).unwrap();
+
+    let result = f.runtime.copy_panel_merged_text(&panel, &session, merged_request(&["1", "2"])).unwrap();
+    assert_eq!((result.outcome, result.reason), (CopyOutcome::NotWritten, Some(ErrorCode::CleaningFailed)));
+    assert_eq!(f.control.written.lock().unwrap().created, 0);
+    let raw = f.runtime.copy_panel_merged_text_with_policy(&panel, &session, merged_request(&["1", "2"]), false).unwrap();
+    assert_eq!(raw.outcome, CopyOutcome::Copied);
+    assert_eq!(last_written_text(&f), STANDARD.decode(text("<p>first</p>\r\n\r\n<script>hidden</script>").data).unwrap());
 }
 
 #[test]

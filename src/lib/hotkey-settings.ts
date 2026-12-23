@@ -14,6 +14,10 @@ export interface HotkeyBinding {
   key: typeof hotkeyLetters[number];
 }
 
+export function usesQuickCollectionShortcut(binding: HotkeyBinding | null | undefined): boolean {
+  return binding?.modifiers === "ctrl_shift" && binding.key === "S";
+}
+
 export interface HotkeySettingsSnapshot {
   revision: string;
   configured: HotkeyBinding | null;

@@ -91,6 +91,38 @@ async function settle() {
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
+it("rejects old pages when applying and resetting advanced filters, including pagination", async () => {
+  const h = harness();
+  const filtered = deferred<ListClipsResult>();
+  const filters = { mode:"all", kind:"link", source:"notes", tag:"参考", since_ms:null, until_ms:null } as const;
+  const advanced = vi.fn<NonNullable<DesktopBridge["search"]>>().mockImplementationOnce(() => filtered.promise)
+    .mockImplementationOnce(async (id) => page(id, "", [summary("2")]));
+  h.bridge.search = advanced;
+  const model = createHistoryModel(h.bridge);
+  const stop = model.start();
+  await settle();
+  model.setFilters(filters);
+  h.listCalls[0].d.resolve(page(h.listCalls[0].id, "", [summary("6")]));
+  await settle();
+  expect(advanced).toHaveBeenCalledWith(expect.any(String), null, "", false, filters);
+  expect(model.store.getState().summaries).toEqual([]);
+  const cursor = cursorOf("");
+  filtered.resolve(page(advanced.mock.calls[0][0], "", [summary("5")], cursor));
+  await settle();
+  await model.more();
+  await settle();
+  expect(advanced).toHaveBeenLastCalledWith(expect.any(String), cursor, "", false, filters);
+  expect(model.store.getState().summaries.map(row => row.id)).toEqual(["5", "2"]);
+  model.setFilters(null);
+  await settle();
+  expect(model.store.getState().summaries).toEqual([]);
+  expect(h.listCalls[1].cursor).toBeNull();
+  h.listCalls[1].d.resolve(page(h.listCalls[1].id, "", [summary("6")]));
+  await settle();
+  expect(model.store.getState().summaries.map(row => row.id)).toEqual(["6"]);
+  stop();
+});
+
 it("A: keeps hostMissing silent in ordinary browsers and leaves no timers", async () => {
   const h = harness({ available: false });
   const model = createHistoryModel(h.bridge);
@@ -1772,6 +1804,48 @@ it("drops an unresolved merge receipt on restart and keeps physical copies seria
   expect(model.store.getState()).toMatchObject({ copyBusy: false, mergeCopyMessage: null });
   expect(model.canCopyMergedText()).toBe(true);
   stopAgain();
+});
+
+it("keeps the selected row during a committed tag rename, but a new manual filter clears it", async () => {
+  const h=harness();
+  const filters={mode:"all",kind:"text",source:"",tag:"旧名",since_ms:null,until_ms:null} as const;
+  h.bridge.search=async id=>page(id,"",[summary("7")]);
+  const model=createHistoryModel(h.bridge);
+  const stop=model.start();
+  await settle();
+  h.listCalls[0].d.resolve(page(h.listCalls[0].id,"",[summary("7")]));
+  await settle();
+  model.setFilters(filters);
+  await settle();
+  model.selectClip("7");
+  expect(model.store.getState().selectedId).toBe("7");
+  model.setFilters({...filters,tag:"新名"}, "retarget");
+  await settle();
+  expect(model.store.getState().selectedId).toBe("7");
+  model.setFilters({...filters,tag:"另一个"});
+  expect(model.store.getState().selectedId).toBeNull();
+  stop();
+});
+
+it("does not suggest removing an already pruned merge item on a late missing reply", async () => {
+  const h=harness();
+  const pending=deferred<CopyMergedTextResult>();
+  const write=h.bridge.copyMergedText=vi.fn((_id:string,_ids:string[])=>pending.promise);
+  let prune!: (ids:Set<string>)=>void;
+  const api={...h.bridge,onPruned:async (cb:(ids:Set<string>)=>void)=>{prune=cb;return ()=>{};}};
+  const model=createHistoryModel(api);
+  const stop=model.start();
+  await settle();
+  for(const id of ["1","2","3"]) model.toggleMergeItem(summary(id));
+  const response=model.copyMergedText();
+  const [request_id,clip_ids]=write.mock.calls[0];
+  prune(new Set(["2"]));
+  pending.resolve({request_id,clip_ids,outcome:"not_written",reason:"not_found",missing_clip_id:"2"});
+  await response;
+  expect(model.store.getState().mergeItems.map(item=>item.id)).toEqual(["1","3"]);
+  expect(model.store.getState().mergeCopyMessage).not.toContain("移出");
+  expect(model.store.getState().mergeMissingClipId).toBeNull();
+  stop();
 });
 
 it("clears the missing merge ID when retrying, removing the entry or clearing the queue", async () => {

@@ -160,6 +160,7 @@ pub enum LaunchMode {
     Host(HostArgs),
     Worker,
     AutoPasteObserver,
+    DesktopPasteObserver,
     AutoPasteEventDiagnostic,
     EditorNativeHost([String; 2]),
     SessionCheck(SessionCheckArgs),
@@ -172,6 +173,7 @@ pub enum LaunchMode {
 pub struct SessionCheckArgs { pub profile_dir: PathBuf, pub grant_file: PathBuf }
 
 pub struct HostArgs {
+    pub(crate) isolated_preview: bool,
     pub data_dir: PathBuf,
     pub start_paused: bool,
     pub enable_auto_paste_p1: bool,
@@ -220,6 +222,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
     if args.iter().any(|arg|arg=="--auto-paste-event-diagnostic-v2"||arg=="--auto-paste-event-diagnostic-v1") {
         return if args==["--auto-paste-event-diagnostic-v2"] {Ok(LaunchMode::AutoPasteEventDiagnostic)} else {Err("event diagnostic mode accepts no other arguments".into())};
     }
+    if args.iter().any(|arg|arg=="--desktop-paste-observer-v1") {
+        return if args==["--desktop-paste-observer-v1"] {Ok(LaunchMode::DesktopPasteObserver)} else {Err("desktop observer accepts no other arguments".into())};
+    }
     if args.iter().any(|arg|arg=="--auto-paste-observer-v1") {
         return if args==["--auto-paste-observer-v1"] {Ok(LaunchMode::AutoPasteObserver)} else {Err("observer mode accepts no other arguments".into())};
     }
@@ -230,6 +235,16 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
         return Ok(LaunchMode::Worker);
     }
 
+    if let [flag, value] = args.as_slice() {
+        if flag == "--preview-data-dir" {
+            return Ok(LaunchMode::Host(HostArgs {
+                data_dir: normalize_data_dir(value)?,
+                isolated_preview: true, start_paused: true,
+                enable_auto_paste_p1: false, editor_observation: None,
+                native_editor: None, measurement: None,
+            }));
+        }
+    }
     let mut data_dir: Option<PathBuf> = None;
     let mut start_paused = false;
     let mut enable_auto_paste_p1 = false;
@@ -286,14 +301,15 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchMode,
     if editor_observation.is_some() && enable_auto_paste_p1 {
         return Err("editor observation and native auto paste cannot run together".into());
     }
-    if native_editor.is_some() && (enable_auto_paste_p1 || editor_observation.is_some() || !measurement.is_empty()) {
-        return Err("native editor is exclusive with P1, editor observation, and measurement".into());
+    if native_editor.is_some() && (editor_observation.is_some() || !measurement.is_empty()) {
+        return Err("native editor is exclusive with editor observation and measurement".into());
     }
     let measurement=if measurement.is_empty(){None}else{
         if measurement.len()!=4||!start_paused{return Err("measurement requires all four parameters and explicit start-paused".into());}
         Some(crate::measurement::MeasureArgs::parse(&measurement["--measure-run-id"],&measurement["--measure-output"],&measurement["--measure-cold-start-qpc"],&measurement["--measure-qpc-frequency"]).map_err(|_|"invalid measurement parameters")?)
     };
     Ok(LaunchMode::Host(HostArgs {
+        isolated_preview: false,
         data_dir,
         start_paused,
         enable_auto_paste_p1,
@@ -343,9 +359,9 @@ fn native_editor_pairing_requires_an_explicit_isolated_desktop_launch() {
     assert!(parse(&[flag, exe]).is_err());
     assert!(parse(&[data[0], data[1], flag]).is_err());
     assert!(parse(&[data[0], data[1], flag, exe, flag, exe]).is_err());
+    assert!(parse(&[data[0], data[1], flag, exe, "--enable-auto-paste-p1"]).is_ok());
     for incompatible in [
-        &["--enable-auto-paste-p1"][..],
-        &[EDITOR_OBSERVATION_FLAG, "abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:8888"],
+        &[EDITOR_OBSERVATION_FLAG, "abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:8888"][..],
         &[WORKER_MODE_FLAG],
         &["--auto-paste-observer-v1"],
         &["--auto-paste-event-diagnostic-v2"],
@@ -365,7 +381,7 @@ fn native_editor_pairing_requires_an_explicit_isolated_desktop_launch() {
 }
 
 /// 按状态契约的 data_dir 规则规范化；末尾分隔符先去掉（盘根除外），其余不合规一律拒绝。
-fn normalize_data_dir(value: &str) -> Result<PathBuf, String> {
+pub(crate) fn normalize_data_dir(value: &str) -> Result<PathBuf, String> {
     let trimmed = value.trim_end_matches(['\\', '/']);
     let is_drive = trimmed.len() == 2 && trimmed.ends_with(':');
     let candidate = if trimmed.is_empty() || is_drive {

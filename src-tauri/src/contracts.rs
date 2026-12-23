@@ -46,6 +46,7 @@ pub enum ErrorCode {
     Timeout,
     ProtocolError,
     CleanupFailed,
+    CleaningFailed,
 }
 
 impl ErrorCode {
@@ -65,6 +66,7 @@ impl ErrorCode {
             ErrorCode::Timeout => "timeout",
             ErrorCode::ProtocolError => "protocol_error",
             ErrorCode::CleanupFailed => "cleanup_failed",
+            ErrorCode::CleaningFailed => "cleaning_failed",
         }
     }
 
@@ -84,6 +86,7 @@ impl ErrorCode {
             "timeout" => ErrorCode::Timeout,
             "protocol_error" => ErrorCode::ProtocolError,
             "cleanup_failed" => ErrorCode::CleanupFailed,
+            "cleaning_failed" => ErrorCode::CleaningFailed,
             _ => return None,
         })
     }
@@ -932,7 +935,7 @@ pub fn parse_source_confidence(value: &serde_json::Value) -> ContractResult<Stri
         .as_str()
         .ok_or_else(|| reject("source_confidence must be a string"))?;
     match s {
-        "owner" | "unknown" => Ok(s.to_string()),
+        "owner" | "unknown" | "remote" => Ok(s.to_string()),
         _ => Err(reject("unknown source_confidence")),
     }
 }
@@ -1051,6 +1054,9 @@ pub fn parse_clip_summary(value: &serde_json::Value) -> ContractResult<ClipSumma
         )
     };
     let source_confidence = parse_source_confidence(require_field(obj, "source_confidence")?)?;
+    if source_confidence == "remote" && source_process.is_some() {
+        return Err(reject("remote history has no process metadata"));
+    }
     let favorited = require_field(obj, "favorited")?.as_bool()
         .ok_or_else(|| reject("favorited must be a boolean"))?;
     Ok(ClipSummary {
@@ -2280,5 +2286,16 @@ mod tests {
                 other => panic!("unknown expect {other}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn list_enter_uses_the_same_strict_three_id_request_as_the_button() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/contracts/list_enter_v1.json")).unwrap();
+    assert_eq!(fixture["command"], "request_list_enter_v1");
+    assert!(crate::auto_paste::parse_request(&fixture["payload"]["request"]).is_ok());
+    for rejected in fixture["rejected"].as_array().unwrap() {
+        assert!(crate::auto_paste::parse_request(rejected).is_err());
     }
 }

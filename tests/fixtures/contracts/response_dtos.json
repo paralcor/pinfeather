@@ -43,7 +43,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -90,7 +90,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": {
@@ -142,7 +142,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null,
@@ -190,7 +190,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -236,7 +236,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -284,7 +284,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -331,7 +331,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -378,7 +378,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -425,7 +425,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -472,7 +472,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -519,7 +519,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -566,7 +566,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -613,7 +613,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -660,7 +660,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -707,7 +707,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -754,7 +754,7 @@
         "data_dir": "relative",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -801,7 +801,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -848,7 +848,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 3,
+          "schema": 7,
           "worker_protocol": 1
         },
         "last_paste": null
@@ -895,7 +895,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 2
         },
         "last_paste": null
@@ -942,7 +942,7 @@
         "data_dir": "C:\\Data\\pf",
         "versions": {
           "app": "0.1.0",
-          "schema": 2,
+          "schema": 6,
           "worker_protocol": 1
         },
         "last_paste": null

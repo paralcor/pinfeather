@@ -9,6 +9,8 @@ const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.proto
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  localStorage.removeItem("pinfeather.appearance.v1");
   if (originalScrollIntoView) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
   else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
 });
@@ -51,9 +53,228 @@ async function mount(panel: boolean, more = false) {
 }
 function pointerClick(target: HTMLElement) {
   fireEvent.pointerDown(target, { button: 0, pointerId: 1, isPrimary: true });
+  act(() => target.focus());
   fireEvent.pointerUp(target, { button: 0, pointerId: 1, isPrimary: true });
   fireEvent.click(target, { detail: 1 });
 }
+function press(key: string) {
+  const code = key === " " ? "Space" : key;
+  fireEvent.keyDown(document.activeElement!, { key, code });
+  fireEvent.keyUp(document.activeElement!, { key, code });
+}
+
+it("saves only appearance choices and shares them with the panel without changing search or selection", async () => {
+  const main = await mount(false);
+  fireEvent.click(screen.getAllByRole("button", { name: "查看正文" })[1]);
+  await screen.findByText("布局完整正文2");
+  fireEvent.click(screen.getByRole("button", { name: "卡片" }));
+  for (const [name, value] of [["界面主题", "dark"], ["强调色", "neutral"], ["密度", "standard"], ["面板布局", "split"]]) {
+    fireEvent.change(screen.getByLabelText(name), { target: { value } });
+  }
+  expect(document.documentElement.dataset).toMatchObject({ theme: "dark", accent: "neutral", density: "standard" });
+  expect(main.list.dataset.layout).toBe("cards");
+  expect(screen.getByText("布局完整正文2")).toBeTruthy();
+  expect(main.bridge.list).toHaveBeenCalledTimes(1);
+  expect(main.bridge.getText).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(localStorage.getItem("pinfeather.appearance.v1")!)).toEqual({
+    theme: "dark", accent: "neutral", density: "standard", panel: "split", history: "cards",
+  });
+  cleanup();
+  const panel = await mount(true);
+  expect(panel.list.dataset.layout).toBe("rows");
+  expect(screen.getByRole("main").dataset.panel).toBe("split");
+  expect(document.activeElement).toBe(screen.getByLabelText("搜索历史正文"));
+  localStorage.removeItem("pinfeather.appearance.v1");
+  fireEvent(window, new StorageEvent("storage", { key: "pinfeather.appearance.v1" }));
+  expect(screen.getByRole("main").dataset.panel).toBe("single");
+  expect(document.activeElement).toBe(screen.getByLabelText("搜索历史正文"));
+  expect(panel.bridge.copyText).not.toHaveBeenCalled();
+  expect(panel.hide).not.toHaveBeenCalled();
+});
+
+it("ignores malformed preferences and keeps the layout usable when saving is denied", async () => {
+  localStorage.setItem("pinfeather.appearance.v1", '{"history":"bogus","density":0}');
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("denied"); });
+  const main = await mount(false);
+  expect(main.list.dataset.layout).toBe("rows");
+  expect(document.documentElement.dataset.density).toBe("compact");
+  fireEvent.click(screen.getByRole("button", { name: "卡片" }));
+  expect(main.list.dataset.layout).toBe("cards");
+  expect(screen.getByText("外观更改仅在当前窗口生效。")).toBeTruthy();
+});
+
+it("restores browsing focus across a virtual panel page boundary without copying", async () => {
+  const f = fixture();
+  render(<App bridge={f.bridge} panel={{ hide: f.hide }} />);
+  await waitFor(() => expect(f.calls).toHaveLength(1));
+  await f.reply(0, Array.from({ length: 50 }, (_, i) => String(i + 1)), true);
+  const viewport = screen.getByRole("region", { name: "历史列表滚动区域" });
+  const list = screen.getByRole("list", { name: "历史条目" });
+  expect(list.children.length).toBeLessThan(25);
+  Object.defineProperty(viewport, "clientHeight", { value: 180 });
+  vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue(rect(0, 180));
+  vi.spyOn(HTMLLIElement.prototype, "getBoundingClientRect").mockImplementation(function(this: HTMLLIElement) {
+    const top = parseFloat(this.style.top) - viewport.scrollTop;
+    return rect(top, top + parseFloat(this.style.height));
+  });
+  viewport.scrollTop = parseFloat(list.style.height) - viewport.clientHeight;
+  fireEvent.scroll(viewport);
+  pointerClick(list.querySelector<HTMLElement>('[data-history-id="50"] button')!);
+  await screen.findByText("布局完整正文50");
+  pointerClick(screen.getByRole("button", { name: "加载更多" }));
+  await waitFor(() => expect(f.calls).toHaveLength(2));
+  await f.reply(1, ["51", "52"]);
+  viewport.scrollTop = 0;
+  fireEvent.scroll(viewport);
+  expect(document.activeElement).toBe(list);
+  press("ArrowDown");
+  await screen.findByText("布局完整正文51");
+  expect(document.activeElement).toBe(list);
+  expect(viewport.scrollTop).toBeGreaterThan(0);
+  expect(list.querySelector('[data-history-id="51"] button')?.getAttribute("aria-pressed")).toBe("true");
+  expect(f.bridge.copyText).not.toHaveBeenCalled();
+  expect(f.hide).not.toHaveBeenCalled();
+});
+
+it.each(["continue", "search"])("keyboard pagination honors the current focus owner: %s", async destination => {
+  const f = await mount(true, true);
+  pointerClick(screen.getAllByRole("button", { name: "查看正文" })[1]);
+  await screen.findByText("布局完整正文2");
+  const more = screen.getByRole("button", { name: "加载更多" });
+  act(() => more.focus());
+  fireEvent.keyDown(more, { key: "Enter", code: "Enter" });
+  fireEvent.click(more, { detail: 0 });
+  fireEvent.keyUp(document.activeElement!, { key: "Enter", code: "Enter" });
+  await waitFor(() => expect(f.calls).toHaveLength(2));
+  const search = screen.getByLabelText("搜索历史正文");
+  if (destination === "search") act(() => search.focus());
+  await f.reply(1, ["3"], true);
+  expect(document.activeElement).toBe(destination === "search" ? search : f.list);
+  if (destination === "continue") {
+    press("ArrowDown");
+    await screen.findByText("布局完整正文3");
+  }
+  expect(f.bridge.copyText).not.toHaveBeenCalled();
+  expect(f.hide).not.toHaveBeenCalled();
+});
+
+it("returns a browsing panel to the first selection, then merges and copies only the next selected ID", async () => {
+  const f = fixture();
+  render(<App bridge={f.bridge} panel={{ hide: f.hide }} />);
+  await waitFor(() => expect(f.calls).toHaveLength(1));
+  await f.reply(0, Array.from({ length: 50 }, (_, i) => String(i + 1)));
+  const viewport = screen.getByRole("region", { name: "历史列表滚动区域" });
+  const list = screen.getByRole("list", { name: "历史条目" });
+  viewport.scrollTop = parseFloat(list.style.height) * .78;
+  fireEvent.scroll(viewport);
+  pointerClick(list.querySelector<HTMLElement>('[data-history-id="40"] button')!);
+  await screen.findByText("布局完整正文40");
+  pointerClick(screen.getByRole("button", { name: "回到首条" }));
+  expect(document.activeElement).toBe(list);
+  expect(viewport.scrollTop).toBe(0);
+  await screen.findByText("布局完整正文1");
+  expect(list.querySelector('[aria-current="true"]')?.getAttribute("data-history-id")).toBe("1");
+  press("ArrowDown");
+  await screen.findByText("布局完整正文2");
+  press(" ");
+  expect(list.querySelector('[data-merge-action][aria-pressed="true"]')?.getAttribute("data-clip-id")).toBe("2");
+  expect(f.bridge.copyText).not.toHaveBeenCalled();
+  press("Enter");
+  await waitFor(() => expect(f.bridge.copyText).toHaveBeenCalledExactlyOnceWith(expect.any(String), "2"));
+});
+
+it("anchors arrow movement on the keyboard user's focused row, even when selection differs", async () => {
+  const f = fixture();
+  render(<App bridge={f.bridge} panel={{ hide: f.hide }} />);
+  await waitFor(() => expect(f.calls).toHaveLength(1));
+  await f.reply(0, ["1", "2", "3", "4", "5"]);
+  pointerClick(screen.getByRole("button", { name: "浏览结果" }));
+  await screen.findByText("布局完整正文1");
+  const list = screen.getByRole("list", { name: "历史条目" });
+  act(() => list.querySelector<HTMLElement>('[data-history-id="4"] [data-merge-action]')!.focus());
+  press("ArrowDown");
+  expect(list.querySelector('[aria-current="true"]')?.getAttribute("data-history-id")).toBe("5");
+  expect(document.activeElement).toBe(list);
+  press(" ");
+  expect(list.querySelector('[data-merge-action][aria-pressed="true"]')?.getAttribute("data-clip-id")).toBe("5");
+});
+
+it("returns arrow navigation from a row control to the list before accepting Space", async () => {
+  const f = await mount(true);
+  pointerClick(screen.getByRole("button", { name: "浏览结果" }));
+  await screen.findByText("布局完整正文1");
+  act(() => f.list.querySelector<HTMLElement>('[data-merge-action]')!.focus());
+  press("ArrowDown");
+  await screen.findByText("布局完整正文2");
+  expect(document.activeElement).toBe(f.list);
+  press(" ");
+  expect(f.list.querySelector('[data-merge-action][aria-pressed="true"]')?.getAttribute("data-clip-id")).toBe("2");
+});
+
+it("shows the source in split preview for a favorite with a two-digit merge index at standard density", async () => {
+  localStorage.setItem("pinfeather.appearance.v1", '{"panel":"split","density":"standard"}');
+  const f = fixture();
+  const summaries = Array.from({ length: 10 }, (_, i) => ({
+    ...summary(String(i + 1)), favorited: true, source_confidence: "owner" as const, source_process: "writer.exe",
+  }));
+  render(<App bridge={f.bridge} panel={{ hide: f.hide }} />);
+  await waitFor(() => expect(f.calls).toHaveLength(1));
+  const call = f.calls[0];
+  await act(async () => call.resolve({ request_id: call.id, normalized_query: "", summaries, next_cursor: null }));
+  pointerClick(screen.getByRole("button", { name: "浏览结果" }));
+  for (let i = 0; i < 10; ++i) {
+    if (i) press("ArrowDown");
+    press(" ");
+  }
+  await screen.findByText("布局完整正文10");
+  expect(screen.getByRole("button", { name: "已选 #10 · 取消" })).toBeTruthy();
+  expect(document.querySelector(".preview-details")?.textContent).toContain("writer.exe");
+});
+
+it("windows long pages, retains keyboard focus offscreen and returns to the first item independently", async () => {
+  let resize = () => {};
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: () => void) { resize = callback; }
+    observe() {}
+    disconnect() {}
+  });
+  const f = fixture();
+  render(<App bridge={f.bridge} />);
+  const viewport = screen.getByRole("region", { name: "历史列表滚动区域" });
+  const list = screen.getByRole("list", { name: "历史条目" });
+  Object.defineProperties(viewport, { clientHeight: { value: 240 }, clientWidth: { value: 520 } });
+  act(resize);
+  await waitFor(() => expect(f.calls).toHaveLength(1));
+  const page = (start: number) => Array.from({ length: 50 }, (_, i) => String(start + i));
+  await f.reply(0, page(1), true);
+  expect(list.children.length).toBeLessThan(25);
+  const first = list.querySelector("button")!;
+  act(() => first.focus());
+  viewport.scrollTop = 2300;
+  fireEvent.scroll(viewport);
+  expect(document.activeElement).toBe(first);
+  expect(list.querySelector('[aria-posinset="2"]')).toBeTruthy();
+  expect(list.querySelector('[data-history-id="15"]')).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
+  await waitFor(() => expect(f.calls).toHaveLength(2));
+  await f.reply(1, page(51));
+  expect(viewport.scrollTop).toBe(2300);
+  viewport.scrollTop = parseFloat(list.style.height) - viewport.clientHeight;
+  fireEvent.scroll(viewport);
+  const last = list.querySelector('[data-history-id="100"]')!;
+  expect(last.getAttribute("aria-posinset")).toBe("100");
+  expect(last.getAttribute("aria-setsize")).toBe("100");
+  fireEvent.click(last.querySelector("button")!);
+  await screen.findByText("布局完整正文100");
+  fireEvent.click(screen.getByRole("button", { name: "卡片" }));
+  expect(list.querySelector('[data-history-id="100"]')).toBeTruthy();
+  expect(list.children.length).toBeLessThan(25);
+  fireEvent.click(screen.getByRole("button", { name: "回到首条" }));
+  expect(viewport.scrollTop).toBe(0);
+  expect(document.activeElement).toBe(list.querySelector("button"));
+  expect(screen.getByText("布局完整正文100")).toBeTruthy();
+  expect(f.bridge.copyText).not.toHaveBeenCalled();
+});
 const rect = (top: number, bottom: number): DOMRect => ({ x: 0, y: top, top, bottom, left: 0, right: 320, width: 320, height: bottom - top, toJSON: () => ({}) });
 
 it.each([false, true])("history layout: %s panel has a named list viewport with search and pagination outside it", async panel => {

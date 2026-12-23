@@ -49,7 +49,11 @@ pub fn split_response_frame(buf: &[u8]) -> ContractResult<&[u8]> {
     split_frame(buf, WORKER_RESPONSE_MAX_BYTES)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+mod template;
+pub(super) use template::TemplateRequest;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkerMessage {
     pub version: u32,
     pub capture_id: String,
@@ -188,6 +192,7 @@ pub struct ValidatedSnapshot {
     pub response: super::capture::CaptureResponse,
     pub payloads: Vec<crate::store::Payload>,
     pub internal_origin: Option<Vec<u8>>,
+    pub(crate) contains_grant: bool,
 }
 
 pub fn encode_snapshot(response: &super::capture::CaptureResponse) -> ContractResult<Vec<u8>> {
@@ -196,7 +201,7 @@ pub fn encode_snapshot(response: &super::capture::CaptureResponse) -> ContractRe
 }
 
 pub fn decode_snapshot(body: &[u8], request: &WorkerMessage) -> ContractResult<ValidatedSnapshot> {
-    let parsed = parse_snapshot(body)?;
+    let parsed = parse_snapshot(body, std::time::Instant::now() + super::worker::CAPTURE_TIMEOUT)?;
     check_correlation(request, &parsed.message())?;
     Ok(parsed)
 }
@@ -207,7 +212,7 @@ impl ValidatedSnapshot {
     }
 }
 
-pub(crate) fn parse_snapshot(body: &[u8]) -> ContractResult<ValidatedSnapshot> {
+pub(crate) fn parse_snapshot(body: &[u8], deadline: std::time::Instant) -> ContractResult<ValidatedSnapshot> {
     use super::capture::{CaptureResponse,CaptureResult,CaptureReason,format_limit,validate_payloads,MAX_FORMATS};
     use base64::{Engine,engine::general_purpose::STANDARD};
     let bad=||ContractError::protocol_error("invalid snapshot response");
@@ -217,7 +222,20 @@ pub(crate) fn parse_snapshot(body: &[u8]) -> ContractResult<ValidatedSnapshot> {
     encode_request_message(&msg)?;
     if r.kind!="snapshot" || !(1..=5).contains(&r.attempts) || r.formats.len()>3 || r.omitted_formats.len()>MAX_FORMATS {return Err(bad());}
     let mut names=std::collections::BTreeSet::new();
-    if r.omitted_formats.iter().any(|n| n.is_empty() || n.chars().count()>256 || format_limit(n).is_some() || !names.insert(n)) {return Err(bad());}
+    if r.omitted_formats.iter().any(|n| n.is_empty() || n.chars().count()>256 || format_limit(n).is_some()
+        || matches!(n.as_str(), "CF_DIB" | "CF_DIBV5" | "win32:8" | "win32:17")
+        || !names.insert(n)) {return Err(bad());}
+    let omitted_images = r.omitted_formats.iter().filter(|name| name.starts_with("unsupported:"));
+    let mut omitted_count = 0;
+    for name in omitted_images {
+        if !matches!(name.as_str(), "unsupported:CF_DIB" | "unsupported:CF_DIBV5") {
+            return Err(bad());
+        }
+        omitted_count += 1;
+    }
+    if omitted_count > 1 || (omitted_count == 1 && r.formats.iter().any(|f| f.name == "PNG")) {
+        return Err(bad());
+    }
     if r.owner.pid==Some(0) || (r.owner.pid.is_some() && r.owner.hwnd.is_none()) || (r.owner.process.is_some() && r.owner.pid.is_none())
         || r.owner.process.as_ref().is_some_and(|p|p.is_empty()||p.chars().count()>1024||p.contains('\0')) {return Err(bad());}
     if let Some(hwnd)=&r.owner.hwnd {
@@ -256,7 +274,18 @@ pub(crate) fn parse_snapshot(body: &[u8]) -> ContractResult<ValidatedSnapshot> {
         if !(28..=256).contains(&bytes.len()) {return Err(bad());}
         internal_origin=Some(bytes);
     }
-    Ok(ValidatedSnapshot{response:r,payloads,internal_origin})
+    // Decode rich text outside the host admission lock.
+    let mut contains_grant = false;
+    for p in &payloads {
+        contains_grant = match p.format_name.as_str() {
+            "CF_UNICODETEXT" => crate::sharing::contains_token(&p.data),
+            "HTML Format" => crate::sharing::contains_html_token(&p.data, deadline)?,
+            _ => false,
+        };
+        if contains_grant { break; }
+    }
+    r.transfer_allowed &= !r.cloud_marker_anomaly && internal_origin.is_none() && !contains_grant;
+    Ok(ValidatedSnapshot{response:r,payloads,internal_origin,contains_grant})
 }
 
 #[cfg(test)]
